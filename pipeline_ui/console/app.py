@@ -90,7 +90,7 @@ def _presets_info():
             cfg = json.load(f)
     except (OSError, ValueError):
         return {"profiles": [], "default": "", "error": "presets.json 不可读"}
-    # 只有「数组」才是预设组；presets_root（剪映预设库目录）是字符串，不是组。
+    # 只有「数组」才是预设组；jy_presets_root（剪映预设库目录）是字符串，不是组。
     profiles = [k for k, v in cfg.items()
                 if (str(k).lower() == "presets"
                     or str(k).lower().startswith("presets_"))
@@ -111,14 +111,100 @@ def _run_manifest_cli(args, timeout=900):
 _LINE_RE = re.compile(
     r"^\s*\[(计划|待搬|待删|保留|受保护|skip|冲突|错误|warn)\]\s*([^:：]+)[:：]\s*(.*)$")
 _SIZE_RE = re.compile(r"\(([\d.]+\s*[KMGT]?B)\)\s*$")
+_STEP_RE = re.compile(r"步骤\s*(\d+)\s*/\s*(\d+)\s*[:：]\s*(.+)$")
+_PLAN_ACTIONS = ("archive", "clean", "archive_clean")
+AUDIT_FILE = os.path.join(paths.CONSOLE_ROOT, "audit.jsonl")
+
+
+def _audit(entry):
+    """归档/清理审计：动作、选项、步骤、退出码按行追加，可回溯。"""
+    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%S")}
+    rec.update(entry)
+    try:
+        os.makedirs(paths.CONSOLE_ROOT, exist_ok=True)
+        with open(AUDIT_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _read_manual_ops(limit=100):
+    """从 audit.jsonl 读取手工归档/清理执行记录（event==execute），倒序。"""
+    if not os.path.isfile(AUDIT_FILE):
+        return []
+    out = []
+    try:
+        with open(AUDIT_FILE, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("event") != "execute":
+                    continue
+                out.append(rec)
+    except OSError:
+        return []
+    out.sort(key=lambda r: str(r.get("ts") or ""), reverse=True)
+    return out[:limit]
+
+
+def _plan_args(action, draft, *, intermediates_only=False, include_drafts=False,
+               extra_drafts=None, dry_run=False):
+    # CLI 的子命令只有 archive / clean；组合动作是 archive 加 --clean-after。
+    cmd = "archive" if action == "archive_clean" else action
+    args = [cmd, "--manual", "--job", draft]
+    if action == "archive_clean":
+        args.append("--clean-after")
+    if intermediates_only:
+        args.append("--intermediates-only")
+    if include_drafts:
+        args.append("--include-drafts")
+    for name in extra_drafts or []:
+        args.extend(["--extra-draft", name])
+    if dry_run:
+        args.append("--dry-run")
+    return args
+
+
+def _steps_result(action, rc, text):
+    """把一次 CLI 的返回码拆成步骤结论；归档阻断时清理步骤不执行。"""
+    if action != "archive_clean":
+        return [{"step": action, "exit_code": rc}]
+    skipped = "归档未全部成功" in text
+    ran = "步骤 2/2" in text
+    archive_rc = rc if (skipped or not ran) else 0
+    clean_rc = None if (skipped or not ran) else rc
+    return [{"step": "archive", "exit_code": archive_rc},
+            {"step": "clean", "exit_code": clean_rc}]
 
 
 def _parse_plan(action, text):
-    items = {"delete": [], "move": [], "keep": [], "blocked": [], "skip": [], "notes": []}
+    items = {"delete": [], "move": [], "keep": [], "blocked": [], "skip": [],
+             "notes": [], "steps": []}
     total = ""
+    step = ""
+    metas = []
     for raw in text.splitlines():
         line = raw.rstrip()
         if not line.strip():
+            continue
+        if line.strip().startswith("[plan-meta]"):
+            try:
+                metas.append(json.loads(line.strip()[len("[plan-meta]"):]))
+            except ValueError:
+                pass
+            continue
+        ms = _STEP_RE.search(line.strip())
+        if ms:
+            title = ms.group(3).strip()
+            step = "clean" if "清理" in title else "archive"
+            items["steps"].append({"index": int(ms.group(1)),
+                                   "total": int(ms.group(2)),
+                                   "name": step, "title": title})
             continue
         if line.strip().startswith("[模式]"):
             items["notes"].append(line.strip())
@@ -137,7 +223,10 @@ def _parse_plan(action, text):
             rest = _SIZE_RE.sub("", rest).strip()
         item = {"label": label, "detail": rest, "size": size, "raw": line.strip()}
         if kind == "计划":
-            items["move" if action == "archive" else "delete"].append(item)
+            if step == "clean" or (not step and action == "clean"):
+                items["delete"].append(item)
+            else:
+                items["move"].append(item)
         elif kind == "待搬":
             items["move"].append(item)
         elif kind == "待删":
@@ -148,6 +237,16 @@ def _parse_plan(action, text):
             items["blocked"].append({**item, "type": kind})
         elif kind in ("skip", "warn"):
             items["skip"].append({**item, "type": kind})
+    # 引用依赖元数据按路径回贴到对应计划项，供前端拆分“引用中/受保护”并复选引用者。
+    for meta in metas:
+        p = meta.get("path") or ""
+        if not p:
+            continue
+        for group in ("delete", "keep", "skip", "blocked"):
+            for item in items[group]:
+                if item.get("detail", "").startswith(p):
+                    item["meta"] = meta
+                    break
     items["total"] = total
     return items
 
@@ -276,6 +375,7 @@ class Handler(BaseHTTPRequestHandler):
                     "runs": runs,
                     "external": status.external_history(exclude_drafts=drafts),
                     "pipeline_runs": status.latest_runs(10),
+                    "manual_ops": _read_manual_ops(),
                 })
             if path.startswith("/api/runs/"):
                 rid = path[len("/api/runs/"):]
@@ -294,6 +394,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/manifests":
                 return self._json({"manifests": status.manifest_list()})
             # ── 环境初始化 ──
+            if path == "/api/env/check/latest":
+                return self._json(envinit.latest_full_report())
             if path == "/api/env/check":
                 return self._json(envinit.full_report(self.server.server_address[0],
                                                       self.server.server_address[1]))
@@ -332,6 +434,33 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(RUNNER.start(body))
             if path == "/api/run/stop":
                 return self._json(RUNNER.stop())
+            if path.startswith("/api/runs/") and path.endswith("/delete"):
+                rid = path[len("/api/runs/"):-len("/delete")].strip("/")
+                out = RUNNER.delete_run(rid)
+                if out == "active":
+                    return self._err("运行中或排队中的记录不能删除", 409)
+                if not out:
+                    return self._err("记录不存在", 404)
+                return self._json({"ok": True, "id": rid})
+            if path.startswith("/api/runs/") and path.endswith("/clean"):
+                rid = path[len("/api/runs/"):-len("/clean")].strip("/")
+                out = RUNNER.clean_run(rid, include_drafts=bool(body.get("include_drafts")))
+                if out == "active":
+                    return self._err("运行中或排队中的任务不能清理", 409)
+                if not out:
+                    return self._err("记录不存在", 404)
+                return self._json({"ok": not (out["blocked"] or out["failed"]), "id": rid,
+                                   "removed": out["removed"], "freed": out["freed"],
+                                   "planned": out["planned"], "blocked": out["blocked"],
+                                   "failed": out["failed"], "warnings": out["warnings"],
+                                   "notes": out["notes"], "include_drafts": out["include_drafts"],
+                                   "audit_path": out["audit_path"]})
+            if path == "/api/external/delete":
+                rid = str((body or {}).get("id") or "").strip()
+                if not rid:
+                    return self._err("缺少记录 id", 400)
+                status.hide_external(rid)
+                return self._json({"ok": True, "id": rid})
             if path.startswith("/api/runs/") and path.endswith("/rerun"):
                 rid = path[len("/api/runs/"):-len("/rerun")].strip("/")
                 rec = RUNNER.get_run(rid)
@@ -415,24 +544,85 @@ class Handler(BaseHTTPRequestHandler):
     # ── 归档 / 清理 ─────────────────────────────────────────────────
     def _handle_plan(self, body):
         action = (body.get("action") or "").strip()
+        if action not in _PLAN_ACTIONS:
+            raise ValueError("action 只能是 archive、clean 或 archive_clean")
+        # 兼容单草稿（draft）与批量（drafts）；去重保序
+        drafts = [str(x).strip() for x in (body.get("drafts") or []) if str(x).strip()]
         draft = (body.get("draft") or "").strip()
-        if action not in ("archive", "clean"):
-            raise ValueError("action 只能是 archive 或 clean")
-        if not draft:
+        if draft and draft not in drafts:
+            drafts.append(draft)
+        seen = set()
+        drafts = [d for d in drafts if not (d in seen or seen.add(d))]
+        if not drafts:
             raise ValueError("缺少草稿名")
-        args = [action, "--manual", "--job", draft, "--dry-run"]
-        if action == "clean" and body.get("intermediates_only"):
-            args.append("--intermediates-only")
-        rc, text, cmd = _run_manifest_cli(args)
-        plan = _parse_plan(action, text)
+        intermediates_only = action == "clean" and bool(body.get("intermediates_only"))
+        include_drafts = (action in ("clean", "archive_clean") and not intermediates_only
+                          and bool(body.get("include_drafts")))
+        extra = [str(x).strip() for x in (body.get("extra_drafts") or [])
+                 if str(x).strip()]
+        if extra and not include_drafts:
+            raise ValueError("添加引用者必须与“连同剪映草稿删除”一起使用")
+        if extra and len(drafts) > 1:
+            raise ValueError("批量操作暂不支持添加引用者，请单独操作该草稿")
+        steps = (["archive"] if action in ("archive", "archive_clean") else []) \
+            + (["clean"] if action in ("clean", "archive_clean") else [])
+        per_draft = []
+        totals = {"delete": 0, "move": 0, "blocked": 0, "skip": 0}
+        actionable = False
+        for d in drafts:
+            args = _plan_args(action, d, intermediates_only=intermediates_only,
+                              include_drafts=include_drafts, extra_drafts=extra,
+                              dry_run=True)
+            rc, text, cmd = _run_manifest_cli(args)
+            plan = _parse_plan(action, text)
+            entry = {"draft": d, "exit_code": rc, "plan": plan,
+                     "cmd": subprocess.list2cmdline(cmd), "log": text}
+            if include_drafts:
+                draft_items = [
+                    item for group in ("delete", "move", "keep", "blocked", "skip")
+                    for item in plan[group] if item.get("label") == "draft_dir"
+                ]
+                if not draft_items:
+                    if len(drafts) == 1:
+                        raise ValueError(
+                            "这条清单没有可核验的草稿路径，不能连草稿清理；"
+                            "请取消“连同剪映草稿删除”后仅清理其他产物。"
+                            "未生成执行计划，也未删除任何文件")
+                    entry["skip_reason"] = "no_draft_items"
+                    plan["blocked"].append({
+                        "label": "错误",
+                        "detail": "无可核验的草稿路径，已跳过该草稿的连草稿清理",
+                        "type": "错误", "size": "", "raw": ""})
+            per_draft.append(entry)
+            actionable = actionable or bool(plan["move"] or plan["delete"])
+            totals["delete"] += len(plan["delete"])
+            totals["move"] += len(plan["move"])
+            totals["blocked"] += len(plan["blocked"])
+            totals["skip"] += len(plan["skip"])
+        first = per_draft[0] if per_draft else {}
         token = uuid.uuid4().hex
-        PLANS[token] = {"action": action, "draft": draft,
-                        "intermediates_only": bool(body.get("intermediates_only")),
-                        "created": time.time()}
+        PLANS[token] = {"action": action, "draft": drafts[0], "drafts": drafts,
+                        "intermediates_only": intermediates_only,
+                        "include_drafts": include_drafts, "extra_drafts": extra,
+                        "steps": steps, "created": time.time(),
+                        "batch": len(drafts) > 1}
+        audit_rec = {"event": "plan", "token": token[:8], "action": action,
+                     "intermediates_only": intermediates_only,
+                     "include_drafts": include_drafts, "extra_drafts": extra,
+                     "steps": steps, "drafts": drafts}
+        if len(drafts) == 1:
+            audit_rec["draft"] = drafts[0]
+        audit_rec["exit_code"] = first.get("exit_code", 0)
+        _audit(audit_rec)
         return self._json({
-            "token": token, "action": action, "draft": draft, "exit_code": rc,
-            "cmd": subprocess.list2cmdline(cmd), "plan": plan,
-            "log": text, "expires_in": 900,
+            "token": token, "action": action,
+            "draft": drafts[0], "drafts": drafts,
+            "intermediates_only": intermediates_only, "include_drafts": include_drafts,
+            "extra_drafts": extra, "steps": steps,
+            "cmd": first.get("cmd", ""), "plan": first.get("plan", {}),
+            "log": first.get("log", ""), "exit_code": first.get("exit_code", 0),
+            "per_draft": per_draft, "totals": totals,
+            "actionable": actionable, "expires_in": 900,
         })
 
     def _handle_execute(self, body):
@@ -443,14 +633,49 @@ class Handler(BaseHTTPRequestHandler):
         if time.time() - p["created"] > 900:
             PLANS.pop(token, None)
             raise ValueError("计划已过期（>15 分钟），请重新生成")
+        # 活动任务阻断：剪辑任务在跑或有排队任务时不允许执行归档/清理
+        snap = RUNNER.snapshot()
+        cur = snap.get("run")
+        if (cur and cur.get("status") in ("running", "queued")) or snap.get("pending"):
+            return self._err("有剪辑任务在跑或排队，请先停止/等待，再执行归档/清理", 409)
         PLANS.pop(token, None)
-        args = [p["action"], "--manual", "--job", p["draft"]]
-        if p["action"] == "clean" and p["intermediates_only"]:
-            args.append("--intermediates-only")
-        rc, text, cmd = _run_manifest_cli(args)
-        return self._json({"exit_code": rc, "log": text,
-                           "cmd": subprocess.list2cmdline(cmd),
-                           "action": p["action"], "draft": p["draft"]})
+        drafts = p.get("drafts") or [p["draft"]]
+        results = []
+        log_parts = []
+        agg_rc = 0
+        for d in drafts:
+            args = _plan_args(p["action"], d,
+                              intermediates_only=p.get("intermediates_only", False),
+                              include_drafts=p.get("include_drafts", False),
+                              extra_drafts=p.get("extra_drafts") or [], dry_run=False)
+            rc, text, cmd = _run_manifest_cli(args)
+            steps = _steps_result(p["action"], rc, text)
+            results.append({"draft": d, "exit_code": rc, "steps": steps,
+                            "cmd": subprocess.list2cmdline(cmd),
+                            "log_tail": text[-2000:]})
+            log_parts.append("=== %s (exit %d) ===\n%s" % (d, rc, text))
+            if rc and not agg_rc:
+                agg_rc = rc
+        audit_rec = {"event": "execute", "token": token[:8], "action": p["action"],
+                     "intermediates_only": p.get("intermediates_only", False),
+                     "include_drafts": p.get("include_drafts", False),
+                     "extra_drafts": p.get("extra_drafts") or [],
+                     "drafts": drafts, "results": results, "exit_code": agg_rc}
+        if len(drafts) == 1:
+            audit_rec["draft"] = drafts[0]
+            audit_rec["steps"] = results[0]["steps"] if results else []
+        _audit(audit_rec)
+        first = results[0] if results else {}
+        single = len(drafts) == 1
+        return self._json({
+            "exit_code": agg_rc, "log": "\n".join(log_parts),
+            "action": p["action"], "draft": drafts[0], "drafts": drafts,
+            "extra_drafts": p.get("extra_drafts") or [],
+            "include_drafts": bool(p.get("include_drafts")),
+            "results": results,
+            "steps": first.get("steps") if single else [],
+            "cmd": first.get("cmd", "") if single else "",
+        })
 
     # ── 环境初始化动作 ──────────────────────────────────────────────
     def _handle_env_action(self, body):

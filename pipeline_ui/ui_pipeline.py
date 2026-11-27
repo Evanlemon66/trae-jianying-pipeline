@@ -95,12 +95,16 @@ def append_timing(workdir, step_key, step_label, result, impl=None):
     dprint(f"  📊 耗时 {record['duration_s']:.1f}s → {path}")
 
 
-def save_state(workdir, completed_steps):
+def save_state(workdir, completed_steps, draft_name=None):
     path = _state_path(workdir)
-    state = {
+    # 保留本次运行上下文；draft_name 是布局校验与断点续跑的明确草稿来源。
+    state = load_state(workdir)
+    state.update({
         'completed': list(completed_steps),
         'ts': time.strftime('%Y-%m-%dT%H:%M:%S'),
-    }
+    })
+    if draft_name:
+        state['draft_name'] = draft_name
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
 
@@ -279,7 +283,8 @@ def step_init_draft(workdir, draft_name=None, video_dir=None, video_limit=None,
     if video_dir:
         kwargs['video_dir'] = video_dir
     r = init_draft(**kwargs)
-    return {'ok': r['ok'], 'duration_s': round(time.time() - t0, 1), 'error': r.get('error')}
+    return {'ok': r['ok'], 'duration_s': round(time.time() - t0, 1),
+            'draft_name': r.get('draft_name') or draft_name, 'error': r.get('error')}
 
 
 def step_presets(workdir):
@@ -333,11 +338,20 @@ def step_finalize(workdir):
             'error': None if ok else 'verify failed'}
 
 
-def step_export(workdir, draft_name=None, resolution=None, require_cover=True):
+def step_export(workdir, draft_name=None, resolution=None, require_cover=None, cover_image=None):
     """导出 MP4。调用 .trae/skills/jianying-editor/examples/robust_auto_export.py。
-    其 CLI: robust_auto_export.py <draft_name> <output_path> [--move] [--retries N] [--resolution X]"""
+    其 CLI: robust_auto_export.py <draft_name> <output_path> [--move] [--retries N] [--resolution X]
+
+    require_cover=None 表示自动推断：草稿里存在 draft_cover.jpg（用户上传的封面，
+    或没上传时 init_draft 从首集抽帧生成的）才强制校验封面；两者都没有就只校验 mp4。
+    剪映 5.9 导出不再自动落 `<剧名>-封面.jpg`，所以有草稿封面时用 draft_cover.jpg 补位，
+    避免「视频完整导出却因缺封面判失败」。
+    """
     import subprocess
     t0 = time.time()
+    auto_cover = require_cover is None
+    if require_cover is None:
+        require_cover = bool(cover_image)
 
     if not export_lock.acquire(owner='pipeline_ui export'):
         dprint("  ⚠️ 全局导出锁被占用，取消本次导出")
@@ -405,6 +419,15 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=True):
         if not draft_name:
             return {'ok': False, 'duration_s': round(time.time()-t0, 1), 'error': 'no_draft_name'}
 
+        # 自动推断：草稿里有 draft_cover.jpg（上传封面或抽帧兜底）才要求产物必须带封面
+        if auto_cover and not require_cover:
+            try:
+                from ui_recognize_translate import DRAFT_ROOT as _dr
+                if os.path.isfile(os.path.join(_dr, draft_name, 'draft_cover.jpg')):
+                    require_cover = True
+            except Exception:
+                pass
+
         os.makedirs(workdir, exist_ok=True)
         output_path = os.path.join(os.path.abspath(workdir), f'{draft_name}.mp4')
 
@@ -423,9 +446,19 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=True):
         if resolution:
             cmd += ['--resolution', resolution]
         if not require_cover:
-            # 准入无 cover_job：显式声明"本次不校验封面"，不靠文件存在性猜
+            # 本次没有自定义封面：显式声明"不校验封面"，不靠文件存在性猜
             cmd += ['--no-cover']
-            dprint("  导出三件套口径：无 cover_job → 只校验 mp4 + progress（封面缺失仅记录）")
+            dprint("  导出三件套口径：本次无自定义封面 → 只校验 mp4 + progress（封面缺失仅记录）")
+        else:
+            # 有自定义封面：剪映 5.9 不再自动落 <剧名>-封面.jpg，用草稿封面补位后再过门禁
+            try:
+                from ui_recognize_translate import DRAFT_ROOT as _draft_root
+                draft_cover = os.path.join(_draft_root, draft_name, 'draft_cover.jpg')
+            except Exception:
+                draft_cover = None
+            if draft_cover and os.path.isfile(draft_cover):
+                cmd += ['--cover-fallback-image', draft_cover]
+                dprint(f"  封面补位来源：{draft_cover}")
         timeout = _step_timeout('export', expected_s)
         dprint(f"  导出草稿「{draft_name}」→ {output_path}（时长 {expected_s}s，"
                f"分辨率 {resolution or '沿用剪映当前值'}，导出后搬回 workdir，超时 {timeout}s）")
@@ -548,21 +581,71 @@ STEP_IMPL = {
 }
 
 
+def _export_extra_profiles(base_draft, profiles, cover_fallback="abort"):
+    """多账号：复用已剪好的草稿，只换预设层生成独立草稿并串行导出。
+
+    不重跑任何 UI 步骤（ASR/翻译/人声分离只做一次），走 `rebase_presets.py`
+    的「复制 → 剥离旧预设层 → 合入新组预设 → 导出」链路，与标准串流同源。
+    打印的行格式与控制台多账号识别正则保持一致：
+      `串行导出 i/n: <草稿> → <成品>`
+      `克隆账号预设草稿失败（<组>）: ...`
+      `以下账号草稿导出失败: ...`
+    """
+    import subprocess
+    from export_config import export_mp4_path, preset_profile_name
+
+    repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    script = os.path.join(repo, "pipeline", "rebase_presets.py")
+    if not os.path.isfile(script):
+        dprint(f"  ⚠️ 找不到 {script}，跳过多预设导出")
+        return False
+    total = len(profiles) + 1
+    failed = []
+    for i, prof in enumerate(profiles, start=2):
+        suffix = preset_profile_name(prof) or "copy"
+        new_draft = f"{base_draft}_{suffix}"
+        try:
+            out = export_mp4_path(new_draft)
+        except Exception:
+            out = ""
+        cmd = [sys.executable, script, base_draft, "--profile", prof,
+               "--export", "--overwrite"]
+        if cover_fallback == "source":
+            cmd += ["--cover-fallback", "source"]
+        dprint(f"\n👥 串行导出 {i}/{total}: {new_draft} → {out}")
+        try:
+            rc = subprocess.run(cmd, cwd=repo).returncode
+        except Exception as e:
+            dprint(f"  ❌ 克隆账号预设草稿失败（{prof}）: {e}")
+            failed.append(new_draft)
+            continue
+        if rc != 0:
+            dprint(f"  ❌ 克隆账号预设草稿失败（{prof}）: exit={rc}")
+            failed.append(new_draft)
+        else:
+            dprint(f"  ✅ 账号成品就绪: {new_draft}")
+    if failed:
+        dprint("以下账号草稿导出失败: " + "、".join(failed))
+        return False
+    return True
+
+
 def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None,
                 video_limit=None, video_range=None, normalize=False, export_resolution=None,
-                preset_profile=None, cover_image=None):
+                preset_profile=None, cover_image=None, cover_any_image=False):
     """每个步骤的实参（调度统一 impl(**kw)）。"""
     if step_key == 'init_draft':
         return {'workdir': workdir, 'draft_name': draft_name, 'video_dir': video_dir,
                 'video_limit': video_limit, 'video_range': video_range,
                 'cut_s': cut_s, 'normalize': normalize, 'preset_profile': preset_profile,
-                'cover_image': cover_image}
+                'cover_image': cover_image, 'cover_any_image': cover_any_image}
     if step_key == 'vocal_separate':
         return {'workdir': workdir, 'vocal_mode': vocal_mode}
     if step_key == 'cut_timeline':
         return {'workdir': workdir, 'cut_s': cut_s}
     if step_key == 'export':
-        return {'workdir': workdir, 'draft_name': draft_name, 'resolution': export_resolution}
+        return {'workdir': workdir, 'draft_name': draft_name, 'resolution': export_resolution,
+                'cover_image': cover_image}
     return {'workdir': workdir}
 
 
@@ -596,11 +679,14 @@ def run_pipeline_ui(workdir: str,
                     video_dir: str = None,
                     cut_s: float = None,
                     cover_image: str = None,
+                    cover_any_image: bool = False,
                     video_limit: int = None,
                     video_range: str = None,
                     normalize: bool = False,
                     screen_policy: str = 'primary',
                     preset_profile: str = None,
+                    extra_profiles: list = None,
+                    cover_fallback: str = 'abort',
                     export_resolution: str = None):
     """
     执行纯 UI 自动化 pipeline。
@@ -614,6 +700,36 @@ def run_pipeline_ui(workdir: str,
     """
     os.makedirs(workdir, exist_ok=True)
     skip = set(skip or [])
+
+    # 本次任务的明确草稿名随状态落盘；断点续跑未重复传参时沿用原值。
+    prior_state = load_state(workdir)
+    draft_name = draft_name or prior_state.get('draft_name')
+    if draft_name:
+        save_state(workdir, prior_state.get('completed', []), draft_name=draft_name)
+
+    # 登记产物到 cleanup_manifest.json：清理时按创建时的 scope 判定，不靠命名猜。
+    try:
+        from cleanup import manifest as _cm
+        common = {"run_id": os.path.basename(os.path.abspath(workdir)),
+                  "draft": draft_name or "", "series_dir": video_dir or ""}
+        _cm.record(workdir, _state_path(workdir), "state", "断点续跑状态", **common)
+        _cm.record(workdir, _timings_path(workdir), "intermediate", "阶段耗时", **common)
+        if draft_name:
+            _cm.record(workdir, os.path.join(workdir, f"{draft_name}.mp4"),
+                       "artifact", "UI 导出成品", **common)
+            # 草稿也要登记，否则「连草稿清理」永远找不到归属条目，
+            # 只能清掉几 MB 中间文件而把几 GB 草稿留在剪映草稿箱。
+            try:
+                from ui_recognize_translate import DRAFT_ROOT as _droot
+                _dp = os.path.join(_droot, draft_name)
+            except Exception:
+                _dp = None
+            if _dp and os.path.isdir(_dp):
+                _cm.record(workdir, _dp, "draft", "UI 剪映草稿",
+                           owner={"kind": "draft", "ref": common["run_id"]},
+                           **common)
+    except Exception:
+        pass  # 登记失败不影响主流程
 
     # S3-A2：窗口放置策略（必须在任何 connect_jianying 之前设置）
     from ui_core import set_screen_policy
@@ -710,7 +826,8 @@ def run_pipeline_ui(workdir: str,
         step_t0 = time.time()
         kw = step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s,
                          video_limit, video_range, normalize, export_resolution,
-                         preset_profile=preset_profile, cover_image=cover_image)
+                         preset_profile=preset_profile, cover_image=cover_image,
+                         cover_any_image=cover_any_image)
         ui_calibration.take_trace()          # 清掉轨迹；UI 入参由准入测试记录落盘
         try:
             # step 子预算：用动态超时（准入基线×草稿时长×130%）；
@@ -744,16 +861,25 @@ def run_pipeline_ui(workdir: str,
         # 记录耗时 + 调用函数
         append_timing(workdir, step_key, step_label, result, impl=impl.__name__)
 
-        # 断点续跑状态
+        # 断点续跑状态；init_draft 返回的是实际发布并打开的草稿名。
         if result.get('ok'):
+            if step_key == 'init_draft' and result.get('draft_name'):
+                draft_name = result['draft_name']
             completed.append(step_key)
-            save_state(workdir, completed)
+            save_state(workdir, completed, draft_name=draft_name)
         else:
             dprint(f"\n  ❌ {step_label} 失败，停止 pipeline")
             all_ok = False
             break
 
     total_elapsed = time.time() - overall_t0
+    # 多账号：首组已剪好并导出，其余只换预设层串行导出（不重跑 ASR/翻译/人声分离）
+    if all_ok and extra_profiles and 'export' in completed:
+        if not draft_name:
+            dprint("  ⚠️ 未传 --draft-name，无法推导多预设草稿名，跳过多账号导出")
+        else:
+            dprint(f"\n👥 多账号预设：{', '.join(extra_profiles)}（复用首组草稿，只换预设层）")
+            all_ok = _export_extra_profiles(draft_name, extra_profiles, cover_fallback)
     dprint(f"\n{'='*60}")
     dprint(f"🏁 pipeline_ui {'✅全部完成' if all_ok else '⚠️部分失败'}")
     dprint(f"  总耗时 {total_elapsed:.1f}s  ({total_elapsed/60:.1f}min)")
@@ -804,8 +930,14 @@ def main():
                         help='[2] 时间线裁剪起点（秒）；不传则不裁剪')
     parser.add_argument('--cover-image', dest='cover_image', default=None,
                         help='[0] 封面图片路径；不传则沿用剪映默认（首帧）')
+    parser.add_argument('--cover-any-image', dest='cover_any_image', action='store_true',
+                        help='[0] 封面兜底允许用剧目录任意图片（默认关闭：只认 cover_job 契约图 / '
+                             '封面.*，无则抽帧）')
     parser.add_argument('--profile', dest='preset_profile', default=None, metavar='A',
                         help='[0] 预设组名（presets.json 里的 presets_<组名>），多账号各用各的预设')
+    parser.add_argument('--extra-profiles', dest='extra_profiles', default=None, metavar='B,C',
+                        help='多账号：首组剪完后复用草稿、只换这些预设组再串行导出'
+                             '（不重跑 UI 步骤）；逗号分隔')
     parser.add_argument('--limit', dest='video_limit', type=int, default=None,
                         help='[0] 取前 N 集；默认全部集数')
     parser.add_argument('--video-range', dest='video_range', default=None,
@@ -819,7 +951,13 @@ def main():
     parser.add_argument('--normalize', dest='normalize', action='store_true',
                         help="[0] 强制逐集 HEVC→H.264 重编码（默认关闭：直接引用原始视频，"
                              "剪映 5.9 原生支持 HEVC，首次建稿从 ~85 分钟降到秒级）")
+    parser.add_argument('--cover-fallback', dest='cover_fallback',
+                        choices=['abort', 'source'], default='abort',
+                        help='多账号换预设时组封面缺失的兜底：abort=抽帧/中止（默认），'
+                             'source=复用源草稿封面')
     args = parser.parse_args()
+
+    extra_profiles = [p.strip() for p in (args.extra_profiles or "").split(",") if p.strip()]
 
     _power_keepalive(True)
     try:
@@ -834,11 +972,14 @@ def main():
             video_dir=args.video_dir,
             cut_s=args.cut_s,
             cover_image=args.cover_image,
+            cover_any_image=args.cover_any_image,
             video_limit=args.video_limit,
             video_range=args.video_range,
             normalize=args.normalize,
             screen_policy=args.screen_policy,
             preset_profile=args.preset_profile,
+            extra_profiles=extra_profiles,
+            cover_fallback=args.cover_fallback,
             export_resolution=args.export_resolution,
         )
     finally:

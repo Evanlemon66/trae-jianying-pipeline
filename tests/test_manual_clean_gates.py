@@ -148,7 +148,28 @@ BASE = "608a227"
 
 # 本批确认的改动面（相对 BASE）。下一批换起点时整体替换。
 # 上一批的清单已随提交清空：新改动必须显式登记，否则闸3.4 直接报错。
-BATCH_CHANGED = set()
+# 本轮登记：Console 生命周期/历史字段/停止进程树、环境配置键迁移（jy_presets_root）、
+# UI 准入与校准，以及对应测试；watcher 侧仍由闸3.1–3.2 硬拦。
+BATCH_CHANGED = {
+    "pipeline/batch_runner.py",
+    "pipeline/doctor_core.py",
+    "pipeline/export_config.py",
+    "pipeline_ui/console/app.py",
+    "pipeline_ui/console/envinit.py",
+    "pipeline_ui/console/runner.py",
+    "pipeline_ui/console/status.py",
+    "pipeline_ui/console/static/api.js",
+    "pipeline_ui/console/static/app.js",
+    "pipeline_ui/console/static/env.js",
+    "pipeline_ui/console/static/style.css",
+    "pipeline_ui/console/static/view.js",
+    "pipeline_ui/init_draft.py",
+    "pipeline_ui/ui_pipeline.py",
+    "pipeline_ui/ui_verify.py",
+    "tests/test_env_presets_save.py",
+    "tests/test_path_config.py",
+    "tests/test_ui_pipeline_failures.py",
+}
 
 
 def git(*args):
@@ -191,7 +212,33 @@ OTHER_LINE = {"lib/failure_class.py", "lib/jy_page_detect.py", "pipeline/verify_
               "pyproject.toml", "CONTRIBUTING.md",
               ".trae/skills/jianying-editor/SKILL.md",
               "docs/manual-entry-real-run.md", "docs/project_status.md",
+              "pipeline/step_cache.py", "tests/test_stage_rerun.py",
               ".gitignore"}
+
+# 内部文档迁移：开发设计/计划文档统一迁入 .trae/documents/{active,archive}
+# 并从 Git 取消跟踪。旧路径在 `git diff BASE` 里只表现为删除，不计入代码变更面。
+DOC_MOVED = {
+    "docs/console-doctor-followup-implementation.md", "docs/manual-entry-real-run.md",
+    "docs/project_status.md", "docs/stability-risks.md",
+    "docs/watcher-vs-script-parity.md", "docs/web-console-plan.md", "docs/web上公网.md",
+    "specs/artifact-freshness/spec.md",
+    "specs/console-progress-eta/checklist.md", "specs/console-progress-eta/spec.md",
+    "specs/console-progress-eta/tasks.md",
+    "specs/console-resume-cache/spec.md", "specs/console-resume-cache/tasks.md",
+    "specs/died-late-escape/spec.md", "specs/died-late-escape/tasks.md",
+    "specs/docs-consistency/spec.md", "specs/docs-consistency/tasks.md",
+    "specs/draft-naming-collision/spec.md", "specs/draft-naming-collision/tasks.md",
+    "specs/export-parity/spec.md", "specs/export-parity/tasks.md",
+    "specs/multi-account-todo.md",
+    "specs/r04-r05-fail-closed/spec.md", "specs/r04-r05-fail-closed/tasks.md",
+    "specs/stage-rerun/spec.md",
+    "specs/ui-admission-launch/spec.md", "specs/ui-admission-launch/tasks.md",
+    "specs/watcher-hardening/spec.md",
+    "specs/watcher-script-parity/spec.md", "specs/watcher-script-parity/tasks.md",
+    "specs/web-console/spec.md", "specs/web-console/tasks.md",
+    "spec.md", "tasks.md", "checklist.md",
+    "pipeline_ui/docs/ui-track-ledger-design.md",
+}
 
 check("闸3.1 watcher 侧改动仅限本批声明",
       not ((changed & WATCHER_FILES) - BATCH_CHANGED),
@@ -201,7 +248,8 @@ check("闸3.3 默认路径的 8 个文件仅限本批声明",
       not ((changed & RESTORED_FILES) - BATCH_CHANGED),
       sorted((changed & RESTORED_FILES) - BATCH_CHANGED))
 check("闸3.4 变更面仅限本批已确认的文件",
-      not (changed - OTHER_LINE - BATCH_CHANGED), sorted(changed - OTHER_LINE - BATCH_CHANGED))
+      not (changed - OTHER_LINE - BATCH_CHANGED - DOC_MOVED),
+      sorted(changed - OTHER_LINE - BATCH_CHANGED - DOC_MOVED))
 
 head_src = git("show", f"{BASE}:pipeline/stream_manifest.py")
 head_lines = head_src.splitlines()
@@ -581,6 +629,94 @@ sm.record("剧E", source_dir=bad, export_file=os.path.join(bba, "剧E.mp4"))
 rc_bad, out_bad = capture(lambda: ma.archive("剧E"))
 check("A14 三件套不全 → 阻断且不搬", rc_bad == 1 and os.path.isdir(bba) and "三件套不完整" in out_bad,
       (rc_bad, out_bad))
+
+# ── 功能用例：归档并清理（步骤 1 成功才进步骤 2）─────────────────────
+print("\n== 功能用例 archive --clean-after：归档成功才清理 ==")
+groot = os.path.join(TMP, "case_archive_clean")
+gsrc = os.path.join(groot, "series", "剧G")
+os.makedirs(gsrc)
+with open(os.path.join(gsrc, "s1.mp4"), "wb") as f:
+    f.write(b"g" * 256)  # 源视频本体在剧集目录里，必须原地保留
+gjy = os.path.join(gsrc, "__jycache__")
+os.makedirs(gjy)
+gmedia = os.path.join(gjy, "cache1.mp4")
+with open(gmedia, "wb") as f:
+    f.write(b"c" * 256)
+gwork = os.path.join(groot, "pipeline", "_work_g")
+os.makedirs(gwork)
+with open(os.path.join(gwork, "x.tmp"), "wb") as f:
+    f.write(b"w")
+gba, gbb = os.path.join(EXPORT, "剧G"), os.path.join(EXPORT, "剧G_b")
+make_bundle(gba, "剧G")
+make_bundle(gbb, "剧G_b")
+gda, gdb = os.path.join(DRAFTS, "剧G"), os.path.join(DRAFTS, "剧G_b")
+for d in (gda, gdb):
+    os.makedirs(d)
+    with open(os.path.join(d, "draft_content.json"), "w", encoding="utf-8") as f:
+        json.dump({"materials": {"videos": [{"path": gmedia}]}}, f)
+sm.MANIFEST_DIR = os.path.join(groot, "manifests")
+os.makedirs(sm.MANIFEST_DIR, exist_ok=True)
+sm.record("剧G", source_dir=gsrc, jycache_dir=gjy, workdir=gwork,
+          export_file=os.path.join(gba, "剧G.mp4"), draft_dir=gda)
+
+old_argv = sys.argv
+sys.argv = ["stream_manifest.py", "archive", "--manual", "--job", "剧G",
+            "--clean-after", "--include-drafts", "--manifest-dir", sm.MANIFEST_DIR,
+            "--archive-root", ARCH]
+active["on"] = True
+rc_g, out_g = capture(sm.main)
+active["on"] = False
+sys.argv = old_argv
+check("G1 组合流程返回 0 并打印两个步骤",
+      rc_g == 0 and "步骤 1/2" in out_g and "步骤 2/2" in out_g, (rc_g, out_g))
+check("G2 成品已归档且导出根下消失",
+      os.path.isdir(os.path.join(ARCH, "剧G"))
+      and not os.path.exists(gba) and not os.path.exists(gbb))
+check("G3 归档后的成品未被步骤 2 再删",
+      os.path.isfile(os.path.join(ARCH, "剧G", "剧G.mp4"))
+      and os.path.isfile(os.path.join(ARCH, "剧G_b", "剧G_b.mp4")))
+check("G4 中间产物与同计划草稿均已清掉",
+      not os.path.exists(gjy) and not os.path.exists(gwork)
+      and not os.path.exists(gda) and not os.path.exists(gdb))
+check("G5 源剧集目录与源视频原地不动",
+      os.path.isdir(gsrc) and os.path.isfile(os.path.join(gsrc, "s1.mp4")))
+
+# 归档失败边界：成品三件套不全 → 步骤 1 阻断 → 步骤 2 整体不执行
+hsrc = os.path.join(groot, "series", "剧H")
+os.makedirs(hsrc)
+with open(os.path.join(hsrc, "s1.mp4"), "wb") as f:
+    f.write(b"h" * 128)
+hjy = os.path.join(hsrc, "__jycache__")
+os.makedirs(hjy)
+hmedia = os.path.join(hjy, "cache1.mp4")
+with open(hmedia, "wb") as f:
+    f.write(b"c" * 128)
+hwork = os.path.join(groot, "pipeline", "_work_h")
+os.makedirs(hwork)
+hba = os.path.join(EXPORT, "剧H")
+os.makedirs(hba)
+with open(os.path.join(hba, "剧H.mp4"), "wb") as f:
+    f.write(b"x")
+hda = os.path.join(DRAFTS, "剧H")
+os.makedirs(hda)
+with open(os.path.join(hda, "draft_content.json"), "w", encoding="utf-8") as f:
+    json.dump({"materials": {"videos": [{"path": hmedia}]}}, f)
+sm.record("剧H", source_dir=hsrc, jycache_dir=hjy, workdir=hwork,
+          export_file=os.path.join(hba, "剧H.mp4"), draft_dir=hda)
+
+old_argv = sys.argv
+sys.argv = ["stream_manifest.py", "archive", "--manual", "--job", "剧H",
+            "--clean-after", "--include-drafts", "--manifest-dir", sm.MANIFEST_DIR,
+            "--archive-root", ARCH]
+active["on"] = True
+rc_h, out_h = capture(sm.main)
+active["on"] = False
+sys.argv = old_argv
+check("G6 归档阻断时返回非 0 且明示跳过清理",
+      rc_h != 0 and "归档未全部成功" in out_h, (rc_h, out_h))
+check("G7 失败边界：成品 / 中间产物 / 草稿全部原位保留",
+      os.path.isdir(hba) and os.path.isdir(hjy) and os.path.isdir(hwork)
+      and os.path.isdir(hda), out_h)
 
 # ── 功能用例：verify（对账 0 残留 → 造残留 → 非 0）───────────────────
 print("\n== 功能用例 verify：对账 / staging / 中间产物引用 ==")

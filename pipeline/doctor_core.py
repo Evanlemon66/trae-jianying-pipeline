@@ -351,7 +351,7 @@ def config_paths():
         ("deps_root", "依赖根目录", paths.get("deps_root", ""), False, "JY_DEPS_ROOT"),
         ("jianying_dir", "剪映安装目录", paths.get("jianying_dir", ""), False, "JY_JIANYING_DIR"),
         ("projects_root", "剪映草稿根目录", paths.get("projects_root", ""), False, "JY_PROJECTS_ROOT"),
-        ("presets_root", "剪映组合预设库", paths.get("presets_root", ""), False, "JY_PRESETS_ROOT"),
+        ("jy_presets_root", "剪映组合预设库", paths.get("jy_presets_root", ""), False, "JY_PRESETS_ROOT"),
         ("jianying_log_dir", "剪映日志目录", paths.get("jianying_log_dir", ""), False, "JY_JIANYING_LOG_DIR"),
         ("series_root", "短剧素材根目录", paths.get("series_root", ""), False, "JY_SERIES_ROOT"),
         ("archive_root", "归档/备份根目录", paths.get("archive_root", ""), True, "JY_ARCHIVE_ROOT"),

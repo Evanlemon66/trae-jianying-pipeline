@@ -218,11 +218,14 @@ def _orphan_export_residue(index, manifests, group, profile=None):
 
 
 def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
-               intermediates_only=False):
+               intermediates_only=False, archive_clean=False, extra_drafts=None):
     """纯判定：只读清单字段 + 磁盘事实，返回 (items, conflicts, errors)。
 
     items: {action, label, kind, path, reason, version, size}
-    action ∈ delete / keep / protected / warn / error
+    action ∈ delete / keep / protected / warn / error。
+    中间目录若依赖同计划删除的草稿，会带 depends_on；执行时任何一个依赖
+    草稿未成功删除，该中间目录必须跳过。extra_drafts 只接受当前扫描确认
+    仍引用本计划中间目录的草稿名，绝不按前端传入的路径直接删除。
     """
     items, conflicts, errors = [], [], []
     group = list(dict.fromkeys(group))
@@ -231,36 +234,133 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
         source_dir = source_dir or ((manifests[name][1].get("paths") or {})
                                     .get("source_dir") or "")
 
-    def add(action, label, kind, path, reason="", version=None):
-        items.append({"action": action, "label": label, "kind": kind, "path": path,
-                      "reason": reason, "version": version, "size": 0})
+    def add(action, label, kind, path, reason="", version=None, **fields):
+        item = {"action": action, "label": label, "kind": kind, "path": path,
+                "reason": reason, "version": version, "size": 0}
+        item.update(fields)
+        items.append(item)
 
+    drafts_root = _drafts_root()
+    owners = _referenced_owners(drafts_root) if not profile else {}
+    allow_drafts = bool(include_drafts and not profile
+                        and (not intermediates_only or archive_clean))
+
+    # 先收集共享中间目录和全部真实引用者，用它约束“添加引用者”白名单。
+    shared, seen_shared = [], set()
     if not profile:
-        seen = set()
         for name in group:
             paths = manifests[name][1].get("paths") or {}
             for kind in ("jycache_dir", "workdir"):
                 p = paths.get(kind)
-                if not p or _real(p) in seen:
+                if not p or _real(p) in seen_shared:
                     continue
-                seen.add(_real(p))
-                if not _exists(p):
-                    continue
-                why = _protected(p, source_dir)
-                if why:
-                    add("protected", kind, kind, p, why)
-                    continue
-                owners = _referenced_owners(_drafts_root())
-                if owners is None:
-                    add("keep", kind, kind, p, "无法确认草稿引用关系，保守保留")
-                    continue
-                refs = _referencing_drafts(p, owners)
-                if refs:
-                    add("keep", kind, kind, p,
-                        "仍被草稿引用: " + "、".join(refs[:3])
-                        + ("…" if len(refs) > 3 else ""))
-                    continue
-                add("delete", kind, kind, p)
+                seen_shared.add(_real(p))
+                if _exists(p):
+                    shared.append((kind, p))
+    refs_by_path = {}
+    eligible_refs = set()
+    if owners is not None:
+        for kind, p in shared:
+            if _protected(p, source_dir):
+                continue
+            refs = _referencing_drafts(p, owners)
+            refs_by_path[_real(p)] = refs
+            eligible_refs.update(refs)
+
+    def verified_ref_dir(name):
+        """只接受草稿根下、内容 JSON 已成功扫描的直接子草稿。"""
+        if not drafts_root or name not in (owners or {}):
+            return ""
+        p = os.path.join(drafts_root, name)
+        if _real(os.path.dirname(p)) != _real(drafts_root):
+            return ""
+        if not _isdir(p) or not _isfile(os.path.join(p, "draft_content.json")):
+            return ""
+        return p
+
+    # 草稿先进入计划，供中间目录计算依赖；实际执行仍按拓扑顺序排序。
+    seen_drafts, planned_drafts, planned_names = set(), {}, set()
+    if allow_drafts:
+        for prof in sorted(index):
+            ent = index[prof]
+            p = ent.get("draft_dir") or ""
+            if not p or _real(p) in seen_drafts:
+                continue
+            seen_drafts.add(_real(p))
+            if not _exists(p):
+                continue
+            why = _protected(p, source_dir)
+            if why:
+                add("protected", "draft_dir", "draft_dir", p, why,
+                    draft=ent["draft"])
+                continue
+            add("delete", "draft_dir", "draft_dir", p, "", prof,
+                draft=ent["draft"])
+            planned_drafts[ent["draft"]] = p
+            planned_names.add(ent["draft"])
+
+        selected = list(dict.fromkeys(
+            str(x or "").strip() for x in (extra_drafts or []) if str(x or "").strip()))
+        for name in selected:
+            p = verified_ref_dir(name)
+            if name not in eligible_refs or not p:
+                add("error", name, "draft_dir", "",
+                    "所选草稿不是当前可核验的中间目录引用者，未加入删除计划")
+                errors.append(name)
+                continue
+            if _real(p) in seen_drafts:
+                continue
+            seen_drafts.add(_real(p))
+            why = _protected(p, source_dir)
+            if why:
+                add("protected", "draft_dir", "draft_dir", p, why, draft=name)
+                continue
+            add("delete", "draft_dir", "draft_dir", p,
+                "用户选择加入：该草稿仍引用本计划中间产物", draft=name)
+            planned_drafts[name] = p
+            planned_names.add(name)
+    elif extra_drafts:
+        add("error", "extra_drafts", "draft_dir", "",
+            "添加引用者必须与“连同剪映草稿删除”一起使用")
+        errors.append("extra_drafts")
+
+    for kind, p in shared:
+        why = _protected(p, source_dir)
+        if why:
+            add("protected", kind, kind, p, why)
+            continue
+        if owners is None:
+            add("keep", kind, kind, p, "无法确认草稿引用关系，保守保留")
+            continue
+        refs = refs_by_path.get(_real(p), [])
+        remaining = [n for n in refs if n not in planned_names]
+        planned_refs = [n for n in refs if n in planned_names]
+        if remaining:
+            ref_items = []
+            for name in remaining:
+                ddir = verified_ref_dir(name)
+                block = _protected(ddir, source_dir) if ddir else "草稿路径不可核验"
+                ref_items.append({
+                    "draft": name, "draft_dir": ddir,
+                    "selectable": bool(allow_drafts and ddir and not block),
+                    "reason": block or ("需启用连草稿清理" if not allow_drafts else ""),
+                })
+            reason = "仍被草稿引用: " + "、".join(remaining)
+            if planned_refs:
+                reason += "；同计划删除: " + "、".join(planned_refs)
+            add("keep", kind, kind, p, reason,
+                referencers=ref_items, planned_referencers=planned_refs)
+            continue
+        if refs:
+            depends = [planned_drafts[n] for n in refs if n in planned_drafts]
+            if len(depends) != len(refs):
+                add("keep", kind, kind, p, "无法核验全部同计划引用草稿，保守保留")
+                continue
+            add("delete", kind, kind, p,
+                "待删除——需在草稿删除成功后执行: " + "、".join(refs),
+                depends_on=depends, draft_dependencies=refs)
+            continue
+        add("delete", kind, kind, p)
 
     if not intermediates_only:
         targets = [profile] if profile else sorted(index)
@@ -322,21 +422,6 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
                 continue
             add(*t)
 
-    if include_drafts and not profile and not intermediates_only:
-        seen = set()
-        for prof in sorted(index):
-            p = index[prof].get("draft_dir") or ""
-            if not p or _real(p) in seen:
-                continue
-            seen.add(_real(p))
-            if not _exists(p):
-                continue
-            why = _protected(p, source_dir)
-            if why:
-                add("protected", "draft_dir", "draft_dir", p, why)
-                continue
-            add("delete", "draft_dir", "draft_dir", p)
-
     return items, conflicts, errors
 
 
@@ -364,7 +449,8 @@ def _mark_cleaned(ent, profile):
 
 
 def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
-        intermediates_only=False, profile=None, force=False, manifest_dir=None):
+        intermediates_only=False, profile=None, force=False, manifest_dir=None,
+        archive_clean=False, extra_drafts=None):
     """手工清理单部剧；返回 0/1/2（与默认 clean 的 rc 语义一致）。"""
     if manifest_dir:
         sm.MANIFEST_DIR = os.path.abspath(manifest_dir)
@@ -394,17 +480,29 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
     print(f"清理 [{title}]（手工判定层，profile={profile or '全部'}）:")
     print("  [模式] 只读清单 + 磁盘事实；不读 job.json / cover_job / 锁状态文件")
     if intermediates_only:
-        print("  [模式] intermediates-only：只清 __jycache__ / _work_*")
+        print("  [模式] intermediates-only：只清 __jycache__ / _work_*，成品不动"
+              + ("；归档后流程可显式连草稿删除" if archive_clean and include_drafts else ""))
     elif profile:
         print(f"  [模式] 单版本清理：共享中间产物保留（共 {len(index)} 个版本）")
 
     items, conflicts, errors = build_plan(
         index, group, manifests, include_drafts=include_drafts, profile=profile,
-        intermediates_only=intermediates_only)
+        intermediates_only=intermediates_only, archive_clean=archive_clean,
+        extra_drafts=extra_drafts)
 
     total = 0
     ready = []
     seen = set()
+
+    def emit_meta(it):
+        if not dry_run or not (it.get("referencers") or it.get("depends_on")
+                               or it.get("planned_referencers")):
+            return
+        meta = {k: it[k] for k in (
+            "action", "label", "kind", "path", "reason", "referencers",
+            "planned_referencers", "depends_on", "draft_dependencies") if k in it}
+        print("  [plan-meta] " + json.dumps(meta, ensure_ascii=False))
+
     for it in items:
         act, label, p, reason = it["action"], it["label"], it["path"], it["reason"]
         if p:
@@ -423,14 +521,18 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
             continue
         if act == "keep":
             print(f"  [保留] {label}: {p}（{reason}）")
+            emit_meta(it)
             continue
         it["size"] = sm._entry_size(it["kind"], p)
         total += it["size"]
         ready.append(it)
-        print(f"  [{'计划' if dry_run else '待删'}] {label}: {p} ({sm._fmt(it['size'])})")
+        suffix = f"（{reason}）" if reason else ""
+        print(f"  [{'计划' if dry_run else '待删'}] {label}: {p} "
+              f"({sm._fmt(it['size'])}){suffix}")
+        emit_meta(it)
     print(f"  合计: {sm._fmt(total)}")
     if errors:
-        print("  [中止] 清单存在无法定位的成品，未执行任何删除")
+        print("  [中止] 计划存在错误，未执行任何删除")
         return 2
     if conflicts:
         if force:
@@ -461,8 +563,21 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
         print(f"  [锁] {lock_note}")
     try:
         deleted = []
+        deleted_drafts = set()
+        had_failures = False
+        # 无依赖的中间产物/成品仍先删；草稿其次；依赖这些草稿的目录最后。
+        ready.sort(key=lambda it: (2 if it.get("depends_on") else
+                                   1 if it.get("kind") == "draft_dir" else 0))
         for it in ready:
             label, p = it["label"], it["path"]
+            deps = it.get("depends_on") or []
+            missing_deps = [d for d in deps if _real(d) not in deleted_drafts]
+            if missing_deps:
+                had_failures = True
+                names = it.get("draft_dependencies") or missing_deps
+                print(f"  [跳过] {label}: {p}（引用草稿未成功删除: "
+                      + "、".join(names) + "）")
+                continue
             if label == "progress_side":
                 print(f"  [心跳] {p}（残留，随成品目录一并清理）")
             if os.path.isdir(p):
@@ -471,12 +586,16 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
                 try:
                     os.remove(p)
                 except OSError as e:
+                    had_failures = True
                     print(f"  [fail] {label}: {e}")
                     continue
             if not os.path.exists(p):
                 print(f"  [已删] {label}: {p} ({sm._fmt(it['size'])})")
                 deleted.append(it)
+                if it.get("kind") == "draft_dir":
+                    deleted_drafts.add(_real(p))
             else:
+                had_failures = True
                 print(f"  [失败] {label}: {p}")
         marks = [it for it in deleted
                  if it["kind"] == "export_bundle"
@@ -487,7 +606,7 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
         mg.release_export_lock()
     if source_dir:
         print(f"  （源视频目录保留不动: {source_dir}）")
-    return 0
+    return 1 if had_failures else 0
 
 
 def main(opt):
@@ -510,7 +629,8 @@ def main(opt):
                  include_drafts=opt.get("include_drafts", False),
                  require_receipts=opt.get("require_receipts", False),
                  intermediates_only=opt.get("intermediates_only", False),
-                 profile=opt.get("profile"), force=opt.get("force", False))
+                 profile=opt.get("profile"), force=opt.get("force", False),
+                 extra_drafts=opt.get("extra_drafts") or [])
         if rc != 0:
             skipped.append(n)
         print()

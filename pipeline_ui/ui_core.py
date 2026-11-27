@@ -1821,11 +1821,17 @@ def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None)
         seg_ok = segs is not None and segs >= 2
         expect_txt = '≥2'
     else:
-        seg_ok = segs == int(expect_segments)
-        expect_txt = str(int(expect_segments))
+        exp = int(expect_segments)
+        # 只允许「多」不允许「少」：缩略图里的白色内容（白衣/白背景人像）会被数成
+        # 一条描边线，把某一段劈成两截（实测第01集 173+130 正好等于该段应有的 302px），
+        # 全选其实成功了却判成失败。少一条线一定是真的漏选，仍然判失败。
+        seg_ok = segs is not None and exp <= segs <= exp + 2
+        expect_txt = f'≥{exp}（容忍缩略图白线干扰，最多 +2）'
     ok = tc_ok and seg_ok
     tc_why = '00:00:00 通过' if tc_ok else ('未通过: ' + (tc_err or tc_text or '非零'))
     seg_why = f'期望 {expect_txt}' + ('' if seg_ok else '，未通过') + (f'，{seg_err}' if seg_err else '')
+    if seg_ok and expect_segments is not None and segs != int(expect_segments):
+        seg_why += f'（多出 {segs - int(expect_segments)} 条，疑似缩略图白色内容，按全选通过）'
     dprint(f"  {'✅' if ok else '⚠️'} 选中取证: 时间码={tc_text or '未读到'}（{tc_why}）；"
            f"主轨白描边 {len(line_xs)} 条 x={line_xs} → {segs} 段（{seg_why}）；"
            f"键盘焦点={focus_ok}")

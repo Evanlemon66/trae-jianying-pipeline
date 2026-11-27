@@ -14,6 +14,10 @@
     guide: null,         // 首屏环境盘点摘要（失败/警告数）
     historyQuery: "",
     historyStatus: "all",
+    historyPage: 1,
+    historyTab: "console", // console / external / manual
+    externalPage: 1,
+    pageSize: 20,        // 历史 / 外部任务记录每页条数
     archQuery: "",
     config: null,
     series: [],
@@ -21,13 +25,20 @@
     uiStages: [],        // UI 自动剪辑链路的阶段表（与串流不同）
     run: null,
     queue: 0,
+    pending: [],            // 已提交、尚未开始执行的排队任务（FIFO）
+    currentDismissed: null,  // 终态任务超时收起后，用于空态提示
     lock: null,
     external: null,
     manifests: [],
     archiveDraft: "",
+    archiveDrafts: [],       // 归档页多选草稿（批量归档/清理）
+    archiveIncludeDrafts: false,
+    archiveAction: "archive",
+    archiveIntermediates: false,
     lastPlan: null,
     history: [],
     externalHistory: [],
+    manualHistory: [],
     detail: null,
     coverInfo: null,
     runTab: "edit",      // 任务页：edit=剪辑任务 / export=导出任务
@@ -56,7 +67,8 @@
       delay: "",
       resolution: "",
       vocal: "none",
-      normalize: false
+      normalize: false,
+      coverAny: false      // 封面兜底允许用剧目录任意图片（默认关闭）
     }
   };
 
@@ -132,18 +144,31 @@
       t.addEventListener("click", () => { location.hash = "#/" + t.dataset.page; });
     });
     // 状态栏胶囊：服务 → Console 服务页签；任务 / 导出锁 → 任务页
+    // 有排队任务时，点「当前任务」额外滚到排队列表，直接看到排队的是什么。
     $$(".sb-link").forEach((el) => {
       el.addEventListener("click", () => {
         const target = el.dataset.goto;
         if (target === "env-service") {
           goPage("env", () => { if (window.Env) window.Env.openService(); });
         } else {
-          goPage("run");
+          const hasQueue = (state.pending || []).length > 0;
+          goPage("run", hasQueue ? () => {
+            requestAnimationFrame(() => {
+              const box = document.querySelector("#status-area .pending-box");
+              if (box) box.scrollIntoView({ behavior: "smooth", block: "center" });
+            });
+          } : null);
         }
       });
     });
     // 空态 / 引导条里的「去某页」按钮
     document.addEventListener("click", (e) => {
+      const manualHistoryLink = e.target.closest("[data-goto-manual-history]");
+      if (manualHistoryLink) {
+        state.focusManualHistory = true;
+        goPage("history");
+        return;
+      }
       const btn = e.target.closest("[data-goto-page]");
       if (btn) goPage(btn.dataset.gotoPage);
     });
@@ -162,17 +187,46 @@
       : '<i class="dot err"></i>连接断开';
   }
 
+  // 状态栏文本转义（app.js 没有共享的 esc）
+  function escAttr(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
   function updateStatusbar() {
     const run = state.run;
     const taskEl = $("#sb-task");
     if (taskEl) {
       if (!run) {
-        taskEl.textContent = "空闲";
+        // 空闲/排队也带状态圆点，与左侧「服务」、右侧「导出锁」的展示保持一致
+        if (state.queue > 0) {
+          taskEl.innerHTML = '<i class="dot pending"></i>排队 ' + state.queue;
+          taskEl.title = "当前没有运行中的任务，" + state.queue + " 个任务排队中";
+        } else {
+          taskEl.innerHTML = '<i class="dot ok"></i>空闲';
+          taskEl.title = "当前没有运行中的任务";
+        }
       } else {
-        const label = { queued: "排队中", running: "运行中",
+        const label = { queued: "等待执行", running: "运行中",
                         succeeded: "成功", failed: "失败", stopped: "已停止" }[run.status] || run.status;
         const stage = run.stage ? run.stage.label : "等待阶段";
-        taskEl.textContent = label + " · " + stage;
+        // 任务名：优先剧名（series_dir 末段），没有则退回草稿名 / 运行 ID
+        const series = (run.series_dir || "").split(/[\\/]/).filter(Boolean).pop() || "";
+        const name = series || run.draft_name || run.id || "";
+        // 状态色调：运行中=品牌蓝，成功=绿，失败=红，已停止=橙，等待=灰
+        const tone = { running: "running", queued: "queued", succeeded: "succeeded",
+                       failed: "failed", stopped: "stopped" }[run.status] || "queued";
+        const dotTone = { running: "busy", queued: "pending", succeeded: "ok",
+                          failed: "err", stopped: "warn" }[run.status] || "pending";
+        // 顺序：剧名 · 阶段 · 状态（带色渲染）
+        taskEl.innerHTML =
+          (name ? `<span class="sb-task-name" title="${escAttr(name)}">${escAttr(name)}</span>
+                   <span class="sb-task-dot">·</span>` : "")
+          + `<span class="sb-task-stage">${escAttr(stage)}</span>
+             <span class="sb-task-dot">·</span>
+             <span class="sb-task-state ${tone}"><i class="dot ${dotTone}"></i>${escAttr(label)}</span>`;
+        taskEl.title = "当前任务：" + (run.draft_name || run.series_dir || run.id || "");
       }
     }
     const lockEl = $("#sb-lock");
@@ -404,6 +458,8 @@
     f.export = exp ? exp.checked : true;
     const nz = $('[data-field="normalize"]', page);
     f.normalize = nz ? nz.checked : false;
+    const ca = $('[data-field="coverAny"]', page);
+    f.coverAny = ca ? ca.checked : false;
     const cf = $('[data-field="coverFallback"]', page);
     f.coverFallback = cf ? cf.checked : false;
   }
@@ -411,10 +467,6 @@
   function syncRun() {
     const page = $("#page-run");
     if (!page) return;
-    // UI 自动剪辑底层只能生成一个草稿：多选回落为单选（保留最先勾选的那组）
-    if (state.form.mode === "ui" && state.form.profiles.length > 1) {
-      state.form.profiles.length = 1;
-    }
     const pickBox = $("[data-profile-picks]", page);
     const pickList = pickBox && pickBox.querySelector(".pick-list");
     const uiFlag = state.form.mode === "ui" ? "1" : "0";
@@ -460,8 +512,8 @@
     }
     const start = $("#btn-start", page);
     if (start) {
-      start.disabled = running;
-      start.title = running ? "任务运行中，请先停止或等待完成" : "提交任务";
+      start.disabled = false;  // 运行中也可提交，进入排队
+      start.title = running ? "提交后进入排队，当前任务结束后按顺序执行" : "提交任务";
     }
   }
 
@@ -477,8 +529,9 @@
       selection: { mode: f.sel_mode },
       cut: numberOrNull(f.cut),
       cover_image: f.cover,
-      profiles: f.mode === "ui" ? f.profiles.slice(0, 1) : f.profiles.slice(),
-      cover_fallback: (f.mode !== "ui" && f.profiles.length > 1 && f.coverFallback) ? "source" : "",
+      profiles: f.profiles.slice(),
+      cover_fallback: (f.profiles.length > 1 && f.coverFallback) ? "source" : "",
+      cover_any_image: !!f.coverAny,
       export: f.export,
       draft_prefix: f.prefix,
       retries: numberOrNull(f.retries),
@@ -508,19 +561,41 @@
   }
 
   function updateStatus() {
-    const area = $("#status-area");
-    if (area) area.innerHTML = View.statusCard(state.run, state.queue,
-      stageList(state.run && state.run.mode));
-    const exArea = $("#status-area-export");
-    if (exArea) exArea.innerHTML = View.statusCard(state.run, state.queue,
-      stageList(state.run && state.run.mode));
+    // SSE 每秒刷新只更新内容，保留用户已展开的实时日志，避免 details 被重建后收回。
+    function renderStatus(area) {
+      if (!area) return;
+      const folds = Array.from(area.querySelectorAll("details.log-fold"));
+      const openStates = folds.map((el) => el.open);
+      area.innerHTML = View.statusCard(state.run, state.queue,
+        stageList(state.run && state.run.mode), state.currentDismissed,
+        state.pending);
+      Array.from(area.querySelectorAll("details.log-fold")).forEach((el, i) => {
+        if (openStates[i]) el.open = true;
+      });
+    }
+    renderStatus($("#status-area"));
+    renderStatus($("#status-area-export"));
     const stop = $("#btn-stop");
     if (stop) stop.disabled = !(state.run && state.run.status === "running");
     const exStop = $("#btn-export-stop");
     if (exStop) exStop.disabled = !(state.run && state.run.status === "running");
     const exStart = $("#btn-export-start");
-    if (exStart) exStart.disabled = !!(state.run && state.run.status === "running");
+    if (exStart) exStart.disabled = false;  // 运行中也可提交，进入排队
     updateStatusbar();
+  }
+
+  // 提交结果：忙时进入队列（第 N 位），空闲时立即执行
+  function syncSubmitted(res) {
+    state.run = res.run;
+    state.queue = res.queue || 0;
+    state.pending = res.pending || [];
+  }
+
+  function submittedToast(res, label) {
+    const pos = (res && res.queued_position) || 0;
+    const id = (res && (res.submitted || (res.run && res.run.id))) || "";
+    if (pos > 0) toast("已加入队列（第 " + pos + " 位）：" + id, "warn");
+    else toast(label + "：" + id, "ok");
   }
 
   // ── 预设组多选（勾选顺序 = 账号顺序）───────────────────────────
@@ -532,7 +607,7 @@
     const hint = $("#prof-hint", page);
     if (hint) hint.textContent = View.profileHint(state);
     const cfField = $("#f-cover-fallback-field", page);
-    if (cfField) cfField.hidden = !(state.form.mode !== "ui" && state.form.profiles.length > 1);
+    if (cfField) cfField.hidden = !(state.form.profiles.length > 1);
   }
 
   function toggleProfile(name, on) {
@@ -540,7 +615,6 @@
     const i = list.indexOf(name);
     if (on && i < 0) list.push(name);
     else if (!on && i >= 0) list.splice(i, 1);
-    if (state.form.mode === "ui" && list.length > 1) list.length = 1;
     renderProfilePicks();
     syncRun();
   }
@@ -804,9 +878,9 @@
           setBusy(btn, true);
           try {
             const res = await API.runExportOnly(p);
-            state.run = res.run;
+            syncSubmitted(res);
             updateStatus();
-            if (res.run) toast("导出任务已提交：" + res.run.id, "ok");
+            submittedToast(res, "导出任务已提交");
             refreshLock();
           } finally {
             setBusy(btn, false);
@@ -848,9 +922,9 @@
           setBusy(btn, true);
           try {
             const res = await API.start(p);
-            state.run = res.run;
+            syncSubmitted(res);
             updateStatus();
-            if (res.run) toast("任务已提交：" + res.run.id, "ok");
+            submittedToast(res, "任务已提交");
             refreshLock();
           } finally {
             setBusy(btn, false);
@@ -888,9 +962,7 @@
     try {
       const res = await API.manifests();
       state.manifests = res.manifests || [];
-      if (!state.archiveDraft && state.manifests.length) {
-        state.archiveDraft = state.manifests[0].draft;
-      }
+      pruneArchiveSelection();
       renderArchive();
     } catch (err) {
       toast(err.message, "err");
@@ -903,16 +975,81 @@
     $("#page-archive").innerHTML = View.archive(state);
   }
 
+  // 多选与页面共用同一份可见性规则，隐藏项不会被默认选中或提交。
+  function pruneArchiveSelection() {
+    const eligible = (state.manifests || []).filter(function (m) {
+      return View.archiveEligible(m, state.archiveAction || "archive");
+    });
+    const ok = {};
+    eligible.forEach(function (m) { ok[m.draft] = true; });
+    state.archiveDrafts = (state.archiveDrafts || []).filter(function (d) { return ok[d]; });
+    if (!state.archiveDrafts.length && eligible.length) {
+      state.archiveDrafts = [eligible[0].draft];
+    }
+    state.archiveDraft = state.archiveDrafts[0] || "";
+  }
+
   function currentArchiveAction() {
     const el = $('input[name="arc-action"]:checked');
-    return el ? el.value : "archive";
+    state.archiveAction = el ? el.value : (state.archiveAction || "archive");
+    return state.archiveAction;
+  }
+
+  function archivePlanPayload(extraDrafts) {
+    const action = currentArchiveAction();
+    const inter = $("#f-arc-inter");
+    const draftsCb = $("#f-arc-drafts");
+    const intermediatesOnly = action === "clean" && !!(inter && inter.checked);
+    const includeDrafts = action !== "archive" && !intermediatesOnly
+      && !!(draftsCb && draftsCb.checked);
+    return {
+      action: action,
+      draft: state.archiveDraft,
+      drafts: (state.archiveDrafts || []).slice(),
+      intermediates_only: intermediatesOnly,
+      include_drafts: includeDrafts,
+      extra_drafts: (extraDrafts || []).slice()
+    };
+  }
+
+  function checkedExtraDrafts() {
+    return Array.prototype.slice
+      .call(document.querySelectorAll("[data-extra-draft]"))
+      .filter(function (el) { return el.checked; })
+      .map(function (el) { return el.dataset.extraDraft; });
   }
 
   function bindArchivePage() {
     const page = $("#page-archive");
     page.addEventListener("change", (e) => {
-      if (e.target.id === "f-archive-draft") {
-        state.archiveDraft = e.target.value;
+      const t = e.target;
+      if (t && t.dataset && t.dataset.arcDraft) {
+        const nm = t.dataset.arcDraft;
+        const cur = state.archiveDrafts || [];
+        state.archiveDrafts = t.checked
+          ? (cur.indexOf(nm) < 0 ? cur.concat([nm]) : cur)
+          : cur.filter(function (x) { return x !== nm; });
+        state.lastPlan = null;
+        renderArchive();
+        return;
+      }
+      if (t.name === "arc-action") {
+        state.archiveAction = t.value;
+        state.lastPlan = null;
+        pruneArchiveSelection();   // 动作切换：剔除在新动作下已处理完的选中项
+        renderArchive();
+        const area = $("#plan-area");
+        if (area) area.innerHTML = `<p class="hint">动作已切换，请重新生成计划。</p>`;
+      } else if (t.id === "f-arc-drafts") {
+        state.archiveIncludeDrafts = t.checked;
+        if (t.checked) {
+          const inter = $("#f-arc-inter");
+          if (inter) inter.checked = false;
+        }
+      } else if (t.id === "f-arc-inter" && t.checked) {
+        const draftsCb = $("#f-arc-drafts");
+        if (draftsCb) draftsCb.checked = false;
+        state.archiveIncludeDrafts = false;
       }
     });
     // 清单筛选（委托，重渲染后仍有效）
@@ -931,36 +1068,61 @@
       try {
         if (id === "btn-reload-manifests") {
           await loadManifests();
-        } else if (id === "btn-plan") {
-          const sel = $("#f-archive-draft");
-          state.archiveDraft = sel ? sel.value : "";
+        } else if (id === "arc-sel-all") {
+          const vis = Array.prototype.slice
+            .call(document.querySelectorAll("[data-arc-draft]"))
+            .map(function (el) { return el.dataset.arcDraft; });
+          state.archiveDrafts = vis;
+          state.lastPlan = null;
+          renderArchive();
+        } else if (id === "arc-sel-none") {
+          state.archiveDrafts = [];
+          state.lastPlan = null;
+          renderArchive();
+        } else if (id === "btn-plan" || id === "btn-plan-extra") {
+          if (!(state.archiveDrafts || []).length) { toast("请先选择草稿", "err"); return; }
           setBusy(btn, true);
-          const action = currentArchiveAction();
-          const inter = $("#f-arc-inter");
+          const payload = archivePlanPayload(
+            id === "btn-plan-extra" ? checkedExtraDrafts() : []);
           try {
-            const res = await API.plan({
-              action: action,
-              draft: state.archiveDraft,
-              intermediates_only: action === "clean" && !!(inter && inter.checked)
-            });
+            const res = await API.plan(payload);
+            if (!!res.include_drafts !== payload.include_drafts) {
+              state.lastPlan = null;
+              throw new Error("后端未接受本次草稿清理选项，请重启 Console 后重新生成计划；尚未执行任何删除");
+            }
             state.lastPlan = res;
             $("#plan-area").innerHTML = View.planBlock(res, false);
-            toast("计划已生成（dry-run，磁盘未变化）", "ok");
+            toast(id === "btn-plan-extra"
+              ? "已按所选引用者重新生成计划（dry-run）"
+              : "计划已生成（dry-run，磁盘未变化）", "ok");
           } finally {
             setBusy(btn, false);
           }
         } else if (id === "btn-execute") {
           const token = btn.dataset.token;
-          const action = currentArchiveAction();
+          const planned = state.lastPlan || {};
+          const action = planned.action || currentArchiveAction();
+          const includeDrafts = !!planned.include_drafts;
+          const plannedDrafts = Array.isArray(planned.drafts) && planned.drafts.length
+            ? planned.drafts : (planned.draft ? [planned.draft] : []);
+          const draftLine = plannedDrafts.length > 1
+            ? "草稿：批量 " + plannedDrafts.length + " 部"
+            : "草稿：" + (planned.draft || state.archiveDraft || "-");
           const conf = await window.Dialog.confirm({
-            title: "确认真实执行",
-            subtitle: "将按上一步生成的计划改动磁盘",
-            text: action === "clean"
-              ? "clean 会删除计划中的文件/草稿，操作不可撤销。"
-              : "将按计划归档/移动文件，执行前请再核对列表。",
+            title: includeDrafts ? "确认连同剪映草稿删除" : "确认真实执行",
+            subtitle: "将按上一步生成的 dry-run 计划改动磁盘",
+            text: includeDrafts
+              ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行；依赖草稿的中间目录若草稿删除失败会被跳过。"
+              : action === "archive_clean"
+                ? "先归档成品并校验，成功后才清中间产物；归档失败时整单跳过清理，成品 / 草稿 / 中间文件原位保留。"
+                : action === "clean"
+                  ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
+                  : "只移动并校验成品包，草稿与中间产物保持原位。",
             details: [
-              "草稿：" + (state.archiveDraft || "-"),
-              "动作：" + action
+              draftLine,
+              "动作：" + ({ archive: "纯归档", archive_clean: "归档并清理", clean: "彻底清理" }[action] || action),
+              "执行步骤：" + ((planned.steps || [action]).join(" → ")),
+              "连同剪映草稿删除：" + (includeDrafts ? "是" : "否")
             ],
             tone: "danger",
             confirmText: "真实执行"
@@ -969,8 +1131,12 @@
           setBusy(btn, true);
           try {
             const res = await API.execute({ token: token });
-            $("#plan-area").innerHTML = View.executeBlock(res);
-            toast(res.exit_code === 0 ? "执行成功"
+            // 先刷新草稿/清单列表（会重建整页），再把执行结果回填到计划区，
+            // 否则先渲染结果会被 loadManifests 的重绘抹掉，看起来像"清理完没反应"。
+            await loadManifests();
+            const planArea = $("#plan-area");
+            if (planArea) planArea.innerHTML = View.executeBlock(res);
+            toast(res.exit_code === 0 ? "执行成功，列表已刷新"
               : "执行失败（退出码 " + res.exit_code + "）",
               res.exit_code === 0 ? "ok" : "err");
           } finally {
@@ -993,6 +1159,7 @@
       const res = await API.runs();
       state.history = res.runs || [];
       state.externalHistory = res.external || [];
+      state.manualHistory = res.manual_ops || [];
       state.detail = null;
       renderHistoryPage();
     } catch (err) {
@@ -1005,8 +1172,96 @@
 
   function renderHistoryPage() {
     const page = $("#page-history");
+    const focusManual = !!state.focusManualHistory;
+    if (focusManual) state.historyTab = "manual";
     page.innerHTML = View.history(state);
     bindHistoryRows();
+    initHistoryColResize();
+    if (focusManual) {
+      state.focusManualHistory = false;
+      requestAnimationFrame(() => {
+        const target = $("#manual-history");
+        if (target) target.scrollIntoView({ block: "start" });
+      });
+    }
+  }
+
+  // 历史表格列宽：拖动表头右边缘调整，宽度记在 localStorage；双击边缘恢复默认
+  const HISTORY_COL_DEFAULT = [180, 150, 112, 96, 118, 240, 92, 110, 260, 218];
+
+  function initHistoryColResize() {
+    const table = $("#page-history .history-table");
+    if (!table) return;
+    const cols = Array.from(table.querySelectorAll("colgroup > col"));
+    const ths = Array.from(table.querySelectorAll("thead > tr > th"));
+    if (!cols.length || cols.length !== ths.length) return;
+
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("jy-history-cols") || "null"); } catch (e) {}
+    if (Array.isArray(saved) && saved.length === cols.length) {
+      saved.forEach((w, i) => {
+        if (Number(w) > 40) cols[i].style.width = Math.round(w) + "px";
+      });
+    }
+
+    function saveWidths() {
+      const widths = ths.map((th) => Math.round(th.getBoundingClientRect().width));
+      try { localStorage.setItem("jy-history-cols", JSON.stringify(widths)); } catch (e) {}
+      // 保存后立即生效，避免表格按内容重新分配
+      widths.forEach((w, i) => { cols[i].style.width = w + "px"; });
+    }
+
+    ths.forEach((th, i) => {
+      if (i === ths.length - 1) return;   // 最后一列（操作）不提供拖拽
+      const grip = document.createElement("span");
+      grip.className = "col-resizer";
+      grip.title = "拖动调整列宽，双击恢复默认";
+      th.appendChild(grip);
+
+      grip.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const startX = e.clientX;
+        const startW = th.getBoundingClientRect().width;
+        document.body.classList.add("col-resizing");
+        function onMove(ev) {
+          const w = Math.max(60, Math.round(startW + (ev.clientX - startX)));
+          cols[i].style.width = w + "px";
+        }
+        function onUp() {
+          document.removeEventListener("mousemove", onMove);
+          document.removeEventListener("mouseup", onUp);
+          document.body.classList.remove("col-resizing");
+          saveWidths();
+        }
+        document.addEventListener("mousemove", onMove);
+        document.addEventListener("mouseup", onUp);
+      });
+
+      grip.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cols[i].style.width = HISTORY_COL_DEFAULT[i] + "px";
+        saveWidths();
+      });
+    });
+  }
+
+  function switchHistoryTab(name) {
+    if (["console", "external", "manual"].indexOf(name) < 0) return;
+    state.historyTab = name;
+    const page = $("#page-history");
+    if (!page) return;
+    $$("[data-history-tab]", page).forEach((btn) => {
+      const active = btn.dataset.historyTab === name;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.tabIndex = active ? 0 : -1;
+    });
+    ["console", "external", "manual"].forEach((key) => {
+      const panel = $("#history-panel-" + key, page);
+      if (panel) panel.hidden = key !== name;
+    });
   }
 
   function bindHistoryRows() {
@@ -1015,21 +1270,153 @@
     if (page && !page.dataset.exportBound) {
       page.dataset.exportBound = "1";
       page.addEventListener("click", async (e) => {
+        const tab = e.target.closest("[data-history-tab]");
+        if (tab) {
+          switchHistoryTab(tab.dataset.historyTab);
+          return;
+        }
+        // 点下拉菜单项后收起下拉（不影响后续 closest 命中）
+        const menuOpt = e.target.closest(".row-menu button");
+        if (menuOpt) {
+          const wrap = menuOpt.closest(".row-menu-wrap");
+          if (wrap) wrap.open = false;
+        }
+        // 分页（内部 / 外部各一套）
+        const hp = e.target.closest("[data-hpage]");
+        if (hp) {
+          state.historyPage = parseInt(hp.dataset.hpage, 10) || 1;
+          renderHistoryPage();
+          return;
+        }
+        const ep = e.target.closest("[data-epage]");
+        if (ep) {
+          state.externalPage = parseInt(ep.dataset.epage, 10) || 1;
+          renderHistoryPage();
+          return;
+        }
+        // 普通清理保留草稿；连草稿清理是独立的危险入口。
+        const cleanRun = e.target.closest("[data-clean-run],[data-clean-drafts]");
+        if (cleanRun) {
+          e.stopPropagation();
+          const includeDrafts = !!cleanRun.dataset.cleanDrafts;
+          const rid = includeDrafts ? cleanRun.dataset.cleanDrafts : cleanRun.dataset.cleanRun;
+          const res = await window.Dialog.confirm({
+            title: includeDrafts ? "连同剪映草稿清理" : "清理任务残留",
+            subtitle: includeDrafts ? "危险：草稿删除后不可恢复" : "只删控制台日志与可安全删除的中间文件",
+            text: includeDrafts
+              ? `运行记录：${rid}\n只删除 cleanup_manifest 明确归属于当前任务的草稿，以及可安全删除的日志/中间文件。\n错误归属、活动任务、共享引用或路径异常都会阻断；旧任务不会按草稿名猜删。成品和断点状态仍保留。`
+              : `运行记录：${rid}\n将删除 Console 日志与可安全删除的中间文件。\n会保留：成品、全部剪映草稿、断点状态及 pipeline/_work_* 中间目录。`,
+            confirmText: includeDrafts ? "删除草稿与残留" : "清理",
+            tone: "danger"
+          });
+          if (!res.ok) return;
+          const btnLabel = cleanRun.textContent;
+          try {
+            cleanRun.disabled = true;
+            cleanRun.textContent = includeDrafts ? "删除中…" : "清理中…";
+            const out = await API.cleanRun(rid, includeDrafts);
+            const mb = (out.freed || 0) / 1024 / 1024;
+            const issues = (out.blocked || []).concat(out.failed || []);
+            let msg = out.removed && out.removed.length
+              ? `已清理成功：${out.removed.length} 项，释放 ${mb.toFixed(1)} MB`
+              : "已检查：当前没有可清理的残留";
+            if (issues.length) {
+              msg += `；${issues.length} 项阻断/失败：${issues[0].reason || issues[0].error || "请查看审计"}`;
+            } else if ((out.notes || []).length) {
+              msg += "；" + out.notes[0];
+            }
+            const residual = Number(out.residual);
+            if (!isNaN(residual) && residual > 0) {
+              msg += `；仍有 ${residual} 项可清理残留，可再清理一次`;
+            }
+            toast(msg, issues.length || residual > 0 ? "warn" : "ok");
+            // 刷新历史列表，让该行立即出现「已清理」徽标；详情若正打开也同步恢复。
+            const detailOpen = !!(state.detail && state.detail.run
+              && state.detail.run.id === rid);
+            await loadHistory();
+            if (detailOpen) {
+              try {
+                state.detail = await API.runDetail(rid);
+                renderHistoryPage();   // 整页重绘才能把详情面板恢复出来
+              } catch (e) { /* 列表已刷新，详情刷新失败忽略 */ }
+            }
+          } catch (err) {
+            toast(err.message, "err");
+            cleanRun.disabled = false;
+            cleanRun.textContent = btnLabel;
+          }
+          return;
+        }
+        // 删除内部记录
+        const delRun = e.target.closest("[data-del-run]");
+        if (delRun) {
+          e.stopPropagation();
+          const rid = delRun.dataset.delRun;
+          const res = await window.Dialog.confirm({
+            title: "删除历史记录",
+            subtitle: "仅删除 runs.jsonl 里的这条记录",
+            text: `运行记录：${rid}\n已导出的成品、日志文件不会删除。`,
+            confirmText: "删除",
+            danger: true
+          });
+          if (!res.ok) return;
+          try {
+            delRun.disabled = true;
+            await API.deleteRun(rid);
+            toast("已删除：" + rid, "ok");
+            state.detail = null;
+            await loadHistory();
+          } catch (err) {
+            toast(err.message, "err");
+            delRun.disabled = false;
+          }
+          return;
+        }
+        // 删除外部记录（控制台侧隐藏，不动 job.json / _batch_state.json）
+        const delExt = e.target.closest("[data-del-ext]");
+        if (delExt) {
+          e.stopPropagation();
+          const rid = delExt.dataset.delExt;
+          const res = await window.Dialog.confirm({
+            title: "删除外部任务记录",
+            subtitle: "只从控制台隐藏",
+            text: `记录：${rid}\nwatcher 的 job.json / 手工串流的 _batch_state.json 不会改动。`,
+            confirmText: "删除",
+            danger: true
+          });
+          if (!res.ok) return;
+          try {
+            delExt.disabled = true;
+            await API.deleteExternal(rid);
+            toast("已删除：" + rid, "ok");
+            await loadHistory();
+          } catch (err) {
+            toast(err.message, "err");
+            delExt.disabled = false;
+          }
+          return;
+        }
         const btn = e.target.closest("[data-export-only]");
         if (!btn) return;
         e.stopPropagation();
         const draft = btn.dataset.draft;
+        const profile = btn.dataset.profile || "";
         const rid = btn.dataset.exportOnly;
         const res = await window.Dialog.confirm({
           title: "确认仅导出",
-          subtitle: "草稿已就绪，直接串行导出（不重建草稿）",
-          text: `草稿：${draft}\n导出根：默认 export_dir\n超时 60min/份`,
+          subtitle: profile ? "按预设重建克隆后导出" : "草稿已就绪，直接串行导出（不重建草稿）",
+          text: `草稿：${draft}\n`
+            + (profile ? `预设：${profile}（先克隆再导出）\n` : "")
+            + `导出根：默认 export_dir\n超时 60min/份`,
           confirmText: "开始仅导出"
         });
         if (!res.ok) return;
         try {
           btn.disabled = true; btn.textContent = "提交中…";
-          const out = await API.runExportOnly({ draft_name: draft });
+          const payload = profile
+            ? { items: [{ draft: draft, profile: profile }] }
+            : { draft_name: draft };
+          const out = await API.runExportOnly(payload);
           toast("仅导出任务已提交：" + (out.run ? out.run.id : ""), "ok");
           location.hash = "#/run";
           state.run = out.run || state.run;
@@ -1040,12 +1427,29 @@
         }
       });
     }
+    // 每页条数：内部 / 外部各一个下拉，共用同一份偏好
+    if (page && !page.dataset.pageSizeBound) {
+      page.dataset.pageSizeBound = "1";
+      page.addEventListener("change", (e) => {
+        const sel = e.target.closest("[data-page-size]");
+        if (!sel) return;
+        state.pageSize = parseInt(sel.value, 10) || 20;
+        if (sel.dataset.pageSize === "epage") state.externalPage = 1;
+        else state.historyPage = 1;
+        renderHistoryPage();
+      });
+    }
     $$("#page-history tr[data-run]").forEach((tr) => {
-      tr.addEventListener("click", async () => {
+      tr.addEventListener("click", async (e) => {
+        // 行内操作（删除/分页/仅导出）不触发行详情
+        if (e.target.closest(".row-menu-wrap,[data-clean-run],[data-clean-drafts],[data-del-run],[data-del-ext],[data-hpage],[data-epage],[data-export-only]")) return;
         try {
           state.detail = await API.runDetail(tr.dataset.run);
           const box = $("#history-detail");
-          if (box) box.innerHTML = View.historyDetail(state.detail);
+          if (box) {
+            box.innerHTML = View.historyDetail(state.detail);
+            box.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
           const btn = $("#btn-rerun");
           if (btn) {
             btn.onclick = async () => {
@@ -1082,6 +1486,7 @@
     if (q) {
       q.addEventListener("input", () => {
         state.historyQuery = q.value;
+        state.historyPage = 1;
         const pos = q.selectionStart;
         renderHistoryPage();
         const q2 = $("#f-history-q");
@@ -1091,6 +1496,7 @@
     const st = $("#f-history-status");
     if (st) st.addEventListener("change", () => {
       state.historyStatus = st.value;
+      state.historyPage = 1;
       renderHistoryPage();
     });
   }
@@ -1111,8 +1517,9 @@
       if (!conf.ok) return;
       try {
         const res = await API.rerun(rid);
-        if (res.run) state.run = res.run;
-        toast("已重新提交：" + (res.run ? res.run.id : ""), "ok");
+        syncSubmitted(res);
+        updateStatus();
+        submittedToast(res, "已重新提交");
         refreshLock();
       } catch (err) {
         toast(err.message, "err");
@@ -1128,6 +1535,9 @@
         const prev = state.run ? state.run.status : null;
         state.run = data.run;
         state.queue = data.queue || 0;
+        state.pending = data.pending || [];
+        if (data.current_dismissed) state.currentDismissed = data.current_dismissed;
+        else state.currentDismissed = null;
         updateStatus();
         if (state.run && state.run.status !== prev
             && (state.run.status === "succeeded" || state.run.status === "failed"
@@ -1169,6 +1579,8 @@
       const cur = await API.current();
       state.run = cur.run;
       state.queue = cur.queue || 0;
+      state.pending = cur.pending || [];
+      state.currentDismissed = cur.current_dismissed || null;
     } catch (err) {
       toast("初始化失败：" + err.message, "err");
     }
@@ -1183,11 +1595,33 @@
       renderGuide();
     }).catch(() => {});
     bindEvents();
+    // 点击外部关闭所有行内下拉菜单（仅导出 / 清理）
+    document.addEventListener("click", (e) => {
+      if (e.target.closest(".row-menu-wrap")) return;
+      document.querySelectorAll(".row-menu-wrap[open]").forEach((w) => { w.open = false; });
+    });
     refreshLock();
     refreshExternal();
     setInterval(refreshLock, 12000);
     setInterval(refreshExternal, 12000);
     setInterval(updateStatusbar, 1000);
+    // SSE 可能被浏览器后台节流，兜底轮询捕获「终态超时收起」事件
+    setInterval(async () => {
+      try {
+        const c = await API.current();
+        if (c && c.current_dismissed) {
+          state.currentDismissed = c.current_dismissed;
+          state.run = null;
+          updateStatus();
+        } else if (c && c.run) {
+          state.currentDismissed = null;
+        } else if (state.currentDismissed) {
+          // 后端回到干净空闲态（如重启后 _current 清零），清掉残留的收起提示
+          state.currentDismissed = null;
+          updateStatus();
+        }
+      } catch (e) { /* 忽略轮询错误 */ }
+    }, 60000);
     showPage((location.hash || "#/run").replace("#/", "") || "run");
   }
 

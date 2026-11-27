@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""stage-rerun 验收（specs/stage-rerun/spec.md §11）。
+"""stage-rerun 验收（.trae/documents/archive/specs/stage-rerun/spec.md §11）。
 
 覆盖：
   ① cover_bind 在 video_ready 成功，不动 video.outputs/export_state，不写 _export_stale

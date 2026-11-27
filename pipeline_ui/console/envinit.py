@@ -33,19 +33,20 @@ PRESETS_PATH = os.path.join(paths.REPO, "pipeline", "presets.json")
 PAUSE_PATH = os.path.join(paths.REPO, "pipeline", "_work", "watcher.pause")
 STOP_PATH = os.path.join(paths.REPO, "pipeline", "_work", "watcher.stop")
 PRESETS_EXAMPLE = os.path.join(paths.REPO, "pipeline", "presets.example.json")
+DEPENDENCY_CHECK_PATH = os.path.join(paths.CONSOLE_ROOT, "dependency_check.json")
 REQUIRED_JY_VERSION = "5.9.0.11632"
 WATCHER_TASK_NAME = "TraeDramaWatcher"
 
 # presets.json 里程序认识的顶层键（其余给 warn 保留，不删）
 KNOWN_TOP_KEYS = {
     "_说明", "export_dir", "deps_root", "jianying_dir",
-    "projects_root", "presets_root", "jianying_log_dir", "series_root",
+    "projects_root", "jy_presets_root", "jianying_log_dir", "series_root",
     "archive_root", "watch", "admission", "presets", "default_preset_profile",
     "translate",
 }
 # 路径类顶层键（绝对路径校验 + 可选目录检查）
 PATH_KEYS = ("export_dir", "deps_root", "jianying_dir",
-             "projects_root", "presets_root", "jianying_log_dir",
+             "projects_root", "jy_presets_root", "jianying_log_dir",
              "series_root", "archive_root")
 
 # 依赖版本的唯一真源是 requirements.txt 的 `==` 定版：必须严格一致，
@@ -85,6 +86,18 @@ def _read_json(path):
 def _cfg():
     cfg, _ = _read_json(PRESETS_PATH)
     return cfg if isinstance(cfg, dict) else {}
+
+
+def _migrate_jy_presets_root(cfg):
+    """旧 presets_root 只作迁移输入；新键优先，写回时不保留旧键。"""
+    migrated = dict(cfg)
+    current = migrated.get("jy_presets_root")
+    legacy = migrated.get("presets_root")
+    if (current is None or (isinstance(current, str) and not current.strip())) \
+            and isinstance(legacy, str) and legacy.strip():
+        migrated["jy_presets_root"] = legacy
+    migrated.pop("presets_root", None)
+    return migrated
 
 
 def _importable(mod):
@@ -845,7 +858,7 @@ def inventory():
             _chk_dir("archive_root", "归档根", roots.get("archive"), required=False),
             _chk_dir("projects_root", "剪映草稿根", roots.get("projects"), can_create=False),
             _chk_dir("jianying_dir", "剪映安装目录", jy_dir, can_create=False),
-            _chk_dir("presets_root", "剪映组合预设库", jy_presets, can_create=False),
+            _chk_dir("jy_presets_root", "剪映组合预设库", jy_presets, can_create=False),
             _chk_dir("jianying_log_dir", "剪映日志目录", jy_log, required=False,
                      can_create=False),
         ]},
@@ -1055,8 +1068,8 @@ def deps_report():
             "python": sys.executable, "rows": rows, "summary": summary}
 
 
-def full_report(host="127.0.0.1", port=8765):
-    """一次完成环境、依赖和运行检查；Console 只暴露这一个检查入口。"""
+def _run_full_checks(host="127.0.0.1", port=8765):
+    """实际执行一次完整检查，不读取或修改历史结果。"""
     t0 = time.time()
     inv = inventory()
     dependencies = deps_report()
@@ -1118,12 +1131,65 @@ def full_report(host="127.0.0.1", port=8765):
             "dependencies": dependencies, "summary": summary}
 
 
+def _persist_full_report(report):
+    """同目录临时文件 + os.replace，避免半份 JSON 被下次启动读取。"""
+    directory = os.path.dirname(DEPENDENCY_CHECK_PATH)
+    os.makedirs(directory, exist_ok=True)
+    tmp = DEPENDENCY_CHECK_PATH + ".tmp-" + uuid.uuid4().hex[:8]
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(report, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, DEPENDENCY_CHECK_PATH)
+    finally:
+        if os.path.isfile(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def full_report(host="127.0.0.1", port=8765):
+    """完整检查成功或异常都留下原始时间、状态和明细；快速盘点不写此文件。"""
+    t0 = time.time()
+    try:
+        report = _run_full_checks(host, port)
+    except Exception as exc:
+        failure = {
+            "check_type": "full", "status": "error",
+            "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "elapsed_s": round(time.time() - t0, 2),
+            "error": f"{type(exc).__name__}: {exc}",
+            "groups": [], "dependencies": None,
+            "summary": {"ok": 0, "warn": 0, "fail": 1},
+        }
+        _persist_full_report(failure)
+        raise
+    report["check_type"] = "full"
+    report["status"] = "completed"
+    _persist_full_report(report)
+    return report
+
+
+def latest_full_report():
+    """只读恢复最近一次完整检查；不改时间、不重新执行任何探针。"""
+    report, err = _read_json(DEPENDENCY_CHECK_PATH)
+    if err or not isinstance(report, dict) or report.get("check_type") != "full":
+        return {"report": None}
+    if not report.get("generated_at") or report.get("status") not in ("completed", "error"):
+        return {"report": None}
+    return {"report": report}
+
+
 # ── presets.json：校验 / 备份保存 / 从模板创建 ──────────────────────
 def validate_presets(cfg):
     """schema 校验：有 error 一律不许写盘；warn 只提示。"""
     errors, warnings = [], []
     if not isinstance(cfg, dict):
         return {"errors": ["配置必须是 JSON 对象"], "warnings": []}
+    cfg = _migrate_jy_presets_root(cfg)
 
     for k in cfg:
         if k not in KNOWN_TOP_KEYS and not str(k).lower().startswith("presets_"):
@@ -1256,7 +1322,10 @@ def _prune_backups(keep=10):
 
 
 def save_presets(cfg):
-    """校验通过才写：先备份（保留 10 份），再临时文件 + 原子替换。"""
+    """校验通过才写：先迁移旧键并备份（保留 10 份），再原子替换。"""
+    if not isinstance(cfg, dict):
+        raise ValueError("配置必须是 JSON 对象")
+    cfg = _migrate_jy_presets_root(cfg)
     rep = validate_presets(cfg)
     if rep["errors"]:
         raise ValueError("；".join(rep["errors"]))
@@ -1337,9 +1406,9 @@ def read_presets():
         with open(PRESETS_PATH, encoding="utf-8") as f:
             raw = f.read()
     cfg, err = _read_json(PRESETS_PATH)
+    migrated = _migrate_jy_presets_root(cfg) if isinstance(cfg, dict) else {}
     return {"exists": os.path.isfile(PRESETS_PATH), "path": PRESETS_PATH,
-            "raw": raw, "config": cfg if isinstance(cfg, dict) else {},
-            "parse_error": err}
+            "raw": raw, "config": migrated, "parse_error": err}
 
 
 # ── 目录创建（只建配置里的目录，不建剪映草稿根）─────────────────────

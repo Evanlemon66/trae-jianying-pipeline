@@ -166,6 +166,49 @@ def parse_video_range(spec, total):
     return out
 
 
+COVER_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp')
+
+
+def find_series_cover(video_dir, allow_any_image=False):
+    """在剧目录里找现成封面图，返回路径或 None。
+
+    前两级与 `pipeline/batch_runner.py` 的封面自动探测一致；第三级「目录里任意图片」
+    在 UI 链路里是开关（默认关闭），开启时才兜底，避免随便拿一张图当封面。
+      1) `cover_job/04_covers/cover_04_vertical.<ext>`  —— 封面契约图（drama-cover-builder 产物）
+      2) `封面.<ext>`
+      3) 目录下任意图片按文件名排序取第一张（仅 allow_any_image=True 时）
+      4) 都没有 → 返回 None，交给首集抽帧兜底
+    """
+    if not video_dir or not os.path.isdir(video_dir):
+        return None
+
+    # 1) 封面契约竖版图
+    for ext in COVER_IMAGE_EXTS:
+        p = os.path.join(video_dir, 'cover_job', '04_covers', f'cover_04_vertical{ext}')
+        if os.path.isfile(p):
+            return p
+
+    # 2) 封面.<ext>
+    for ext in COVER_IMAGE_EXTS:
+        p = os.path.join(video_dir, f'封面{ext}')
+        if os.path.isfile(p):
+            return p
+
+    if not allow_any_image:
+        return None
+
+    # 3) 目录下任意图片（含 bmp，与 batch_runner 口径一致）
+    exts = COVER_IMAGE_EXTS + ('.bmp',)
+    imgs = sorted(
+        f for f in os.listdir(video_dir)
+        if os.path.splitext(f)[1].lower() in exts
+        and os.path.isfile(os.path.join(video_dir, f))
+    )
+    if imgs:
+        return os.path.join(video_dir, imgs[0])
+    return None
+
+
 def init_draft(draft_name: str = None,
                video_dir: str = None,
                presets=None,
@@ -175,6 +218,7 @@ def init_draft(draft_name: str = None,
                video_range: str = None,
                cut_s: float = None,
                cover_image: str = None,
+               cover_any_image: bool = False,
                normalize: bool = False,
                open_after: bool = True) -> dict:
     """构建并（可选）打开测试草稿。返回 {'ok': bool, 'episodes': int, 'duration_s': float, 'error': str|None}
@@ -308,18 +352,37 @@ def init_draft(draft_name: str = None,
               f"总时长 → {total_us/1e6:.1f}s")
         _phase('发布前时间线裁剪')
 
-    # ── Step 3.6: 自定义封面（发布前写入暂存区，随草稿一起发布）──
-    if cover_image:
+    # ── Step 3.6: 封面（① 上传 > ② 剧目录契约图/封面.* > ③ 任意图（开关）> ④ 抽帧）──
+    cover_src = cover_image or find_series_cover(video_dir, allow_any_image=cover_any_image)
+    if cover_src:
+        if cover_image:
+            print(f"  🖼️ 封面来源：上传图 {os.path.basename(cover_src)}")
+        else:
+            print(f"  🖼️ 封面来源：剧目录现成图 {os.path.basename(cover_src)}（未上传封面）")
         try:
-            cover_ok = set_draft_cover(stage_dir, cover_image=cover_image)
+            cover_ok = set_draft_cover(stage_dir, cover_image=cover_src)
         except Exception as e:
             cover_ok = False
             print(f"  ⚠️ 封面写入异常（已忽略，继续发布）: {e}")
         if cover_ok:
-            print(f"  🖼️ 已写入自定义封面: {os.path.basename(cover_image)}")
+            print(f"  🖼️ 已写入封面: {os.path.basename(cover_src)}")
         else:
             print("  ⚠️ 封面写入失败，继续（导出将用剪映默认首帧封面）")
-        _phase('写入封面')
+    else:
+        # 既没上传、剧目录也没有现成封面图：从首集视频抽帧生成草稿封面。
+        # 不抽帧会导致导出后「缺封面」把整条 pipeline 判失败（剪映 5.9 不再自动落封面图）。
+        try:
+            cover_ok = set_draft_cover(stage_dir, extract_from_video=episodes[0],
+                                       video_start_s=float(cut_s or 0.0))
+        except Exception as e:
+            cover_ok = False
+            print(f"  ⚠️ 抽帧封面异常（已忽略，继续发布）: {e}")
+        if cover_ok:
+            print(f"  🖼️ 封面来源：首集抽帧 {os.path.basename(episodes[0])}"
+                  "（未上传封面、剧目录无现成图）")
+        else:
+            print("  ⚠️ 抽帧封面失败，继续（导出将用剪映默认首帧封面）")
+    _phase('写入封面')
 
     # ── Step 4: 保存到暂存区 ──
     save_draft(draft, jp_new)
@@ -369,7 +432,7 @@ def init_draft(draft_name: str = None,
     for _n, _d in _phases:
         print(f"      {_n}{' ' * (_w - _dw(_n))}  {_d:6.1f}s")
 
-    return {'ok': True, 'episodes': len(episodes_info),
+    return {'ok': True, 'episodes': len(episodes_info), 'draft_name': draft_name,
             'duration_s': round(total_us / 1e6, 1), 'error': None}
 
 
@@ -388,6 +451,9 @@ def main():
     ap.add_argument('--profile', default=None, metavar='A',
                     help='预设组名（presets.json 里的 presets_<组名>），多账号各用各的预设')
     ap.add_argument('--no-open', action='store_true', help='只发布，不在剪映中打开')
+    ap.add_argument('--cover-any-image', action='store_true',
+                    help='封面兜底允许用剧目录里任意图片（默认关闭：只认 cover_job 契约图 / 封面.*，'
+                         '都没有则抽帧）')
     args = ap.parse_args()
     try:
         d = admission_defaults(need_video=args.video_dir is None,
@@ -401,6 +467,7 @@ def main():
                    video_glob=args.video_glob or d['video_glob'],
                    video_limit=args.limit if args.limit is not None else d['video_limit'],
                    video_range=args.video_range if args.video_range is not None else d['video_range'],
+                   cover_any_image=args.cover_any_image,
                    open_after=not args.no_open)
     if not r['ok']:
         print(f"❌ {r['error']}")

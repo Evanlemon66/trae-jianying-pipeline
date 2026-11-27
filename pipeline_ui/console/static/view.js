@@ -30,31 +30,100 @@
   };
 
   const STATUS_TEXT = {
-    queued: "排队中", running: "运行中", succeeded: "成功",
+    queued: "等待执行", running: "运行中", succeeded: "成功",
     failed: "失败", stopped: "已停止", pending: "待执行"
   };
   const MODE_TEXT = { batch: "标准串流", ui: "UI 自动剪辑", export_only: "仅导出" };
+  const ERROR_CLASS_TEXT = {
+    subprocess_exit_nonzero: "子进程退出码非 0",
+    runner_internal: "执行器内部异常",
+    spawn_failed: "启动子进程失败",
+    import_failed: "模块导入失败",
+    export_failed: "导出失败",
+    console_restart: "Console 重启中断"
+  };
+
+  // 失败原因：优先用捕获到的错误行（error_line），退回日志末尾一行（last_line）
+  function failureReason(r) {
+    if (!r) return "";
+    return String(r.error_line || r.last_line || "").trim()
+      .replace(/^\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*/, "");
+  }
+
+  function errorClassText(r) {
+    const c = r && r.error_class;
+    return c ? (ERROR_CLASS_TEXT[c] || c) : "";
+  }
+
+  function errScore(line) {
+    const s = String(line || "");
+    if (!s) return 0;
+    if (s.indexOf("未通过") >= 0 || s.indexOf("⛔") >= 0) return 3;
+    if (/traceback/i.test(s) || s.indexOf("[错误]") >= 0
+        || s.indexOf("✗") >= 0 || s.indexOf("失败:") >= 0) return 2;
+    if (s.indexOf("❌") >= 0) return 1;
+    return 0;
+  }
+
+  // 从日志尾部再挑一条更具体的错误（如「导出后校验未通过…」），比汇总行更能说明根因
+  function logFailureReason(d) {
+    const lines = String((d && d.log_tail) || "").split(/\r?\n/);
+    let best = "", score = 0;
+    lines.forEach(function (raw) {
+      const s = errScore(raw);
+      if (s > 0 && s >= score) { score = s; best = raw.trim(); }
+    });
+    return best.replace(/^\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*/, "");
+  }
+
+  function bestFailureReason(r, d) {
+    const a = failureReason(r);
+    const b = logFailureReason(d);
+    if (!a) return b;
+    if (!b) return a;
+    return errScore(b) >= errScore(a) ? b : a;
+  }
 
   function runTypeTag(r) {
-    if (r.mode === "export_only") return `<span class="chip-brand">仅导出</span>`;
+    if (r.mode === "export_only") return `<span class="chip chip-brand">仅导出</span>`;
     const p = r.params || {};
     const hasArt = !!r.artifact;
-    if (!p.export && !hasArt) return `<span class="chip-quiet">仅剪辑</span>`;
-    return `<span class="chip-ok">剪辑+导出</span>`;
+    if (!p.export && !hasArt) return `<span class="chip chip-warn">仅剪辑</span>`;
+    return `<span class="chip chip-ok">剪辑+导出</span>`;
+  }
+
+  function presetCell(r) {
+    const p = r.params || {};
+    let profiles = [];
+    if (r.mode === "export_only" && Array.isArray(p.items) && p.items.length) {
+      p.items.forEach(function (it) {
+        const name = it.profile || "默认";
+        if (profiles.indexOf(name) < 0) profiles.push(name);
+      });
+    } else {
+      profiles = (p.profiles || (p.profile ? [p.profile] : [])).slice();
+    }
+    if (!profiles.length) return `<span class="hint">跟随默认配置</span>`;
+    return esc(profiles.map(function (x) { return x === "default" ? "默认" : x; }).join("、"));
   }
 
   function exportTargets(r) {
     // 可「仅导出」的草稿：按账号状态判断——没成功（失败/停止/只克隆完）就给一次补导出的机会，
     // 不能因为同一次运行里 A 号成功，就把 B 号的按钮一起隐藏。
+    // 返回 {draft, profile}：多预设任务按账号列出对应预设；profile 非空表示
+    // 「基础草稿 → 按预设克隆 → 导出」，profile 为空表示直接导出该草稿。
     if (r.mode === "export_only") return [];
     const accts = r.accounts || [];
-    if (accts.length > 1) {
-      return accts.filter(function (a) {
-        return a.draft && a.status !== "exporting" && a.status !== "ok";
-      }).map(function (a) { return a.draft; });
+    const base = r.draft_name || (accts[0] && accts[0].draft) || "";
+    if (accts.length > 1 && base) {
+      return accts.map(function (a, i) {
+        if (a.status === "exporting" || a.status === "ok") return null;
+        // 第 0 个账号就是基础草稿本身，不能再换预设；其余账号按预设重建克隆
+        return { draft: base, profile: i === 0 ? "" : (a.profile || "") };
+      }).filter(function (t) { return t && t.draft; });
     }
     if (!r.draft_name || r.status === "succeeded") return [];
-    return [r.draft_name];
+    return [{ draft: r.draft_name, profile: "" }];
   }
   const ACCT_TEXT = {
     pending: "待处理", building: "建稿中", cloning: "克隆中", cloned: "草稿就绪",
@@ -155,10 +224,8 @@
     const rows = presets.map(function (p) {
       const idx = picked.indexOf(p);
       const on = idx >= 0;
-      const locked = ui && !on && picked.length >= 1;
-      return `<label class="pick${on ? " on" : ""}${locked ? " locked" : ""}"${locked
-        ? ' title="UI 自动剪辑一次只能用一个预设组"' : ""}>
-        <input type="checkbox" data-preset="${esc(p)}"${on ? " checked" : ""}${locked ? " disabled" : ""}>
+      return `<label class="pick${on ? " on" : ""}">
+        <input type="checkbox" data-preset="${esc(p)}"${on ? " checked" : ""}>
         <span class="pick-name">${esc(p)}</span>
         <span class="pick-order">${on ? idx + 1 : ""}</span>
       </label>`;
@@ -169,7 +236,10 @@
   function profileHint(state) {
     const list = state.form.profiles || [];
     if (state.form.mode === "ui") {
-      return "UI 自动剪辑链路底层只能生成一个草稿，预设组固定单选；多账号请切回「标准串流」。";
+      if (list.length > 1) {
+        return `已选 ${list.length} 组：剪辑只跑一次（第 1 组），其余组复制草稿只换预设层再串行导出 ${list.length} 份成品。`;
+      }
+      return "UI 自动剪辑链路：剪辑只跑一次；多账号请额外勾选其余预设组（复制草稿换预设，不重跑 ASR/翻译/人声分离）。";
     }
     if (list.length > 1) {
       return `已选 ${list.length} 组（顺序即账号顺序）：第一组正常建稿，其余复制草稿只换预设层，串行导出 ${list.length} 份成品。`;
@@ -311,6 +381,16 @@
                 <p class="hint">仅在该预设组没有配置竖版封面时生效；有封面时始终优先组封面。
                   关闭 = 从源草稿主轨视频抽帧兜底，抽不到则中止；打开 = 直接用源草稿（默认版）的封面。</p>
               </div>
+            </div>
+
+            <div class="field">
+              <label class="switch-row">
+                <input type="checkbox" data-field="coverAny" ${f.coverAny ? "checked" : ""}>
+                <span>允许用剧目录里任意图片当封面（--cover-any-image）</span>
+              </label>
+              <p class="hint">默认关闭。关闭时封面只认 <code>cover_job/04_covers/cover_04_vertical.*</code>
+                和 <code>封面.*</code>，都没有就从首集视频抽帧；打开后才会退而取目录里排序第一张图片。
+                UI 与串流链路同口径。</p>
             </div>
 
             <div class="field" data-batch-only>
@@ -486,13 +566,21 @@
     if (!stages || !stages.length) return "";
     const finished = run && run.status === "succeeded";
     const cur = run && run.stage;
-    return `<ol class="timeline">` + stages.map(function (s) {
+    // 阶段串行执行：当前阶段之前的阶段必然已完成，用顺序判定而不是 percent
+    // （percent 可能为空，会让已完成阶段误显示「未开始」）。
+    let curIdx = -1;
+    if (cur) {
+      for (let i = 0; i < stages.length; i++) {
+        if (stages[i].key === cur.key) { curIdx = i; break; }
+      }
+    }
+    return `<ol class="timeline">` + stages.map(function (s, i) {
       let st = "pending";
       if (finished) {
         st = "done";
-      } else if (cur) {
-        if (s.key === cur.key) st = "current";
-        else if (run.percent != null && s.percent < run.percent) st = "done";
+      } else if (curIdx >= 0) {
+        if (i === curIdx) st = "current";
+        else if (i < curIdx) st = "done";
       }
       const hint = st === "done" ? "已完成" : st === "current" ? "进行中" : "未开始";
       const dot = st === "done" ? `<span class="tl-dot">${ICON.check}</span>`
@@ -569,7 +657,8 @@
     return String(s == null ? "" : s).replace("T", " ");
   }
 
-  function exportOnlyCard(run, queue) {
+  function exportOnlyCard(run, queue, pending) {
+    pending = pending || [];
     const st = run.status || "queued";
     let drafts = run.drafts && run.drafts.length ? run.drafts : null;
     if (!drafts) {
@@ -618,14 +707,16 @@
         : "约 " + Math.round(run.eta_s / 60) + " 分钟"));
     }
 
-    const ring = pct != null
+    const terminal = st === "stopped" || st === "failed";
+    const ring = pct != null && !terminal
       ? `<div class="ring" style="--pct:${pct}%">
            <div class="ring-label"><b>${pct}%</b><span>导出进度</span></div>
          </div>`
-      : `<div class="ring indet">
+      : `<div class="ring${terminal ? "" : " indet"}">
            <div class="ring-label"><b class="sm">${st === "queued" ? "待开始"
-             : (sizeText(exported) || "编码中")}</b><span>${st === "queued" || !exported
-             ? "" : "已导出"}</span></div>
+             : st === "stopped" ? "已停止" : st === "failed" ? "失败"
+             : (sizeText(exported) || "编码中")}</b><span>${st === "running" && exported
+             ? "已导出" : ""}</span></div>
          </div>`;
 
     // 单稿时进度条放主区，避免下面再重复一行草稿
@@ -659,7 +750,7 @@
         <div class="draft-body">
           <div class="draft-top">
             <span class="tag ${DRAFT_TONE[d.status] || "quiet"}">${esc(DRAFT_STATUS_TEXT[d.status] || d.status)}</span>
-            <span class="draft-name">${esc(d.draft)}</span>
+            <span class="draft-name">${esc(d.draft)}${d.profile ? ` <span class="chip-quiet">${esc(d.profile)}</span>` : ""}</span>
             ${p != null ? `<span class="draft-pct">${p}%</span>` : ""}
           </div>
           ${on ? (p != null
@@ -711,6 +802,7 @@
         </div>
         ${rows ? `<div class="draft-list">${rows}</div>` : ""}
         <div class="kv" style="margin-top:16px">${kvRows.join("")}</div>
+        ${pendingList(pending)}
         <details class="log-fold">
           <summary>实时日志 <span class="hint">点开查看最新输出</span></summary>
           <pre class="light">${esc(logText)}</pre>
@@ -726,22 +818,78 @@
     </section>`;
   }
 
-  function statusCard(run, queue, stages) {
+  function baseName(p) {
+    return String(p || "").split(/[\\/]/).filter(Boolean).pop() || "";
+  }
+
+  // 排队列表：后端只给精简字段（id/mode/draft_name/series_dir/queued_at）
+  // 每行两行信息：剧名 + 链路（首行），草稿名 + 入队时间（次行），让排队任务可辨认。
+  function pendingList(pending) {
+    if (!pending || !pending.length) return "";
+    const rows = pending.map(function (p, i) {
+      const series = baseName(p.series_dir);
+      const draft = p.draft_name || "";
+      const title = series || draft || "（未命名）";
+      // 剧名与草稿名不同时才补第二行，避免重复信息
+      const sub = draft && draft !== title ? `草稿：${draft}` : "";
+      return `<div class="pending-row">
+        <span class="pending-idx" title="排队位次">${i + 1}</span>
+        <div class="pending-body">
+          <div class="pending-line">
+            <span class="chip chip-quiet">${esc(MODE_TEXT[p.mode] || p.mode || "任务")}</span>
+            <span class="pending-title" title="${esc(title)}">${esc(title)}</span>
+          </div>
+          ${sub ? `<div class="pending-sub" title="${esc(sub)}">${esc(sub)}</div>` : ""}
+        </div>
+        <span class="pending-meta" title="入队时间">${esc(fmtTs(p.queued_at || ""))}</span>
+      </div>`;
+    }).join("");
+    return `<div class="pending-box" id="pending-box">
+      <div class="pending-head">排队中<span class="chip chip-brand">${pending.length}</span>
+        <span class="hint">按提交顺序依次执行</span></div>
+      <div class="pending-list">${rows}</div>
+    </div>`;
+  }
+
+  function statusCard(run, queue, stages, dismissed, pending) {
+    pending = pending || [];
     const head = `<div class="card-head">
       <div><h2>实时状态</h2><p class="card-sub">SSE 推送 · 1s 采样 · 15s 心跳</p></div>
       ${run ? badge(run.status || "queued") : ""}
     </div>`;
 
     if (!run) {
+      let notice = "";
+      if (dismissed && dismissed.id) {
+        const st = dismissed.status || "";
+        notice = `<div class="dismissed-note">
+          <span>该任务（${esc(dismissed.id)}${st ? "，" + esc(st) : ""}）已结束超过 30 分钟，已自动收起 —
+            可在「历史记录」中查看。</span>
+          <a class="btn btn-primary btn-sm" href="#/history">查看历史</a>
+        </div>`;
+      }
+      const queueBlock = pending.length
+        ? pendingList(pending)
+          + `<p class="hint" style="margin-top:12px">当前无运行任务，排队任务将按顺序开始。</p>`
+        : empty("inbox", "暂无运行任务",
+            "提交后会在这里显示当前剧、阶段进度、导出指标与错误分类。");
       return `<section class="card">${head}<div class="card-body">
-        ${empty("inbox", "暂无运行任务", "提交后会在这里显示当前剧、阶段进度、导出指标与错误分类。")}
+        ${notice}
+        ${queueBlock}
       </div></section>`;
     }
-    if (run.mode === "export_only") return exportOnlyCard(run, queue);
+    if (run.mode === "export_only") return exportOnlyCard(run, queue, pending);
 
     const st = run.status || "queued";
+    // 进度：优先真实 percent；阶段内进度还没落盘时退回「阶段起点百分比」，
+    // 两者都没有则显示 —（不把"无法估算"误显示成 0%）。
     const hasPct = run.percent != null;
-    const pct = hasPct ? Math.max(0, Math.min(100, run.percent)) : 0;
+    const stageBasePct = run.stage && typeof run.stage.percent === "number"
+      ? run.stage.percent : null;
+    const rawPct = hasPct ? run.percent : stageBasePct;
+    const pct = rawPct == null ? null : Math.max(0, Math.min(100, rawPct));
+    const pctText = pct == null ? "—" : pct + "%";
+    const pctBasis = hasPct ? "阶段权重" : (pct == null ? "无估算" : "阶段起点");
     const stageLabel = run.stage_label || (run.stage ? run.stage.label : "等待阶段输出");
     const etaLine = st === "running"
       ? `<div class="hero-sub">预计剩余 ${run.eta_s == null ? "估算中"
@@ -794,11 +942,12 @@
 
     return `<section class="card">${head}
       <div class="card-body">
+        <div class="task-block-label">当前任务</div>
         <div class="hero">
-          <div class="ring" style="--pct:${pct}%">
+          <div class="ring" style="--pct:${pct == null ? 0 : pct}%">
             <div class="ring-label">
-              <b>${pct}%</b>
-              <span>${hasPct ? "阶段权重" : "初始化中"}</span>
+              <b>${pctText}</b>
+              <span>${pctBasis}</span>
             </div>
           </div>
           <div class="hero-info">
@@ -815,6 +964,7 @@
             </div>
           </div>
         </div>
+        ${pendingList(pending)}
         ${timeline(run, stages)}
         ${accountList(run)}
         <div class="kv" style="margin-top:16px">${rows.join("")}</div>
@@ -853,19 +1003,46 @@
   }
 
   // ── 归档清理页 ─────────────────────────────────────────────────
+  function archiveEligible(m, action) {
+    if (!m) return false;
+    const draft = String(m.draft || "").toLowerCase();
+    if (draft.indexOf("ui_pipeline_") === 0) return false;
+    if (m.archive_ready === false && m.has_residue === false) return false;
+    const flagKey = action === "archive" ? "archive_ready" : "has_residue";
+    return m[flagKey] !== false;
+  }
+
   function archive(state) {
     const all = state.manifests || [];
+    const arcAction = state.archiveAction || "archive";
     const q = String(state.archQuery || "").trim().toLowerCase();
+    const candidates = all.filter(function (m) {
+      const draft = String(m.draft || "").toLowerCase();
+      return draft.indexOf("ui_pipeline_") !== 0
+        && !(m.archive_ready === false && m.has_residue === false);
+    });
+    const eligible = candidates.filter(function (m) { return archiveEligible(m, arcAction); });
+    const suppressedCount = all.length - candidates.length;
+    const hiddenCount = candidates.length - eligible.length;
+    const actionDesc = {
+      archive: "纯归档没有清理选项：执行后成品只进归档池，草稿与中间产物原地保留。",
+      archive_clean: "归档成功并校验通过后才清中间产物；归档失败则整单跳过清理，成品 / 草稿 / 中间文件原位保留。",
+      clean: "彻底清理会删除成品与中间产物，不可撤销；勾选只清中间产物时保留成品。"
+    }[arcAction];
     const list = q
-      ? all.filter(function (m) { return String(m.draft || "").toLowerCase().indexOf(q) >= 0; })
-      : all;
-    const opts = list.map(function (m) {
-      const st = Object.keys(m.versions || {}).map(function (k) {
-        return k + "=" + ((m.versions[k] || {}).state || "-");
-      }).join(",");
-      return `<option value="${esc(m.draft)}"${m.draft === state.archiveDraft ? " selected" : ""}>
-        ${esc(m.draft)}${st ? "（" + esc(st) + "）" : ""}</option>`;
-    }).join("");
+      ? eligible.filter(function (m) { return String(m.draft || "").toLowerCase().indexOf(q) >= 0; })
+      : eligible;
+    const sel = state.archiveDrafts || [];
+    function versChips(m) {
+      const v = m.versions || {};
+      const ks = Object.keys(v);
+      if (!ks.length) return `<span class="chip chip-quiet">待处理</span>`;
+      return ks.map(function (k) {
+        const st = (v[k] || {}).state || "";
+        const tone = st === "archived" ? "ok" : st === "cleaned" ? "fail" : "warn";
+        return `<span class="chip chip-${tone}">${esc(k)}=${esc(st || "未处理")}</span>`;
+      }).join("");
+    }
 
     return `
     <div class="page-head">
@@ -886,26 +1063,52 @@
             <span class="hint">共 ${all.length} 个 · 显示 ${list.length} 个</span>
           </div>` : ""}
           <div class="field">
-            <label>选择草稿 <em class="req">*</em></label>
-            <select id="f-archive-draft">${opts || `<option value="">（无记录）</option>`}</select>
+            <label>选择草稿 <em class="req">*</em> <span class="hint">已选 ${sel.length} 部 · 可多选</span></label>
+            ${suppressedCount ? `<div class="notice info arc-hidden-note"><span>已默认隐藏 ${suppressedCount} 个内部自检测试项、无实际产物或只剩归档成品的台账。</span></div>` : ""}
+            ${hiddenCount ? `<div class="notice info arc-hidden-note"><span>已隐藏 ${hiddenCount} 个当前动作无需处理的草稿。</span><button type="button" class="btn btn-secondary btn-sm notice-action" data-goto-manual-history>查看归档 / 清理记录</button></div>` : ""}
+            ${all.length ? `<div class="arc-pick">
+              <div class="arc-pick-bar">
+                <button type="button" class="btn btn-secondary btn-sm" id="arc-sel-all">全选</button>
+                <button type="button" class="btn btn-secondary btn-sm" id="arc-sel-none">清空</button>
+                <span class="hint">显示 ${list.length} / ${eligible.length} · 已选 ${sel.length}</span>
+              </div>
+              <div class="arc-list">
+                ${list.length ? list.map(function (m) {
+                  const checked = sel.indexOf(m.draft) >= 0 ? " checked" : "";
+                  return `<label class="arc-row${checked ? " is-on" : ""}">
+                    <input type="checkbox" data-arc-draft="${esc(m.draft)}"${checked}>
+                    <span class="arc-name" title="${esc(m.draft)}">${esc(m.draft)}</span>
+                    <span class="arc-vers">${versChips(m)}</span>
+                  </label>`;
+                }).join("") : `<div class="hint" style="padding:12px">没有匹配的草稿</div>`}
+              </div>
+            </div>` : `<div class="hint">清单为空</div>`}
           </div>
           <div class="field">
-            <label>动作</label>
-            <div class="seg">
-              <label><input type="radio" name="arc-action" value="archive" checked>归档</label>
-              <label><input type="radio" name="arc-action" value="clean">清理</label>
+            <div class="arc-action-head">
+              <label class="field-label">动作</label>
+              <span class="hint">先出 dry-run 计划，确认后才执行；保留项会区分「仍被草稿引用」与「安全规则禁止删除」。</span>
             </div>
-            <p class="hint">归档＝把成品 bundle 搬到归档根；清理＝删除成品与中间产物。</p>
-            <div class="notice info">先出 dry-run 计划，确认后才执行；保留项会明确标注「仍被草稿引用」。</div>
+            <div class="seg">
+              <label><input type="radio" name="arc-action" value="archive"${arcAction === "archive" ? " checked" : ""}>纯归档</label>
+              <label><input type="radio" name="arc-action" value="archive_clean"${arcAction === "archive_clean" ? " checked" : ""}>归档并清理</label>
+              <label><input type="radio" name="arc-action" value="clean"${arcAction === "clean" ? " checked" : ""}>彻底清理</label>
+            </div>
+            <p class="hint arc-action-desc">${esc(actionDesc)}</p>
           </div>
+          ${arcAction === "archive" ? "" : `
           <div class="field">
+            ${arcAction === "clean" ? `<label class="switch-row">
+              <input type="checkbox" id="f-arc-inter"${state.archiveIntermediates ? " checked" : ""}>
+              <span>只清中间产物（保留成品）</span>
+            </label>` : ""}
             <label class="switch-row">
-              <input type="checkbox" id="f-arc-inter">
-              <span>只清中间产物（--intermediates-only，仅清理动作）</span>
+              <input type="checkbox" id="f-arc-drafts"${state.archiveIncludeDrafts ? " checked" : ""}>
+              <span>连同剪映草稿一起删除（默认否）</span>
             </label>
-          </div>
+          </div>`}
           <div class="actions">
-            <button class="btn btn-primary" id="btn-plan"${list.length ? "" : " disabled"}>${ICON.archive}<span>生成计划（dry-run）</span></button>
+            <button class="btn btn-primary" id="btn-plan"${sel.length ? "" : " disabled"}>${ICON.archive}<span>生成计划（dry-run）</span></button>
           </div>
         </div>
       </section>
@@ -923,26 +1126,80 @@
 
   function planBlock(res, awaiting) {
     if (res.error) return `<div class="errbox">${esc(res.error)}</div>`;
-    const p = res.plan;
+    if (Array.isArray(res.drafts) && res.drafts.length > 1) return batchPlanBlock(res, awaiting);
+    const p = res.plan || {};
+    const action = res.action;
+    const includeDrafts = !!res.include_drafts;
+
+    function itemRow(it, cls) {
+      const meta = it.meta || {};
+      const dep = (meta.depends_on && meta.depends_on.length)
+        ? `<div class="plan-note">需在草稿删除成功后执行；任一依赖草稿未删成功则跳过该目录</div>`
+        : "";
+      return `<div class="plan-item ${cls || ""}">
+        <span><b>${esc(it.label)}</b>：${esc(it.detail)}</span>
+        ${it.size ? `<span class="sz">${esc(it.size)}</span>` : ""}
+        ${dep}</div>`;
+    }
 
     function group(title, arr, cls) {
       if (!arr || !arr.length) return "";
       return `<div class="plan-group"><h4>${esc(title)}（${arr.length}）</h4>` +
-        arr.map(function (it) {
-          return `<div class="plan-item ${cls || ""}">
-            <span><b>${esc(it.label)}</b>：${esc(it.detail)}</span>
-            ${it.size ? `<span class="sz">${esc(it.size)}</span>` : ""}
-          </div>`;
-        }).join("") + `</div>`;
+        arr.map(function (it) { return itemRow(it, cls); }).join("") + `</div>`;
     }
+
+    function refRows(it) {
+      const meta = it.meta || {};
+      const refs = meta.referencers || [];
+      if (!refs.length) return "";
+      const rows = refs.map(function (r) {
+        const dis = (r.selectable && includeDrafts) ? "" : " disabled";
+        const why = r.reason ? `（${esc(r.reason)}）` : "";
+        return `<label class="switch-row">
+          <input type="checkbox" data-extra-draft="${esc(r.draft)}"${dis}>
+          <span>${esc(r.draft)}${why}</span></label>`;
+      }).join("");
+      const cta = includeDrafts
+        ? `<button class="btn btn-secondary btn-sm" id="btn-plan-extra">${ICON.refresh}<span>重新生成计划（含所选引用者）</span></button>`
+        : `<div class="plan-note">勾选“连同剪映草稿一起删除”后，可把可核验的引用者加入同一计划一起清理。</div>`;
+      return `<div class="plan-refs">
+        ${rows}${cta}</div>`;
+    }
+
+    const keepReferenced = (p.keep || []).filter(function (it) {
+      return it.meta && (it.meta.referencers || []).length;
+    });
+    const keepOther = (p.keep || []).filter(function (it) {
+      return !(it.meta && (it.meta.referencers || []).length);
+    });
+    const blockedProtect = (p.blocked || []).filter(function (it) {
+      return it.type === "受保护";
+    });
+    const blockedOther = (p.blocked || []).filter(function (it) {
+      return it.type !== "受保护";
+    });
+
+    const steps = p.steps || [];
+    const stepLine = steps.length
+      ? steps.map(function (s) {
+          return `<span class="tag quiet">${s.index}/${s.total} ${esc(s.name === "archive" ? "归档" : "清理")}</span>`;
+        }).join(" → ")
+      : "";
+    const moveTitle = action === "archive_clean" ? "待归档（成品搬入归档池）" : "待搬运";
+    const deleteTitle = action === "clean" ? "待删除" : "待清理";
 
     return `
       <div class="notice info">这是 dry-run 计划，磁盘未发生任何变化；确认后才会执行。</div>
+      ${stepLine ? `<p class="hint">执行步骤：${stepLine}</p>` : ""}
+      ${includeDrafts ? `<div class="notice danger"><b>本计划已开启「连同剪映草稿一起删除」。</b>执行前请逐项核对待删除列表。</div>` : ""}
       <p class="hint mono" style="word-break:break-all">${esc(res.cmd)}</p>
-      ${group(res.action === "archive" ? "待搬运" : "待删除", p.delete.concat(p.move),
-              res.action === "archive" ? "move" : "delete")}
-      ${group("保留（仍被草稿引用 / 受保护）", p.keep, "keep")}
-      ${group("阻断 / 冲突 / 错误", p.blocked, "delete")}
+      ${group(moveTitle, p.move, "move")}
+      ${group(deleteTitle, p.delete, "delete")}
+      ${keepReferenced.length ? `<div class="plan-group"><h4>保留 · 仍被草稿引用（${keepReferenced.length}）</h4>
+        ${keepReferenced.map(function (it) { return itemRow(it, "keep") + refRows(it); }).join("")}</div>` : ""}
+      ${group("保留 · 安全规则禁止删除", blockedProtect, "keep")}
+      ${group("保留 · 其他", keepOther, "keep")}
+      ${group("阻断 / 冲突 / 错误", blockedOther, "delete")}
       ${group("跳过 / 告警", p.skip)}
       ${p.notes && p.notes.length ? `<p class="hint">${esc(p.notes.join("；"))}</p>` : ""}
       ${p.total ? `<p class="hint"><b>${esc(p.total)}</b></p>` : ""}
@@ -955,22 +1212,156 @@
       </div>`;
   }
 
+  function miniPlan(p) {
+    if (!p) return "";
+    function rows(arr, cls) {
+      return (arr || []).map(function (it) {
+        return `<div class="plan-item ${cls || ""}"><span><b>${esc(it.label)}</b>：${esc(it.detail)}</span>${it.size ? `<span class="sz">${esc(it.size)}</span>` : ""}</div>`;
+      }).join("");
+    }
+    let out = "";
+    if ((p.move || []).length) out += `<div class="plan-group"><h4>待搬运（${p.move.length}）</h4>${rows(p.move, "move")}</div>`;
+    if ((p.delete || []).length) out += `<div class="plan-group"><h4>待删除（${p.delete.length}）</h4>${rows(p.delete, "delete")}</div>`;
+    if ((p.blocked || []).length) out += `<div class="plan-group"><h4>阻断（${p.blocked.length}）</h4>${rows(p.blocked, "keep")}</div>`;
+    if ((p.skip || []).length) out += `<div class="plan-group"><h4>跳过（${p.skip.length}）</h4>${rows(p.skip, "")}</div>`;
+    if ((p.keep || []).length) out += `<div class="plan-group"><h4>保留（${p.keep.length}）</h4>${rows(p.keep, "keep")}</div>`;
+    return out;
+  }
+
+  function batchPlanBlock(res, awaiting) {
+    const totals = res.totals || {};
+    const per = res.per_draft || [];
+    const drafts = res.drafts || [];
+    const actionable = res.actionable !== false;
+    const parts = [];
+    parts.push(`<div class="notice info">批量计划（dry-run，磁盘未变）：共 <b>${drafts.length}</b> 部草稿；先看汇总，再展开每稿核对。</div>`);
+    if (!actionable) parts.push(`<div class="notice warn">所选草稿均已处理完，无可执行内容；执行按钮已禁用。</div>`);
+    parts.push(`<div class="plan-totals">` +
+      `<span class="tag">待搬运 ${esc(totals.move || 0)}</span>` +
+      `<span class="tag">待删除 ${esc(totals.delete || 0)}</span>` +
+      `<span class="tag">阻断 ${esc(totals.blocked || 0)}</span>` +
+      `<span class="tag">跳过 ${esc(totals.skip || 0)}</span></div>`);
+    const body = per.map(function (pd, i) {
+      const p = pd.plan || {};
+      const skip = pd.skip_reason;
+      const head = `<b>${i + 1}. ${esc(pd.draft)}</b>` +
+        (skip ? ` <span class="tag warn">跳过：${esc(skip)}</span>` : "") +
+        ` <span class="hint">搬 ${(p.move || []).length} / 删 ${(p.delete || []).length} / 阻 ${(p.blocked || []).length}</span>`;
+      const rows = skip ? "" : miniPlan(p);
+      return `<details class="pd-block"${i === 0 ? " open" : ""}><summary>${head}</summary>${rows || '<p class="hint" style="padding:8px 0">无变更项</p>'}</details>`;
+    }).join("");
+    parts.push(`<div class="pd-wrap">${body}</div>`);
+    if (actionable) parts.push(`<div class="actions"><button class="btn ${awaiting ? "btn-danger" : "btn-danger-ghost"}" id="btn-execute" data-token="${esc(res.token)}" data-awaited="${awaiting ? "1" : "0"}">${ICON.check}<span>${awaiting ? "确认执行（立即生效）" : "确认执行"}</span></button></div>`);
+    return parts.join("");
+  }
+
+  function batchExecuteBlock(res) {
+    const results = res.results || [];
+    const fail = results.some(function (r) { return r.exit_code !== 0; });
+    const rows = results.map(function (r, i) {
+      const ok = r.exit_code === 0;
+      const steps = (r.steps || []).map(function (s) {
+        const name = ({ archive: "归档", clean: "清理" }[s.step] || s.step);
+        return `<span class="tag ${s.exit_code === 0 ? "ok" : s.exit_code == null ? "quiet" : "fail"}">${esc(name)}:${s.exit_code == null ? "未执行" : s.exit_code}</span>`;
+      }).join(" ");
+      return `<div class="ex-row ${ok ? "ok" : "err"}"><b>${i + 1}. ${esc(r.draft)}</b> 退出码 ${esc(r.exit_code)} ${steps}</div>`;
+    }).join("");
+    return `<div class="${fail ? "errbox" : "okbox"}">${fail ? "批量执行存在失败（详情见下）" : "批量执行成功"}</div><div class="ex-wrap">${rows}</div>`;
+  }
+
   function executeBlock(res) {
+    if (Array.isArray(res.results) && res.results.length > 1) return batchExecuteBlock(res);
     const ok = res.exit_code === 0;
+    const steps = res.steps || [];
+    const stepLine = steps.length
+      ? `<div class="hint" style="margin-bottom:8px">步骤结论：` + steps.map(function (s) {
+          const name = ({ archive: "归档", clean: "清理" }[s.step] || s.step);
+          const code = s.exit_code == null ? "未执行" : ("退出码 " + s.exit_code);
+          return `<span class="tag ${s.exit_code === 0 ? "ok" : s.exit_code == null ? "quiet" : "fail"}">${esc(name)}：${esc(code)}</span>`;
+        }).join(" ") + `</div>`
+      : "";
     return `<div class="${ok ? "okbox" : "errbox"}">
       ${ok ? "执行成功" : `执行失败（退出码 ${esc(res.exit_code)}，详情见日志）`}</div>
+      ${stepLine}
       <pre class="light" style="margin-top:12px">${esc(res.log || "")}</pre>`;
   }
 
   // ── 历史页 ─────────────────────────────────────────────────────
   function outcomeCell(r) {
     const accs = r.accounts || [];
-    if (!r.outcome) return `<span class="hint">—</span>`;
-    const ok = accs.filter(function (a) {
-      return a.status === "ok" || a.status === "cloned";
+    const drafts = r.drafts || [];
+    const targets = accs.length ? accs : drafts;
+    if (!r.outcome || targets.length < 2) return `<span class="hint">—</span>`;
+    const ok = targets.filter(function (x) {
+      return x.status === "ok" || x.status === "cloned" || x.status === "succeeded";
     }).length;
-    return `<span class="tag ${OUTCOME_TONE[r.outcome] || "quiet"}">${esc(OUTCOME_TEXT[r.outcome] || r.outcome)}</span>`
-      + (accs.length ? `<span class="hint" style="margin-left:6px">${ok}/${accs.length}</span>` : "");
+    const legacy = { ok: "all_ok", fail: "all_failed" };
+    const outcome = legacy[r.outcome] || r.outcome;
+    const text = outcome === "stopped" ? "完成后停止" : (OUTCOME_TEXT[outcome] || outcome);
+    return `<span class="tag ${OUTCOME_TONE[outcome] || "quiet"}">${ok}/${targets.length} ${esc(text)}</span>`;
+  }
+
+  // 清理结果徽标：clean_run 回写的 cleaned_* 字段决定文案与色调。
+  // 三种态：成功清理 N 项（ok）/ 部分阻断（warn）/ 已检查无残留（quiet）。
+  function cleanedTitle(r) {
+    if (!r || !r.cleaned_at) return "";
+    const n = Number(r.cleaned_count) || 0;
+    const blocked = (Number(r.cleaned_blocked) || 0) + (Number(r.cleaned_failed) || 0);
+    const mb = (Number(r.cleaned_freed) || 0) / 1024 / 1024;
+    const parts = ["清理于 " + (fmtTs(r.cleaned_at) || r.cleaned_at)];
+    if (n > 0) parts.push("释放 " + mb.toFixed(1) + " MB");
+    if (blocked > 0) parts.push(blocked + " 项阻断/失败");
+    if (r.cleaned_include_drafts) parts.push("含草稿");
+    const rv = Number(r.cleaned_residual);
+    if (!isNaN(rv) && rv > 0) parts.push("仍有 " + rv + " 项残留");
+    return parts.join("；");
+  }
+
+  // 清理后复查的残留数：null = 旧记录没有复查结果（未知，允许再清一次）
+  function cleanResidual(r) {
+    const v = r.cleaned_residual;
+    if (v === undefined || v === null) return null;
+    const n = Number(v);
+    return isNaN(n) || n < 0 ? null : n;
+  }
+
+  // 只有复查确认「零残留」才算真正清理干净，此时收起清理入口
+  function isFullyCleaned(r) {
+    return !!(r && r.cleaned_at) && cleanResidual(r) === 0;
+  }
+
+  function cleanedChip(r) {
+    if (!r || !r.cleaned_at) return "";
+    const n = Number(r.cleaned_count) || 0;
+    const blocked = (Number(r.cleaned_blocked) || 0) + (Number(r.cleaned_failed) || 0);
+    const mb = (Number(r.cleaned_freed) || 0) / 1024 / 1024;
+    const residual = cleanResidual(r);
+    let tone, text, tip;
+    if (residual === null) {
+      tone = "warn";
+      text = `已清理 ${n} 项`;
+      tip = `已清理 ${n} 项，释放 ${mb.toFixed(1)} MB；上次未做残留复查，可再清理一次`;
+    } else if (residual > 0) {
+      tone = "warn";
+      text = `已清理 ${n} 项 · 残留 ${residual}`;
+      const drafts = (r.cleaned_residual_drafts || []).length;
+      tip = `已清理 ${n} 项，释放 ${mb.toFixed(1)} MB；仍有 ${residual} 项可清理残留`
+        + (drafts ? `（含 ${drafts} 个草稿）` : "") + "，可再清理一次";
+    } else if (blocked > 0) {
+      tone = "warn";
+      text = `部分清理 ${blocked}`;
+      tip = `部分清理：${blocked} 项被阻断/失败，详见详情面板`;
+    } else if (n > 0) {
+      tone = "ok";
+      // 状态列只有 92px，带体积的文案会溢出压到「结论」列；体积放到悬停提示里
+      text = `已清理 ${n} 项`;
+      tip = `已清理 ${n} 项，释放 ${mb.toFixed(1)} MB；已确认无残留`;
+    } else {
+      tone = "quiet";
+      text = "已清理 · 无残留";
+      tip = "已检查过，当前没有可清理的残留";
+    }
+    return `<span class="chip chip-${tone}" title="${esc(tip)}">${esc(text)}</span>`;
   }
 
   function accountTable(r) {
@@ -1009,16 +1400,20 @@
 
   // 外部任务记录：只读聚合 watcher 的 job.json 与手工串流的 _batch_state.json，
   // 不写 runs.jsonl，因此不可点击、不支持重跑。
-  function externalHistory(rows) {
+  function externalHistory(rows, state) {
     const list = rows || [];
+    const st = state || {};
     if (!list.length) {
-      return `<section class="card" style="margin-top:16px">
-        <div class="card-head"><div><h2>外部任务记录 · 只读</h2>
-          <p class="card-sub">watcher 自动执行 / 手工命令行串流 · 不写 runs.jsonl，不支持重跑</p></div></div>
+      return `<section class="card">
+        <div class="card-head"><div><h2>外部任务记录</h2>
+          <p class="card-sub">watcher 自动执行 / 手工命令行串流 · 删除只隐藏控制台记录，不动源文件</p></div></div>
         <div class="card-body"><p class="hint">暂无外部任务记录：watcher 尚未执行过，或素材根下没有 cover_job/job.json。</p></div>
       </section>`;
     }
-    const body = list.map(function (r) {
+    const size = pageSizeOf(st);
+    const pages = Math.max(1, Math.ceil(list.length / size));
+    const page = Math.min(Math.max(1, st.externalPage || 1), pages);
+    const body = list.slice((page - 1) * size, page * size).map(function (r) {
       const note = r.last_error ? ("失败原因：" + r.last_error) : (r.detail || "-");
       return `<tr>
         <td><span class="chip chip-quiet">${esc(SOURCE_TEXT[r.source] || r.source || "")}</span></td>
@@ -1030,15 +1425,98 @@
         <td>${esc(r.stage || "-")}</td>
         <td style="word-break:break-all" title="${esc(note)}">${esc(note)}</td>
         <td class="mono" style="word-break:break-all">${esc(r.artifact || "-")}</td>
+        <td><button class="btn btn-secondary btn-sm" data-del-ext="${esc(r.id)}"
+          title="从控制台隐藏这条外部记录（不改 job.json / _batch_state.json）">删除</button></td>
       </tr>`;
     }).join("");
-    return `<section class="card" style="margin-top:16px">
-      <div class="card-head"><div><h2>外部任务记录 · 只读</h2>
-        <p class="card-sub">watcher 自动执行 / 手工命令行串流 · 不写 runs.jsonl，不支持重跑</p></div>
-        <span class="chip chip-quiet">${list.length} 条</span></div>
+    return `<section class="card">
+      <div class="card-head"><div><h2>外部任务记录</h2>
+        <p class="card-sub">watcher 自动执行 / 手工命令行串流 · 删除只隐藏控制台记录，不动源文件</p></div>
+        <span class="chip chip-quiet">${list.length} 条${
+          list.length > size ? ` · 第 ${page}/${pages} 页` : ""}</span></div>
       <div class="card-body"><div class="table-wrap"><table>
         <thead><tr><th>来源</th><th>剧 / 草稿</th><th>结束时间</th><th>状态</th>
-          <th>进度</th><th>阶段</th><th>说明</th><th>成品路径</th></tr></thead>
+          <th>进度</th><th>阶段</th><th>说明</th><th>成品路径</th><th></th></tr></thead>
+        <tbody>${body}</tbody></table></div>${pager(list.length, page, "epage", size)}</div>
+    </section>`;
+  }
+
+  // 历史分页：控制台数据量小，前端分页即可（搜索/筛选先过滤再切片）
+  const PAGE_SIZE_DEFAULT = 20;
+  const PAGE_SIZES = [10, 20, 50, 100];
+
+  function pageSizeOf(st) {
+    const n = parseInt((st || {}).pageSize, 10);
+    return PAGE_SIZES.indexOf(n) >= 0 ? n : PAGE_SIZE_DEFAULT;
+  }
+
+  function pager(total, page, attr, size) {
+    if (!total) return "";
+    const ps = size || PAGE_SIZE_DEFAULT;
+    const pages = Math.max(1, Math.ceil(total / ps));
+    const cur = Math.min(Math.max(1, page || 1), pages);
+    const btn = (p, label, dis, on) =>
+      `<button class="btn btn-secondary btn-sm${on ? " active" : ""}"
+         data-${attr}="${p}"${dis ? " disabled" : ""}>${label}</button>`;
+    let nums = "";
+    const start = Math.max(1, Math.min(cur - 2, pages - 4));
+    for (let p = start; p <= Math.min(pages, start + 4); p++) {
+      nums += btn(p, p, false, p === cur);
+    }
+    const sizeSel = `<label class="pager-size">每页
+      <select data-page-size="${attr}">${PAGE_SIZES.map(function (n) {
+        return `<option value="${n}"${n === ps ? " selected" : ""}>${n}</option>`;
+      }).join("")}</select> 条</label>`;
+    return `<div class="pager">${btn(cur - 1, "上一页", cur <= 1)}${nums}
+      ${btn(cur + 1, "下一页", cur >= pages)}${sizeSel}</div>`;
+  }
+
+  function manualHistory(rows) {
+    const list = rows || [];
+    const ACT = { archive: "纯归档", archive_clean: "归档并清理", clean: "彻底清理" };
+    if (!list.length) {
+      return `<section class="card">
+        <div class="card-head"><div><h2 id="manual-history">归档 / 清理记录</h2>
+          <p class="card-sub">仅记录 Console 真实执行；dry-run、watcher 与命令行处理不写入</p></div></div>
+        <div class="card-body"><p class="hint">暂无记录：在「归档 / 清理」页真实执行后会出现在这里。</p></div>
+      </section>`;
+    }
+    const body = list.map(function (r) {
+      const ok = r.exit_code === 0;
+      const isBatch = Array.isArray(r.drafts) && r.drafts.length > 1;
+      const drafts = r.drafts || (r.draft ? [r.draft] : []);
+      const stepTag = function (res, s) {
+        const name = ({ archive: "归档", clean: "清理" }[s.step] || s.step);
+        const tone = s.exit_code === 0 ? "ok" : s.exit_code == null ? "quiet" : "fail";
+        const prefix = res ? (esc(res.draft) + "·") : "";
+        return `<span class="tag ${tone}">${prefix}${esc(name)}:${s.exit_code == null ? "未执行" : s.exit_code}</span>`;
+      };
+      const steps = isBatch
+        ? (r.results || []).map(function (res) {
+            return (res.steps || []).map(function (s) { return stepTag(res, s); }).join(" ");
+          }).join(" ")
+        : (r.steps || []).map(function (s) { return stepTag(null, s); }).join(" ");
+      const opts = [];
+      if (r.include_drafts) opts.push("连草稿删除");
+      if (r.intermediates_only) opts.push("只清中间产物");
+      if ((r.extra_drafts || []).length) opts.push("含引用者 " + r.extra_drafts.length);
+      const draftCell = isBatch
+        ? `<details><summary>批量 · ${drafts.length} 部</summary><div class="hint mono" style="padding:6px 0">${drafts.map(esc).join("<br>")}</div></details>`
+        : esc(r.draft || "-");
+      return `<tr>
+        <td class="mono">${esc(fmtTs(r.ts) || r.ts || "")}</td>
+        <td>${draftCell}</td>
+        <td>${esc(ACT[r.action] || r.action || "-")}</td>
+        <td><span class="tag ${ok ? "ok" : "fail"}">${ok ? "成功" : "失败"}</span></td>
+        <td>${steps || '<span class="hint">-</span>'}</td>
+        <td>${opts.length ? opts.map(function (o) { return `<span class="chip chip-quiet">${esc(o)}</span>`; }).join(" ") : '<span class="hint">-</span>'}</td>
+      </tr>`;
+    }).join("");
+    return `<section class="card">
+      <div class="card-head"><div><h2 id="manual-history">归档 / 清理记录</h2>
+        <p class="card-sub">仅记录 Console 真实执行；dry-run、watcher 与命令行处理不写入</p></div></div>
+      <div class="card-body"><div class="table-wrap"><table>
+        <thead><tr><th>时间</th><th>草稿</th><th>动作</th><th>状态</th><th>步骤结论</th><th>选项</th></tr></thead>
         <tbody>${body}</tbody></table></div></div>
     </section>`;
   }
@@ -1053,69 +1531,129 @@
       return [r.id, r.series_dir, r.mode, r.status, r.stage && r.stage.label]
         .filter(Boolean).join(" ").toLowerCase().indexOf(q) >= 0;
     });
-    const rows = list.map(function (r) {
+    const size = pageSizeOf(state);
+    const pages = Math.max(1, Math.ceil(list.length / size));
+    const page = Math.min(Math.max(1, state.historyPage || 1), pages);
+    const rows = list.slice((page - 1) * size, page * size).map(function (r) {
       const draft = r.draft_name || (r.params && r.params.draft_name) || "";
-      const exportBtn = exportTargets(r).map(function (d) {
-        return `<button class="btn btn-primary btn-sm" data-export-only="${esc(r.id)}"
-            data-draft="${esc(d)}" title="对草稿 ${d} 执行仅导出">仅导出</button>`;
-      }).join(" ");
+      const seriesTitle = (r.series_dir || "").split(/[\\/]/).filter(Boolean).pop() || "";
+      const draftLabel = draft + ((r.drafts || []).length > 1 ? ` 等 ${r.drafts.length} 稿` : "");
+      const primaryTitle = seriesTitle || draftLabel || "-";
+      const secondaryTitle = seriesTitle && draftLabel ? draftLabel : "";
+      const targets = exportTargets(r);
+      const exportMenu = targets.length === 1
+        ? `<button class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
+            data-draft="${esc(targets[0].draft)}" data-profile="${esc(targets[0].profile || "")}"
+            title="${esc(targets[0].profile ? `按预设 ${targets[0].profile} 重建克隆后导出` : `对草稿 ${targets[0].draft} 执行仅导出`)}">仅导出</button>`
+        : targets.length
+          ? `<details class="row-menu-wrap"><summary class="btn btn-secondary btn-sm" title="仅导出（可选目标）">仅导出 ▾</summary>
+              <div class="row-menu">${targets.map(function (t) {
+                const label = t.profile ? "仅导出 · " + esc(t.profile) : "仅导出";
+                const title = t.profile
+                  ? `按预设 ${t.profile} 重建克隆后导出`
+                  : `对草稿 ${t.draft} 执行仅导出`;
+                return `<button class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
+                    data-draft="${esc(t.draft)}" data-profile="${esc(t.profile || "")}"
+                    title="${esc(title)}">${label}</button>`;
+              }).join("")}</div></details>`
+          : "";
+      const cleanMenu = (r.status === "failed" || r.status === "stopped")
+        ? `<details class="row-menu-wrap"><summary class="btn btn-secondary btn-sm" title="清理（可选范围）">清理 ▾</summary>
+            <div class="row-menu">
+              <button class="btn btn-secondary btn-sm" data-clean-run="${esc(r.id)}"
+                title="清理 Console 日志与可安全删除的中间文件（保留成品、状态和草稿）">普通清理</button>
+              <button class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}"
+                title="危险：仅删除账本明确归属于此任务的剪映草稿；活动、共享引用或归属异常会阻断">连草稿清理</button>
+            </div></details>`
+        : "";
+      const failedReason = (r.status === "failed" || r.status === "stopped") ? failureReason(r) : "";
+      const cleaned = cleanedChip(r);
+      const stageTitle = failedReason || (r.stage ? r.stage.label : "-");
       return `<tr class="clickable" data-run="${esc(r.id)}">
-        <td class="mono">${esc(r.id)}</td>
-        <td class="mono">${esc(fmtTs(r.started_at || r.queued_at) || "")}</td>
+        <td class="mono cell-clip" title="${esc(r.id)}">${esc(r.id)}</td>
+        <td class="mono cell-clip" title="${esc(fmtTs(r.started_at || r.queued_at) || "")}">${esc(fmtTs(r.started_at || r.queued_at) || "")}</td>
         <td>${esc(MODE_TEXT[r.mode] || r.mode)}</td>
         <td>${runTypeTag(r)}</td>
-        <td>${esc((r.series_dir || "").split(/[\\/]/).filter(Boolean).pop() || "")}${draft && r.mode !== "export_only" ? `<div class="hint mono" title="草稿名">${esc(draft)}</div>` : ""}</td>
-        <td>${badge(r.status || "")}</td>
+        <td>${presetCell(r)}</td>
+        <td><div class="history-title" title="${esc(primaryTitle)}">${esc(primaryTitle)}</div>${secondaryTitle ? `<div class="history-sub" title="草稿名">${esc(secondaryTitle)}</div>` : ""}</td>
+        <td>${badge(r.status || "")}${cleaned ? `<div class="history-sub clean-sub">${cleaned}</div>` : ""}</td>
         <td>${outcomeCell(r)}</td>
-        <td>${esc(r.stage ? r.stage.label : "-")}</td>
-        <td class="num">${r.exit_code == null ? "-"
-          : r.exit_code === 0 ? '<span class="tag ok">成功</span>'
-          : '<span class="tag fail">失败</span>'}</td>
-        <td data-stop>${exportBtn}</td>
+        <td class="${failedReason ? "cell-fail" : "cell-clip"}" title="${esc(stageTitle)}">${esc(r.stage ? r.stage.label : "-")}${failedReason ? `<div class="history-sub err">失败原因：${esc(failedReason)}</div>` : ""}</td>
+        <td data-stop><div class="history-actions">${isFullyCleaned(r) ? `<span class="clean-done" title="${esc(cleanedTitle(r))}">✅ 已清理</span>` : cleanMenu}${exportMenu}
+          <button class="btn btn-secondary btn-sm" data-del-run="${esc(r.id)}"
+            title="删除这条历史记录（不影响已导出的成品与日志）">删除</button></div></td>
       </tr>`;
     }).join("");
 
-    const statusOpts = [["all", "全部状态"], ["running", "运行中"], ["queued", "排队中"],
+    const statusOpts = [["all", "全部状态"], ["running", "运行中"], ["queued", "等待执行"],
       ["succeeded", "成功"], ["failed", "失败"], ["stopped", "已停止"]]
       .map(function (p) {
         return `<option value="${p[0]}"${st === p[0] ? " selected" : ""}>${p[1]}</option>`;
       }).join("");
+    const externalCount = (state.externalHistory || []).length;
+    const manualCount = (state.manualHistory || []).length;
+    const totalCount = all.length + externalCount + manualCount;
+
+    const activeTab = ["console", "external", "manual"].indexOf(state.historyTab) >= 0
+      ? state.historyTab : "console";
+    function tab(name, label, count) {
+      const active = activeTab === name;
+      return `<button type="button" class="env-tab history-tab${active ? " active" : ""}"
+        id="history-tab-${name}" data-history-tab="${name}" role="tab"
+        aria-selected="${active ? "true" : "false"}" aria-controls="history-panel-${name}"
+        tabindex="${active ? "0" : "-1"}">${label}<span class="history-tab-count">${count}</span></button>`;
+    }
+    function panel(name, content) {
+      return `<div class="env-tab-panel history-panel" id="history-panel-${name}"
+        role="tabpanel" aria-labelledby="history-tab-${name}"${activeTab === name ? "" : " hidden"}>${content}</div>`;
+    }
+    const consolePanel = `<section class="card">
+      <div class="card-body">
+        ${all.length ? `<div class="filter-bar">
+          <input type="search" id="f-history-q" placeholder="搜索运行 ID / 剧目录 / 链路"
+                 value="${esc(state.historyQuery || "")}" aria-label="搜索历史记录">
+          <select id="f-history-status" aria-label="按状态筛选">${statusOpts}</select>
+          <span class="hint">Console ${all.length} 条 · 筛选后 ${list.length} 条${
+            list.length > size ? ` · 第 ${page}/${pages} 页` : ""} · 拖动表头右缘可调列宽</span>
+        </div>` : ""}
+        ${rows ? `<div class="table-wrap"><table class="history-table">
+          <colgroup>
+            <col><col><col><col><col><col><col><col><col><col>
+          </colgroup>
+          <thead><tr><th>运行 ID</th><th>开始时间</th><th>链路</th><th>类型</th><th>预设</th>
+          <th>剧 / 草稿</th><th>状态</th><th>结论</th><th>阶段</th><th></th></tr></thead>
+          <tbody>${rows}</tbody></table></div>${pager(list.length, page, "hpage", size)}`
+        : (all.length
+          ? `<div class="empty"><b>没有符合条件的记录</b><span>换个关键词或把状态切回「全部状态」。</span></div>`
+          : empty("clock", "暂无 Console 运行记录",
+            "只有从 Console 提交的任务才写入 runs.jsonl；watcher 自动执行与手工命令行串流见「外部任务」页签。",
+            { label: "去提交任务", page: "run" }))}
+      </div>
+    </section><div id="history-detail"></div>`;
 
     return `
     <div class="page-head">
       <div><h1>历史记录</h1>
         <p>落盘：${esc((state.config && state.config.runs_file) || "pipeline_ui/_console/runs.jsonl")}</p></div>
       <div class="head-actions">
+        <span class="chip chip-quiet" title="Console ${all.length} 条，外部任务 ${externalCount} 条，归档/清理 ${manualCount} 条">任务总数 ${totalCount} 条</span>
         <button class="btn btn-secondary btn-sm" id="btn-reload-history">${ICON.refresh}<span>刷新</span></button>
       </div>
     </div>
-    <section class="card">
-      <div class="card-body">
-        ${all.length ? `<div class="filter-bar">
-          <input type="search" id="f-history-q" placeholder="搜索运行 ID / 剧目录 / 链路"
-                 value="${esc(state.historyQuery || "")}" aria-label="搜索历史记录">
-          <select id="f-history-status" aria-label="按状态筛选">${statusOpts}</select>
-          <span class="hint">共 ${all.length} 条 · 显示 ${list.length} 条</span>
-        </div>` : ""}
-        ${rows ? `<div class="table-wrap"><table>
-          <thead><tr><th>运行 ID</th><th>开始</th><th>链路</th><th>类型</th>
-          <th>剧 / 草稿</th><th>状态</th><th>结论</th><th>阶段</th>
-          <th>执行结果</th><th></th></tr></thead>
-          <tbody>${rows}</tbody></table></div>`
-        : (all.length
-          ? `<div class="empty"><b>没有符合条件的记录</b><span>换个关键词或把状态切回「全部状态」。</span></div>`
-          : empty("clock", "暂无 Console 运行记录",
-            "只有从 Console 提交的任务才写入 runs.jsonl；watcher 自动执行与手工命令行串流见下方「外部任务记录」。",
-            { label: "去提交任务", page: "run" }))}
-      </div>
-    </section>
-    ${externalHistory(state.externalHistory)}
-    <div id="history-detail"></div>`;
+    <div class="env-tabs history-tabs" role="tablist" aria-label="历史记录分类">
+      ${tab("console", "Console 任务", all.length)}
+      ${tab("external", "外部任务", externalCount)}
+      ${tab("manual", "归档清理记录", manualCount)}
+    </div>
+    ${panel("console", consolePanel)}
+    ${panel("external", externalHistory(state.externalHistory, state))}
+    ${panel("manual", manualHistory(state.manualHistory))}`;
   }
 
   function historyDetail(d) {
     if (!d) return "";
     const r = d.run || {};
+    const failReason = bestFailureReason(r, d);
     function kv(k, v, mono) {
       return `<div class="kv-item"><span class="k">${esc(k)}</span>
         <span class="v${mono ? " mono" : ""}">${v}</span></div>`;
@@ -1138,7 +1676,25 @@
           ${kv("开始 / 结束", esc(fmtTs(r.started_at) || "-") + " → " + esc(fmtTs(r.ended_at) || "-"))}
           ${kv("执行结果", r.exit_code == null ? "-" : (r.exit_code === 0 ? "成功"
                 : `<b class="err">失败（退出码 ${esc(r.exit_code)}）</b>`))}
-          ${kv("失败阶段", esc(r.stage ? r.stage.label : "-") + (r.error_class ? " · " + esc(r.error_class) : ""))}
+          ${kv("失败阶段", esc(r.stage ? r.stage.label : "-") + (errorClassText(r) ? " · " + esc(errorClassText(r)) : ""))}
+          ${failReason ? `<div class="kv-item span-2"><span class="k">失败原因</span><span class="v mono err" style="word-break:break-all;white-space:normal">${esc(failReason)}</span></div>` : ""}
+          ${r.cleaned_at ? (function () {
+            const n = Number(r.cleaned_count) || 0;
+            const blocked = (Number(r.cleaned_blocked) || 0) + (Number(r.cleaned_failed) || 0);
+            const mb = (Number(r.cleaned_freed) || 0) / 1024 / 1024;
+            const segs = [n > 0 ? ("已清理 " + n + " 项，释放 " + mb.toFixed(1) + " MB") : "已清理（无残留可删）"];
+            if (blocked > 0) segs.push(blocked + " 项阻断/失败");
+            segs.push("时间 " + (fmtTs(r.cleaned_at) || r.cleaned_at));
+            if (r.cleaned_include_drafts) segs.push("含草稿");
+            const rv = Number(r.cleaned_residual);
+            if (!isNaN(rv)) {
+              segs.push(rv === 0 ? "复查：无残留" : ("复查：仍有 " + rv + " 项可清理残留"));
+            }
+            const rd = (r.cleaned_residual_drafts || []);
+            if (rd.length) segs.push("残留草稿 " + esc(rd.join("、")));
+            if (r.cleaned_audit_path) segs.push('审计 <span class="mono">' + esc(r.cleaned_audit_path) + "</span>");
+            return kv("清理", segs.join("；"));
+          })() : ""}
           ${kv("产物", esc(r.artifact || "-"), true)}
           <div class="kv-item span-2"><span class="k">参数</span>
             <span class="v mono">${esc(JSON.stringify(r.params || {}))}</span></div>
@@ -1211,7 +1767,7 @@
   }
 
   window.View = {
-    runForm, coverBox, statusCard, previewBlock, skeleton, archive, planBlock,
+    runForm, coverBox, statusCard, previewBlock, skeleton, archive, archiveEligible, planBlock,
     executeBlock, history, historyDetail, profilePicks, profileHint, externalCard,
     guideBanner
   };

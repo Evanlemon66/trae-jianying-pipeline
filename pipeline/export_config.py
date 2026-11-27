@@ -110,7 +110,8 @@ def _resolve_output_root(config_key, env_name, label):
                       _hint_for(config_key, env_name))
 
 
-def _resolve_dir(config_key, env_name, default, candidates=(), label="目录", allow_missing=False):
+def _resolve_dir(config_key, env_name, default, candidates=(), label="目录", allow_missing=False,
+                 legacy_config_key=None):
     """系统派生根：env > presets.json > 自动探测 > 派生默认；显式配置无效直接报错。"""
     env_value = (os.environ.get(env_name) or "").strip()
     if env_value:
@@ -127,6 +128,15 @@ def _resolve_dir(config_key, env_name, default, candidates=(), label="目录", a
         raise ConfigError(config_key,
                           f"pipeline/presets.json 的 {config_key}={cfg_value} 不是可用的{label}",
                           _hint_for(config_key, env_name))
+    if legacy_config_key:
+        legacy_value = _cfg_text(legacy_config_key)
+        if legacy_value:
+            path = _expand(legacy_value)
+            if os.path.isdir(path) or allow_missing:
+                return path, f"presets.json:{legacy_config_key}"
+            raise ConfigError(config_key,
+                              f"pipeline/presets.json 的 {legacy_config_key}={legacy_value} 不是可用的{label}",
+                              _hint_for(config_key, env_name))
     for candidate in candidates:
         if candidate and os.path.isdir(candidate):
             return _expand(candidate), "autodetect"
@@ -249,7 +259,16 @@ def _autodetect_jianying_dirs():
                     out.append(candidate)
         except OSError:
             continue
-    return out
+    # 安装根目录本身也可能存在，不能仅凭 isdir 把它误认成版本目录。
+    valid = []
+    seen = set()
+    for candidate in out:
+        path = _expand(candidate)
+        key = os.path.normcase(path)
+        if key not in seen and os.path.isfile(os.path.join(path, "JianyingPro.exe")):
+            seen.add(key)
+            valid.append(path)
+    return valid
 
 
 def get_export_dir():
@@ -262,31 +281,47 @@ def get_deps_root():
     return _resolve_dir("deps_root", "JY_DEPS_ROOT", None, label="依赖根目录")[0]
 
 
+def _jianying_dir_detail():
+    return _resolve_dir("jianying_dir", "JY_JIANYING_DIR", None,
+                        candidates=_autodetect_jianying_dirs(), label="剪映安装目录")
+
+
 def get_jianying_dir():
     """剪映安装目录：JY_JIANYING_DIR > presets.json jianying_dir > 注册表探测；都失败报错。"""
-    return _resolve_dir("jianying_dir", "JY_JIANYING_DIR", None,
-                        candidates=_autodetect_jianying_dirs(), label="剪映安装目录")[0]
+    return _jianying_dir_detail()[0]
+
+
+def _projects_root_detail():
+    return _resolve_dir("projects_root", "JY_PROJECTS_ROOT", DEFAULT_PROJECTS_ROOT,
+                        candidates=_projects_candidates(), label="剪映草稿根目录",
+                        allow_missing=True)
 
 
 def get_projects_root():
     """剪映草稿根目录：JY_PROJECTS_ROOT > presets.json projects_root > 系统派生根。"""
-    return _resolve_dir("projects_root", "JY_PROJECTS_ROOT", DEFAULT_PROJECTS_ROOT,
-                        candidates=_projects_candidates(), label="剪映草稿根目录",
-                        allow_missing=True)[0]
+    return _projects_root_detail()[0]
+
+
+def _jy_presets_root_detail():
+    return _resolve_dir("jy_presets_root", "JY_PRESETS_ROOT", DEFAULT_PRESETS_ROOT,
+                        candidates=_presets_candidates(), label="剪映预设库",
+                        allow_missing=True, legacy_config_key="presets_root")
 
 
 def get_presets_root():
-    """剪映组合预设库：JY_PRESETS_ROOT > presets.json presets_root > 系统派生根。"""
-    return _resolve_dir("presets_root", "JY_PRESETS_ROOT", DEFAULT_PRESETS_ROOT,
-                        candidates=_presets_candidates(), label="剪映预设库",
-                        allow_missing=True)[0]
+    """剪映组合预设库：JY_PRESETS_ROOT > jy_presets_root > 旧 presets_root > 系统派生根。"""
+    return _jy_presets_root_detail()[0]
+
+
+def _jianying_log_dir_detail():
+    return _resolve_dir("jianying_log_dir", "JY_JIANYING_LOG_DIR", DEFAULT_JIANYING_LOG_DIR,
+                        candidates=_log_candidates(), label="剪映日志目录",
+                        allow_missing=True)
 
 
 def get_jianying_log_dir():
     """剪映日志目录：JY_JIANYING_LOG_DIR > presets.json jianying_log_dir > 系统派生根。"""
-    return _resolve_dir("jianying_log_dir", "JY_JIANYING_LOG_DIR", DEFAULT_JIANYING_LOG_DIR,
-                        candidates=_log_candidates(), label="剪映日志目录",
-                        allow_missing=True)[0]
+    return _jianying_log_dir_detail()[0]
 
 
 def _series_root_detail():
@@ -429,10 +464,10 @@ def resolve_paths(mode="run"):
         sources["watch_roots"] = "derived"
     except ConfigError:
         paths["watch_roots"] = [paths.get("series_root")] if paths.get("series_root") else []
-    take("jianying_dir", get_jianying_dir)
-    take("projects_root", get_projects_root)
-    take("presets_root", get_presets_root)
-    take("jianying_log_dir", get_jianying_log_dir)
+    take_detail("jianying_dir", _jianying_dir_detail)
+    take_detail("projects_root", _projects_root_detail)
+    take_detail("jy_presets_root", _jy_presets_root_detail)
+    take_detail("jianying_log_dir", _jianying_log_dir_detail)
     paths["mode"] = mode
     return {"paths": paths, "sources": sources, "issues": issues}
 

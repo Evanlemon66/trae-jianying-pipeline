@@ -186,6 +186,73 @@ def test_autodetect_then_system_derived_default(presets, monkeypatch, tmp_path):
     assert ec.get_projects_root() == str(tmp / "system-default")
 
 
+def test_blank_derived_roots_use_autodetect_and_report_real_sources(
+        presets, monkeypatch, tmp_path):
+    write, tmp = presets
+    write({"series_root": str(tmp), "export_dir": str(tmp), "deps_root": str(tmp),
+           "jianying_dir": "", "projects_root": "",
+           "jy_presets_root": "", "jianying_log_dir": ""})
+    _clean_env(monkeypatch)
+    detected = {}
+    for name in ("jianying", "projects", "presets", "log"):
+        path = tmp / ("auto-" + name)
+        path.mkdir()
+        detected[name] = str(path)
+    monkeypatch.setattr(ec, "_autodetect_jianying_dirs", lambda: [detected["jianying"]])
+    monkeypatch.setattr(ec, "_projects_candidates", lambda: [detected["projects"]])
+    monkeypatch.setattr(ec, "_presets_candidates", lambda: [detected["presets"]])
+    monkeypatch.setattr(ec, "_log_candidates", lambda: [detected["log"]])
+
+    snap = ec.resolve_paths("console")
+    expected = {
+        "jianying_dir": detected["jianying"],
+        "projects_root": detected["projects"],
+        "jy_presets_root": detected["presets"],
+        "jianying_log_dir": detected["log"],
+    }
+    for key, value in expected.items():
+        assert snap["paths"][key] == value
+        assert snap["sources"][key] == "autodetect"
+
+
+def test_jy_presets_root_reads_legacy_then_new_key_then_env(presets, monkeypatch, tmp_path):
+    write, tmp = presets
+    legacy = tmp / "legacy"
+    current = tmp / "current"
+    from_env = tmp / "from-env"
+    for path in (legacy, current, from_env):
+        path.mkdir()
+    _clean_env(monkeypatch)
+
+    write({"presets_root": str(legacy)})
+    assert ec._jy_presets_root_detail() == (str(legacy), "presets.json:presets_root")
+    assert ec.get_presets_root() == str(legacy)
+
+    write({"presets_root": str(legacy), "jy_presets_root": str(current)})
+    assert ec._jy_presets_root_detail() == (str(current), "presets.json")
+
+    monkeypatch.setenv("JY_PRESETS_ROOT", str(from_env))
+    assert ec._jy_presets_root_detail() == (str(from_env), "env")
+
+
+def test_jianying_autodetect_rejects_install_root_without_executable(
+        presets, monkeypatch, tmp_path):
+    write, _tmp = presets
+    write({})
+    program_files = tmp_path / "Program Files"
+    base = program_files / "JianyingPro"
+    version = base / "5.9.0.11632"
+    version.mkdir(parents=True)
+    (version / "JianyingPro.exe").write_bytes(b"")
+    monkeypatch.setenv("PROGRAMFILES", str(program_files))
+    monkeypatch.setenv("ProgramFiles(x86)", str(tmp_path / "no-x86"))
+    monkeypatch.setitem(sys.modules, "winreg", None)  # 不读真实注册表
+
+    candidates = ec._autodetect_jianying_dirs()
+    assert candidates == [str(version)]
+    assert str(base) not in candidates
+
+
 def test_resolve_paths_and_getters_are_consistent(presets, monkeypatch, tmp_path):
     write, tmp = presets
     root = _series(tmp)

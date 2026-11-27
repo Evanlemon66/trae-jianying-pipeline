@@ -63,6 +63,28 @@ def test_draft_duration_candidate_from_admission_config(monkeypatch, tmp_path):
     assert ui_pipeline._draft_duration_s() is None
 
 
+def test_state_preserves_explicit_draft_name_across_steps(tmp_path):
+    workdir = str(tmp_path)
+    ui_pipeline.save_state(workdir, ['init_draft'], draft_name='actual_draft')
+    ui_pipeline.save_state(workdir, ['init_draft', 'presets'])
+
+    state = ui_pipeline.load_state(workdir)
+    assert state['draft_name'] == 'actual_draft'
+    assert state['completed'] == ['init_draft', 'presets']
+
+
+def test_init_step_returns_actual_published_draft_name(monkeypatch, tmp_path):
+    monkeypatch.setitem(sys.modules, 'init_draft', SimpleNamespace(
+        init_draft=lambda **kwargs: {
+            'ok': True, 'draft_name': 'name_from_admission', 'error': None,
+        }))
+
+    result = ui_pipeline.step_init_draft(str(tmp_path), draft_name='requested_name')
+
+    assert result['ok'] is True
+    assert result['draft_name'] == 'name_from_admission'
+
+
 def test_missing_export_script_is_failure(monkeypatch, tmp_path):
     env = _stub_export(monkeypatch, tmp_path, script_exists=False)
     popen = Mock()

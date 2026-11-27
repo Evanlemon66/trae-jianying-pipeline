@@ -27,6 +27,7 @@ from export_bundle import audit_bundle  # noqa: E402  # 纯磁盘三件套校验
 import export_config  # noqa: E402  # 归档根 / 草稿根（中立配置）
 import manual_guard as mg  # noqa: E402  # 手工侧公共守卫 + 锁兜底
 import stream_manifest as sm  # noqa: E402  # 清单读写 / 目录大小（中立工具）
+import manual_clean as mc  # noqa: E402  # 组合流程的固定范围清中间产物
 from manual_clean import _group, _index  # noqa: E402  # 手工侧内部复用，与默认路径无关
 
 
@@ -271,7 +272,12 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
 
 
 def main(opt, mirror=None):
-    """CLI 分流入口：opt 来自 stream_manifest._parse_manual_args。"""
+    """CLI 分流入口：opt 来自 stream_manifest._parse_manual_args。
+
+    --clean-after 表示「归档并清理」：步骤 1 归档成品并校验，只有归档整体成功
+    才进入步骤 2；步骤 2 固定用 intermediates_only 范围，成品已在归档池里，
+    绝不再按默认清理范围动成品。归档有阻断/失败时整单跳过清理。
+    """
     if opt.get("manifest_dir"):
         sm.MANIFEST_DIR = os.path.abspath(opt["manifest_dir"])
     if not opt.get("all") and not opt.get("job"):
@@ -284,11 +290,27 @@ def main(opt, mirror=None):
     if not names:
         print("（无任何记录）")
         return 0
+    clean_after = bool(opt.get("clean_after"))
+    include_drafts = bool(opt.get("include_drafts"))
     rc_all = 0
     for n in names:
+        print(f"  ── 步骤 1/{2 if clean_after else 1}：归档成品 ──")
         rc = archive(n, archive_root=opt.get("archive_root"),
                      dry_run=opt.get("dry_run", False), profile=opt.get("profile"),
                      force=opt.get("force", False), mirror=mirror)
         rc_all = max(rc_all, rc)
+        if clean_after:
+            scope = "中间产物 + 草稿" if include_drafts else "仅中间产物"
+            print(f"  ── 步骤 2/2：清理（{scope}，成品不动）──")
+            if rc != 0:
+                print("  [跳过] 归档未全部成功，按失败边界不清理；"
+                      "成品 / 草稿 / 中间文件保持原位")
+            else:
+                crc = mc.run(n, dry_run=opt.get("dry_run", False),
+                             include_drafts=include_drafts,
+                             intermediates_only=True, archive_clean=True,
+                             profile=opt.get("profile"),
+                             extra_drafts=opt.get("extra_drafts") or [])
+                rc_all = max(rc_all, crc)
         print()
     return rc_all

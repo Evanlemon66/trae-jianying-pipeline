@@ -48,6 +48,11 @@
     runs: () => get("/api/runs"),
     runDetail: (id) => get("/api/runs/" + encodeURIComponent(id)),
     rerun: (id) => post("/api/runs/" + encodeURIComponent(id) + "/rerun", {}),
+    deleteRun: (id) => post("/api/runs/" + encodeURIComponent(id) + "/delete", {}),
+    cleanRun: (id, includeDrafts) => post("/api/runs/" + encodeURIComponent(id) + "/clean", {
+      include_drafts: !!includeDrafts
+    }),
+    deleteExternal: (id) => post("/api/external/delete", { id: id }),
     runExportOnly: (payload) => post("/api/run/export-only", payload),
     manifests: () => get("/api/manifests"),
     plan: (payload) => post("/api/plan", payload),

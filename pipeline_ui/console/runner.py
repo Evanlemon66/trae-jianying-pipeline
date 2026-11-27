@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import datetime
 import json
 import os
 import re
@@ -20,8 +21,38 @@ import uuid
 
 import paths
 import status
+from cleanup import engine as _cleanup_engine
+from cleanup import manifest as _cleanup_manifest
+from cleanup import ui_source as _cleanup_ui_source
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+# 终态任务在「实时状态」卡停留的最长时间（秒）。超过后 snapshot 隐藏，
+# 仅影响展示：不清空 _current（重跑/审计仍可用），新任务提交会自然覆盖。
+_TERMINAL = ("succeeded", "failed", "stopped")
+_CURRENT_RETENTION_SEC = 30 * 60
+
+
+def _parse_iso_ts(ts):
+    """解析 ended_at（本地 ISO，无 tz）→ 时间戳；失败返回 None。"""
+    if not ts:
+        return None
+    try:
+        return datetime.datetime.fromisoformat(str(ts)).timestamp()
+    except (ValueError, TypeError):
+        return None
+
+
+def _is_retention_expired(run):
+    """终态且 ended_at 超过 _CURRENT_RETENTION_SEC → 应从实时状态卡收起。"""
+    if not run:
+        return False
+    if run.get("status") not in _TERMINAL:
+        return False
+    ended = _parse_iso_ts(run.get("ended_at"))
+    if ended is None:
+        return False
+    return (time.time() - ended) > _CURRENT_RETENTION_SEC
 
 # 串流/标准链路（batch_runner → pipeline.run_pipeline）的真实执行顺序：
 #   建稿（逐集转封装 + 注入主轨）→ 人声分离 → 合并预设 → 裁剪 → 识别翻译
@@ -83,6 +114,21 @@ _SEQ_EXPORT_RE = re.compile(r"串行导出\s*(\d+)/(\d+):\s*(.+?)\s*→\s*(.+?)\
 _SEQ_FAIL_LIST_RE = re.compile(r"以下账号草稿导出失败:\s*(.+?)\s*$")
 _EXPORT_EXC_RE = re.compile(r"导出异常:\s*(.+?):\s*(.*)$")
 _MISSING_MP4_RE = re.compile(r"成品未落盘:\s*(.+?)\s*$")
+
+
+def _error_score(line):
+    """错误行优先级：校验/阻断类 > 异常类 > 普通 ❌ 汇总行。"""
+    s = str(line or "")
+    if not s:
+        return 0
+    if "未通过" in s or "⛔" in s:
+        return 3
+    if ("traceback" in s.lower() or "[错误]" in s or "✗" in s
+            or "失败:" in s):
+        return 2
+    if "❌" in s:
+        return 1
+    return 0
 
 
 def _export_percent(index, total, frac=0.0):
@@ -218,9 +264,16 @@ class Runner:
         self._lock = threading.RLock()
         self._current = None
         self._queue = queue.Queue()
+        self._pending = []  # 已提交但尚未开始执行的 run（FIFO，含即将执行的队首）
         self._worker = None
         self._proc = None
         self._stop_requested = False
+        # Console 重启时对撞孤儿记录：running/queued 但进程已死 → 标失败；
+        # running 且进程仍活 → 续跑日志（任务本身不中断）。
+        try:
+            self._reconcile()
+        except Exception:
+            pass
 
     # ── 参数校验 / 命令构造 ──────────────────────────────────────────
     @staticmethod
@@ -287,8 +340,6 @@ class Runner:
             raise ValueError("间隔秒数不能为负")
 
         profiles = _norm_profiles(payload)
-        if mode == "ui" and len(profiles) > 1:
-            raise ValueError("UI 自动剪辑链路一次只能用一个预设组（底层只能生成一个草稿）")
         resolution = payload.get("export_resolution") or None
         if resolution and resolution not in ("480P", "720P", "1080P", "2K", "4K"):
             raise ValueError("导出分辨率非法")
@@ -310,6 +361,8 @@ class Runner:
             "export_resolution": resolution if mode == "ui" else None,
             "vocal_mode": vocal if mode == "ui" else "none",
             "normalize": bool(payload.get("normalize")) if mode == "ui" else False,
+            # 封面兜底：默认关闭（只认 cover_job 契约图 / 封面.*，无则抽帧）；UI 与串流均支持
+            "cover_any_image": bool(payload.get("cover_any_image")),
         }
 
     @staticmethod
@@ -320,7 +373,9 @@ class Runner:
         prefix = params["draft_prefix"] or os.path.basename(series.rstrip("\\/"))
 
         if params["mode"] == "batch":
-            cmd = [sys.executable, "-u", os.path.join(repo, "pipeline", "batch_runner.py"), series]
+            workdir = os.path.join(paths.WORK_ROOT, run_id or "preview")
+            cmd = [sys.executable, "-u", os.path.join(repo, "pipeline", "batch_runner.py"), series,
+                   "--workdir", workdir, "--register-artifacts"]
             if sel["mode"] == "range":
                 cmd += ["--only", f"{sel['from']}..{sel['to']}"]
             elif sel["mode"] == "first":
@@ -329,6 +384,8 @@ class Runner:
                 cmd += ["--cut", str(params["cut"])]
             if params["cover_image"]:
                 cmd += ["--cover-image", params["cover_image"]]
+            if params.get("cover_any_image"):
+                cmd += ["--cover-any-image"]
             if params["profiles"]:
                 cmd += ["--profile", ",".join(params["profiles"])]
             if params.get("cover_fallback") == "source" and len(params["profiles"]) > 1:
@@ -361,8 +418,15 @@ class Runner:
             cmd += ["--cut", str(params["cut"])]
         if params["cover_image"]:
             cmd += ["--cover-image", params["cover_image"]]
+        if params.get("cover_any_image"):
+            cmd += ["--cover-any-image"]
         if params["profiles"]:
             cmd += ["--profile", params["profiles"][0]]
+            if len(params["profiles"]) > 1:
+                # 多账号：首组剪完后复用草稿，只换预设层串行导出（不重跑 UI 步骤）
+                cmd += ["--extra-profiles", ",".join(params["profiles"][1:])]
+                if params.get("cover_fallback") == "source":
+                    cmd += ["--cover-fallback", "source"]
         if sel["mode"] == "range":
             cmd += ["--video-range", f"{idxs[0]}-{idxs[-1]}"]
         elif sel["mode"] == "first":
@@ -377,11 +441,38 @@ class Runner:
                 "mode": params["mode"], "profiles": params["profiles"]}
 
     # ── 启动 / 停止 ─────────────────────────────────────────────────
+    def _enqueue(self, run):
+        """提交任务：空闲则立即成为当前任务，忙则按 FIFO 排队。
+
+        先落盘 queued 记录再入内存队列，避免极快启动时 running 记录被后写的
+        queued 行覆盖（runs.jsonl 以最后一条为准）。
+        """
+        with self._lock:
+            busy = bool(self._current
+                        and self._current.get("status") in ("queued", "running")
+                        and self._current.get("id") != run.get("id"))
+            if not busy:
+                self._current = run
+                self._stop_requested = False
+            self._pending.append(run)
+            self._record(run)
+            self._queue.put(run)
+            if self._worker is None or not self._worker.is_alive():
+                self._worker = threading.Thread(target=self._loop, name="runner",
+                                                daemon=True)
+                self._worker.start()
+            position = 0
+            for i, p in enumerate(self._pending):
+                if p.get("id") == run.get("id"):
+                    position = i + 1
+                    break
+        snap = self.snapshot()
+        snap["submitted"] = run.get("id")
+        snap["queued_position"] = position if busy else 0
+        return snap
+
     def start(self, payload):
         params = self.normalize(payload)
-        with self._lock:
-            if self._current and self._current["status"] in ("queued", "running"):
-                raise ValueError("已有任务在跑，P0 单队列不并发")
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         cmd, draft = self.build_command(params, run_id)
         run = {
@@ -389,11 +480,13 @@ class Runner:
             "series_dir": params["series_dir"], "params": params,
             "cover_source": params.get("cover_source", "auto"),
             "cover_image": params.get("cover_image"),
+            "cover_any_image": params.get("cover_any_image", False),
             "draft_name": draft or None, "stage": None, "percent": None,
             "progress_basis": "无估算", "error_class": None, "error_line": None,
             "exit_code": None, "started_at": None, "ended_at": None,
             "queued_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "log_path": os.path.join(paths.LOG_DIR, f"{run_id}.log"),
+            "workdir": os.path.join(paths.WORK_ROOT, run_id),
             "cmd": subprocess.list2cmdline(cmd), "artifact": None,
             "last_line": "", "stop_requested": False,
             # 多账号：accounts 为空列表 = 单账号（保持改动前行为）
@@ -403,15 +496,7 @@ class Runner:
             "account_index": 0, "outcome": None,
             "cleaned_drafts": [],
         }
-        with self._lock:
-            self._current = run
-            self._stop_requested = False
-        self._queue.put(run)
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(target=self._loop, name="runner",
-                                            daemon=True)
-            self._worker.start()
-        return self.snapshot()
+        return self._enqueue(run)
 
     # ── 仅导出：草稿已存在，跳过建稿 / 帧对齐 / 分镜图 ───────────────
     def export_only(self, payload):
@@ -438,9 +523,6 @@ class Runner:
         # 组封面缺失时的兜底：source = 复用源草稿封面；否则抽帧/中止
         cb = str(payload.get("cover_fallback") or "").strip().lower()
         cover_fallback = "source" if cb in ("1", "true", "source", "yes", "on") else "abort"
-        with self._lock:
-            if self._current and self._current["status"] in ("queued", "running"):
-                raise ValueError("已有任务在跑，P0 单队列不并发")
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-e" + uuid.uuid4().hex[:4]
         # 读取默认 export_dir：series_runner 同路径约定 → 用 presets.json 里的 export_dir
         export_dir = payload.get("export_dir") or self._default_export_dir()
@@ -471,15 +553,7 @@ class Runner:
                        for it in norm],
             "outcome": None, "cleaned_drafts": [],
         }
-        with self._lock:
-            self._current = run
-            self._stop_requested = False
-        self._queue.put(run)
-        if self._worker is None or not self._worker.is_alive():
-            self._worker = threading.Thread(target=self._loop, name="runner",
-                                            daemon=True)
-            self._worker.start()
-        return self.snapshot()
+        return self._enqueue(run)
 
     @staticmethod
     def _default_export_dir():
@@ -495,6 +569,15 @@ class Runner:
         except Exception:
             pass
         return os.path.join(paths.REPO, "pipeline", "_artifacts")
+
+    def _track_export_process(self, proc):
+        """登记真实子进程；登记前收到停止时，登记后立即补杀进程树。"""
+        with self._lock:
+            self._proc = proc
+            run = self._current
+            stop_pending = bool(proc and run and run.get("stop_requested"))
+        if stop_pending:
+            self.stop()
 
     def stop(self):
         with self._lock:
@@ -520,6 +603,12 @@ class Runner:
             run = self._queue.get()
             if run is None:
                 return
+            with self._lock:
+                rid = run.get("id")
+                self._pending = [p for p in self._pending if p.get("id") != rid]
+                self._current = run
+                self._stop_requested = False
+                self._proc = None
             try:
                 self._execute(run)
             except Exception as e:  # 兜底：不让线程死掉
@@ -531,6 +620,16 @@ class Runner:
                 self._record(run)
 
     def _execute(self, run):
+        # 排队阶段没有 proc 可杀；若已收到停止，必须在 spawn/import 之前直接收官。
+        if run.get("stop_requested") or self._stop_requested:
+            with self._lock:
+                run["status"] = "stopped"
+                run["outcome"] = "stopped"
+                run["stage"] = {"key": "stopped", "label": "已停止",
+                                "percent": run.get("percent") or 0}
+                run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self._record(run)
+            return
         if run["mode"] == "export_only":
             self._execute_export_only(run)
             return
@@ -543,12 +642,21 @@ class Runner:
         env = dict(os.environ)
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
+        # 日志文件由子进程直接写入（而非经 PIPE 回传父进程），
+        # 这样 Console 进程被重启/杀死时，子进程不会因管道断裂而退出。
+        log = open(run["log_path"], "a", encoding="utf-8", errors="replace")
+        log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} {run['cmd']}\n")
+        log.flush()
+        header_end = log.tell()
         try:
-            proc = subprocess.Popen(cmd, cwd=paths.REPO, stdout=subprocess.PIPE,
-                                    stderr=subprocess.STDOUT, text=True,
-                                    encoding="utf-8", errors="replace", bufsize=1,
+            proc = subprocess.Popen(cmd, cwd=paths.REPO,
+                                    stdout=log, stderr=subprocess.STDOUT,
                                     env=env, creationflags=_NO_WINDOW)
         except Exception as e:
+            try:
+                log.close()
+            except OSError:
+                pass
             with self._lock:
                 run["status"] = "failed"
                 run["error_class"] = "spawn_failed"
@@ -560,24 +668,38 @@ class Runner:
         with self._lock:
             self._proc = proc
             run["_pid"] = proc.pid
-        log = open(run["log_path"], "a", encoding="utf-8", errors="replace")
+            run["status"] = "running"
+            run["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            stop_pending = bool(run.get("stop_requested") or self._stop_requested)
+        if stop_pending:
+            self.stop()  # 关闭 Popen 与 _proc 登记之间的停止竞态
+        self._record(run)  # 立即落盘：Console 崩溃/重启后记录不丢失
+        # 父进程不再写日志（子进程独占写入），关闭父端句柄避免占用
         try:
-            log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} {run['cmd']}\n")
-            log.flush()
-            for raw in proc.stdout:
-                line = raw.rstrip("\r\n")
+            log.close()
+        except OSError:
+            pass
+        # 以只读方式 tail 日志文件，解析进度行
+        tail = open(run["log_path"], "r", encoding="utf-8", errors="replace")
+        tail.seek(header_end)
+        try:
+            while proc.poll() is None:
+                line = tail.readline()
                 if not line:
+                    time.sleep(0.3)
                     continue
-                try:
-                    log.write(line + "\n")
-                    log.flush()
-                except OSError:
-                    pass
-                self._handle_line(run, line)
-            rc = proc.wait()
+                line = line.rstrip("\r\n")
+                if line:
+                    self._handle_line(run, line)
+            # 进程退出后，把日志里剩余的行读完
+            for line in tail:
+                line = line.rstrip("\r\n")
+                if line:
+                    self._handle_line(run, line)
+            rc = proc.returncode
         finally:
             try:
-                log.close()
+                tail.close()
             except OSError:
                 pass
             with self._lock:
@@ -612,8 +734,12 @@ class Runner:
             self._track_accounts(run, line)
             low = line.lower()
             if ("traceback" in low or line.startswith("✗")
-                    or "[错误]" in line or "❌" in line or "失败:" in line):
-                run["error_line"] = line[:300]
+                    or "[错误]" in line or "❌" in line or "失败:" in line
+                    or "⛔" in line or "未通过" in line):
+                # 优先级：校验/阻断类（⛔ 未通过）> 异常类 > 普通 ❌ 汇总行，
+                # 避免最后一行泛泛的「❌ [6] 导出 MP4 失败」覆盖真正的根因。
+                if _error_score(line) >= _error_score(run.get("error_line")):
+                    run["error_line"] = line[:300]
 
     # ── 多账号日志 → 每个账号的状态 / 草稿 / 成品 / 耗时 ──────────────
     @staticmethod
@@ -661,6 +787,12 @@ class Runner:
         if len(accounts) < 2:
             return
         total = run.get("account_total") or len(accounts)
+
+        # UI 链路：首组由 ui_pipeline 负责导出，导出成功即视为账号 1 完成
+        if run.get("mode") == "ui" and "导出 MP4 ✅" in line:
+            first = accounts[0]
+            if first["status"] in ("pending", "building", "exporting"):
+                first["status"] = "ok"
 
         m = _CLONE_OK_RE.search(line)
         if m:
@@ -759,6 +891,7 @@ class Runner:
             with self._lock:
                 run["status"] = "running"
                 run["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self._record(run)  # 立即落盘
             log.write(f"# export_only  items={len(items)}  export_dir={export_dir}\n")
             log.flush()
             for idx, it in enumerate(items):
@@ -779,13 +912,15 @@ class Runner:
                 t0 = time.time()
                 log.write(f"\n# [{idx + 1}/{total}] {label}\n")
                 log.flush()
+                cloned = None
                 if profile:
-                    ok, out_mp4 = self._rebase_then_export(
+                    ok, out_mp4, cloned = self._rebase_then_export(
                         draft, profile, timeout_min, log, cover_fallback)
                 else:
                     try:
                         results = batch_runner._export_drafts_sequential(
-                            [draft], export_dir, timeout_min=timeout_min, verify=True)
+                            [draft], export_dir, timeout_min=timeout_min, verify=True,
+                            on_process=self._track_export_process)
                     except Exception as e:
                         log.write(f"[error] _export_drafts_sequential 抛错: {e}\n")
                         log.flush()
@@ -798,18 +933,33 @@ class Runner:
                         out_mp4 = export_mp4_path(draft, export_dir) if ok else None
                     except Exception:
                         out_mp4 = None
+                # D6：仅导出成功后补写串流台账，使草稿进入归档/清理选择器
+                # （batch/ui 发布草稿时会写台账，仅导出此前漏写）。失败/停止不写。
+                if ok and out_mp4:
+                    rec = cloned or draft
+                    try:
+                        from export_config import get_projects_root
+                        pr = get_projects_root()
+                        ddir = os.path.join(pr, rec) if pr else ""
+                        self._record_manifest(rec, out_mp4, ddir)
+                    except Exception as _me:
+                        log.write(f"[warn] 仅导出台账写入失败（{rec}）: {_me}\n")
+                        log.flush()
+                stopped_now = bool(run.get("stop_requested"))
                 if ok:
                     artifacts.append(out_mp4)
-                else:
-                    failed.append(draft)
+                elif not stopped_now:
+                    failed.append(draft)  # 被停止不是导出失败
                 with self._lock:
-                    run["percent"] = int((idx + 1) * 100 / total)
+                    # 停止时只累计已完整结束的草稿，当前稿不能跳到 100%。
+                    run["percent"] = (int(idx * 100 / total) if stopped_now
+                                      else int((idx + 1) * 100 / total))
                     run["artifact"] = out_mp4 or run.get("artifact")
                     run["artifacts"] = list(artifacts)
                     if idx < len(run.get("drafts") or []):
                         d = run["drafts"][idx]
                         d["status"] = "ok" if ok else (
-                            "stopped" if run.get("stop_requested") else "failed")
+                            "stopped" if stopped_now else "failed")
                         d["artifact"] = out_mp4 or None
                         d["seconds"] = round(time.time() - t0, 1)
             stopped = bool(run.get("stop_requested"))
@@ -819,12 +969,19 @@ class Runner:
                 run["artifacts"] = list(artifacts)
                 run["percent"] = 100 if not stopped else (run.get("percent") or 0)
                 run["stage"] = {"key": "export",
-                                "label": "导出完成" if ok_all else "导出结束",
+                                "label": "已停止" if stopped else ("导出完成" if ok_all else "导出失败"),
                                 "percent": run["percent"]}
                 run["status"] = "stopped" if stopped else ("succeeded" if ok_all else "failed")
-                run["outcome"] = "ok" if ok_all else "fail"
+                if len(items) < 2:
+                    run["outcome"] = "stopped" if stopped else None
+                elif stopped:
+                    run["outcome"] = "stopped"
+                else:
+                    ok_count = sum(1 for d in run.get("drafts") or [] if d.get("status") == "ok")
+                    run["outcome"] = ("all_ok" if ok_count == len(items)
+                                      else "all_failed" if ok_count == 0 else "partial")
                 run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-                run["exit_code"] = 0 if ok_all else 1
+                run["exit_code"] = 0 if ok_all else (None if stopped else 1)
                 # 停止时还没轮到的草稿标「已停止」，别让 UI 一直停在「待导出」
                 for d in run.get("drafts") or []:
                     if stopped and d.get("status") == "pending":
@@ -835,6 +992,7 @@ class Runner:
         finally:
             try: log.close()
             except Exception: pass
+            self._track_export_process(None)
             self._record(run)
 
     def _rebase_then_export(self, draft, profile, timeout_min, log,
@@ -855,16 +1013,23 @@ class Runner:
             cmd += ["--cover-fallback", "source"]
         log.write(f"# rebase 命令: {' '.join(cmd)}\n")
         log.flush()
+        proc = None
         try:
-            proc = subprocess.run(cmd, cwd=paths.REPO, stdout=log,
-                                  stderr=subprocess.STDOUT,
-                                  timeout=max(60, int(timeout_min * 60)),
-                                  creationflags=_NO_WINDOW)
+            proc = subprocess.Popen(cmd, cwd=paths.REPO, stdout=log,
+                                    stderr=subprocess.STDOUT,
+                                    creationflags=_NO_WINDOW)
+            self._track_export_process(proc)
+            proc.wait(timeout=max(60, int(timeout_min * 60)))
             ok = proc.returncode == 0
         except subprocess.TimeoutExpired:
             log.write("# rebase 超时\n")
             log.flush()
+            if proc is not None:
+                proc.kill()
+                proc.wait()
             ok = False
+        finally:
+            self._track_export_process(None)
         out_mp4 = None
         if ok:
             try:
@@ -872,7 +1037,7 @@ class Runner:
                 out_mp4 = export_mp4_path(new_draft, self._default_export_dir())
             except Exception:
                 out_mp4 = None
-        return ok, out_mp4
+        return ok, out_mp4, new_draft
 
     def _finalize(self, run, rc):
         with self._lock:
@@ -988,14 +1153,138 @@ class Runner:
         except Exception:
             pass
 
-    def _record(self, run):
-        rec = {k: v for k, v in run.items() if not k.startswith("_")}
+    @staticmethod
+    def _append_run_record(rec):
+        """向 runs.jsonl 追加一行（只追加；同 id 的最新行在读取时覆盖旧行）。"""
         try:
             paths.ensure_runtime_dirs()
             with open(paths.RUNS_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
         except OSError:
             pass
+
+    def _record(self, run):
+        rec = {k: v for k, v in run.items() if not k.startswith("_")}
+        # pid 用于 Console 重启后判断孤儿进程是否还活着，必须落盘
+        if "_pid" in run:
+            rec["pid"] = run["_pid"]
+        Runner._append_run_record(rec)
+
+    def _record_manifest(self, draft, export_file, draft_dir=""):
+        """仅导出成功后补写串流台账（D6）。抽成方法便于单测 Mock，避免写真实文件。"""
+        import stream_manifest
+        stream_manifest.record(draft, export_file=export_file, draft_dir=draft_dir)
+
+    # ── Console 重启对撞：孤儿记录 / 续跑 ────────────────────────────
+    def _reconcile(self):
+        """启动时扫描 runs.jsonl，找出未结束的记录并按进程死活处理。
+
+        - running 且 PID 存活：设为当前任务，续跑日志（任务本身不受影响）。
+        - running 但 PID 已死：标失败（Console 中断），落盘。
+        - queued：内存队列已丢，标失败。
+        runs.jsonl 是只追加，终态靠 _record 追加新行覆盖。
+        """
+        if not os.path.isfile(paths.RUNS_FILE):
+            return
+        latest = {}
+        with open(paths.RUNS_FILE, encoding="utf-8-sig") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    continue
+                rid = rec.get("id")
+                if rid:
+                    latest[rid] = rec
+        for rid, rec in latest.items():
+            st = rec.get("status")
+            if st not in ("running", "queued"):
+                continue
+            run = dict(rec)
+            run["_pid"] = rec.get("pid")
+            run.setdefault("accounts", [])
+            run.setdefault("params", {})
+            if st == "queued":
+                with self._lock:
+                    run["status"] = "failed"
+                    run["error_class"] = "console_restart"
+                    run["error_line"] = "Console 重启，排队任务未执行"
+                    run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    run["exit_code"] = -1
+                self._record(run)
+                continue
+            # running
+            pid = run.get("_pid")
+            if status.pid_state(pid) == "alive":
+                with self._lock:
+                    self._current = run
+                    self._stop_requested = False
+                if self._worker is None or not self._worker.is_alive():
+                    self._worker = threading.Thread(target=self._resume_loop,
+                                                    name="runner-resume",
+                                                    args=(run,), daemon=True)
+                    self._worker.start()
+            else:
+                with self._lock:
+                    run["status"] = "failed"
+                    run["error_class"] = "console_restart"
+                    run["error_line"] = "Console 中断，子进程已不存在"
+                    run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    run["exit_code"] = -1
+                self._record(run)
+
+    def _resume_loop(self, run):
+        """续跑：只 tail 日志 + 轮询 PID，不重新启动子进程。"""
+        pid = run.get("_pid")
+        log_path = run.get("log_path") or ""
+        tail = None
+        try:
+            if os.path.isfile(log_path):
+                tail = open(log_path, "r", encoding="utf-8", errors="replace")
+                tail.seek(0, 2)  # 从当前末尾开始，只看新行
+            while status.pid_state(pid) == "alive":
+                if tail is not None:
+                    line = tail.readline()
+                    if line:
+                        line = line.rstrip("\r\n")
+                        if line:
+                            self._handle_line(run, line)
+                        continue
+                time.sleep(0.5)
+            # PID 已死，把日志末尾再扫一遍补进度
+            if tail is not None:
+                for line in tail:
+                    line = line.rstrip("\r\n")
+                    if line:
+                        self._handle_line(run, line)
+        except Exception:
+            pass
+        finally:
+            if tail is not None:
+                try:
+                    tail.close()
+                except OSError:
+                    pass
+        rc = self._infer_exit_code(log_path)
+        self._finalize(run, rc)
+
+    @staticmethod
+    def _infer_exit_code(log_path):
+        """续跑场景拿不到真实退出码，用日志末尾的成功/失败标记推断。"""
+        if not log_path or not os.path.isfile(log_path):
+            return -1
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-40:]
+        except OSError:
+            return -1
+        tail = "".join(lines)
+        if any(k in tail for k in ("全部完成", "导出完成", "✅ 完成", "succeeded")):
+            return 0
+        return -1
 
     # ── 状态 ────────────────────────────────────────────────────────
     @staticmethod
@@ -1061,12 +1350,29 @@ class Runner:
     def snapshot(self):
         with self._lock:
             run = json.loads(json.dumps(self._current)) if self._current else None
-            qsize = self._queue.qsize()
+            raw_pending = (json.loads(json.dumps(self._pending))
+                           if self._pending else [])
+        # 当前任务若仍是 queued（尚未开始），它也在 _pending 队首：从排队列表里
+        # 排除，避免同一条任务在「实时状态卡」与「排队列表」重复出现。
+        cur_id = (run or {}).get("id")
+        if run and run.get("status") == "queued":
+            raw_pending = [p for p in raw_pending if p.get("id") != cur_id]
+        pending = [{"id": p.get("id"), "mode": p.get("mode"),
+                    "draft_name": p.get("draft_name"),
+                    "series_dir": p.get("series_dir"),
+                    "queued_at": p.get("queued_at")} for p in raw_pending]
+        qsize = len(pending)
         if not run:
-            return {"run": None, "queue": 0}
+            return {"run": None, "queue": qsize, "pending": pending}
+        if _is_retention_expired(run):
+            return {"run": None, "queue": qsize, "pending": pending,
+                    "current_dismissed": {"id": run.get("id"),
+                                          "status": run.get("status"),
+                                          "reason": "retention"}}
         if run.get("mode") == "export_only":
             # 仅导出没有剪辑阶段：进度=各草稿串行导出的整体完成度，当前草稿细看 percent_value
-            return {"run": self._snapshot_export_only(run), "queue": qsize}
+            return {"run": self._snapshot_export_only(run), "queue": qsize,
+                    "pending": pending}
         multi = (run.get("account_total") or 0) > 1
         accounts = run.get("accounts") or []
         idx = run.get("account_index") or 0
@@ -1094,10 +1400,11 @@ class Runner:
         if run["status"] == "running" and (run.get("stage") or {}).get("key") != "export":
             # 导出前用 pipeline 写的 _progress.json 出数字（B 方案）；
             # 导出阶段 percent 完全交给上面的 percent_value 逻辑（A 兜底）。
-            workdir = (os.path.join(paths.WORK_ROOT, run["id"])
-                       if run.get("mode") == "ui"
-                       else status._default_workdir(run["series_dir"])
-                       if run.get("series_dir") else "")
+            workdir = (run.get("workdir")
+                       or (os.path.join(paths.WORK_ROOT, run["id"])
+                           if run.get("mode") == "ui"
+                           else status._default_workdir(run["series_dir"])
+                           if run.get("series_dir") else ""))
             pprog = status.read_pipeline_progress(workdir)
             pct = status.progress_percent(pprog) if pprog else None
             if pct is not None:
@@ -1127,7 +1434,7 @@ class Runner:
                         if k in run:
                             cur[k] = run[k]
         run["job"] = status.job_info(run["series_dir"]) if run.get("series_dir") else None
-        return {"run": run, "queue": qsize}
+        return {"run": run, "queue": qsize, "pending": pending}
 
     def _snapshot_export_only(self, run):
         """仅导出：逐草稿串行，整体 percent = 已完成稿数 + 当前稿百分比。
@@ -1220,7 +1527,20 @@ class Runner:
                         continue
         except OSError:
             return []
-        return list(reversed(rows[-limit:]))
+        # runs.jsonl 只追加：同一 run 的 running / 终态 / 重启对账各占一行。
+        # 按 id 去重，保留最新一行，避免历史列表出现重复任务。
+        seen = set()
+        out = []
+        for rec in reversed(rows):
+            rid = rec.get("id")
+            if rid:
+                if rid in seen:
+                    continue
+                seen.add(rid)
+            out.append(rec)
+            if len(out) >= limit:
+                break
+        return out
 
     @staticmethod
     def get_run(run_id):
@@ -1228,3 +1548,266 @@ class Runner:
             if r.get("id") == run_id:
                 return r
         return None
+
+    @staticmethod
+    def delete_run(run_id):
+        """删除一条已结束的历史记录（行级重写 + 原子替换）。
+
+        运行中/排队中的记录拒绝删除（返回 "active"），避免状态机与前端失步。
+        返回 True 表示删到；False 表示 id 不存在。
+        """
+        if not os.path.isfile(paths.RUNS_FILE):
+            return False
+        rows, hit, latest = [], False, None
+        try:
+            with open(paths.RUNS_FILE, encoding="utf-8-sig") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rec = json.loads(s)
+                    except ValueError:
+                        rows.append(s)
+                        continue
+                    if rec.get("id") == run_id:
+                        hit = True
+                        latest = rec
+                        continue
+                    rows.append(s)
+        except OSError:
+            return False
+        if not hit:
+            return False
+        # runs.jsonl 只追加；较早的 running 行不能覆盖后续 stopped/failed 终态。
+        if latest and latest.get("status") in ("running", "queued"):
+            return "active"
+        tmp = paths.RUNS_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            for s in rows:
+                f.write(s + "\n")
+        os.replace(tmp, paths.RUNS_FILE)
+        return True
+
+    @staticmethod
+    def _draft_activity(run_id):
+        """连草稿删除前的活动门禁；状态不确定时保守阻断。"""
+        try:
+            lock = status.lock_diag()
+        except Exception as e:
+            return f"导出锁状态无法确认: {e}"
+        if lock.get("exists"):
+            return f"导出锁仍存在: {lock.get('path') or ''}"
+        for other in Runner.history(2000):
+            if other.get("id") != run_id and other.get("status") in ("running", "queued"):
+                return f"仍有 Console 任务活动: {other.get('id')}"
+        try:
+            watcher = status.watcher_info()
+        except Exception as e:
+            return f"watcher 活动状态无法确认: {e}"
+        if any(x.get("pid_state") == "alive" for x in watcher.get("locks") or []):
+            return "watcher 正在处理剧集，不能删除草稿"
+        return ""
+
+    @staticmethod
+    def _console_draft_references():
+        """只读扫描 Console 账本，找同一路径被其他 run 归属的草稿。"""
+        if not os.path.isdir(paths.WORK_ROOT):
+            return {}
+        refs = {}
+        try:
+            names = os.listdir(paths.WORK_ROOT)
+        except OSError:
+            return None
+        for name in names:
+            mp = os.path.join(paths.WORK_ROOT, name, _cleanup_manifest.MANIFEST_NAME)
+            if not os.path.isfile(mp):
+                continue
+            try:
+                with open(mp, encoding="utf-8") as f:
+                    data = json.load(f)
+                items = data.get("items") if isinstance(data, dict) else None
+                if not isinstance(items, list):
+                    return None
+            except (OSError, ValueError, TypeError):
+                return None
+            for it in items:
+                if not isinstance(it, dict) or it.get("scope") != "draft" or not it.get("path"):
+                    continue
+                key = os.path.normcase(os.path.realpath(os.path.abspath(it["path"])))
+                refs.setdefault(key, set()).add(str(it.get("run_id") or name))
+        return refs
+
+    @staticmethod
+    def clean_run(run_id, include_drafts=False):
+        """清理 Console 残留；默认保留草稿，显式选项只删当前 run 账本拥有的草稿。
+
+        始终保留 state 与 artifact。执行顺序为 discover → plan → validate →
+        dry-run → apply → audit；运行中/排队中的当前记录拒绝清理。
+        """
+        if not re.match(r"^[A-Za-z0-9_-]+$", run_id or ""):
+            return False
+        rec = Runner.get_run(run_id)
+        if not rec:
+            return False
+        if rec.get("status") in ("running", "queued"):
+            return "active"
+
+        log_path = os.path.join(paths.LOG_DIR, run_id + ".log")
+        work_path = os.path.join(paths.WORK_ROOT, run_id)
+        discovered = list(_cleanup_ui_source.discover(work_path))
+        arts = [a for a in discovered if a.scope != "draft"]
+        known = paths.known_roots()
+        projects_root = os.path.abspath(known.get("projects") or "") if known.get("projects") else ""
+        raw_drafts = [a for a in discovered
+                      if a.scope == "draft" and os.path.exists(a.path)] if include_drafts else []
+        if include_drafts and not raw_drafts:
+            # 旧版 UI 账本只写了 draft_names、没登记 scope=draft 条目，导致「连草稿清理」
+            # 什么都删不掉。这里按账本里该任务自己记下的草稿名补候选，仍然要过后续
+            # owner / 草稿名一致性 / 草稿根直接子目录 / 其他 run 引用 四道校验。
+            try:
+                names = _cleanup_manifest.load(work_path).get("draft_names") or []
+            except Exception:
+                names = []
+            for nm in names:
+                dp = os.path.join(projects_root, nm) if projects_root else ""
+                if dp and os.path.isdir(dp) \
+                        and os.path.basename(os.path.abspath(dp)) == nm:
+                    raw_drafts.append(_cleanup_engine.Artifact(
+                        os.path.abspath(dp), "draft",
+                        reason="manifest draft_names", source="ledger",
+                        run_id=run_id, draft=nm,
+                        owner={"kind": "draft", "ref": run_id}))
+        if os.path.isfile(log_path) and paths.within(log_path, paths.LOG_DIR):
+            arts.append(_cleanup_engine.Artifact(
+                os.path.abspath(log_path), "log",
+                reason="console run log", source="console_log"))
+
+        base_roots = [os.path.abspath(work_path), os.path.abspath(paths.LOG_DIR)]
+        base_items, warnings = _cleanup_engine.plan(
+            arts, ("log", "intermediate"), roots=base_roots)
+        blocked, draft_candidates = [], []
+        run_refs = Runner._console_draft_references() if raw_drafts else {}
+
+        def block(a, reason):
+            blocked.append({"path": a.path, "scope": a.scope, "reason": reason})
+
+        for a in raw_drafts:
+            owner = a.owner or {}
+            if (a.source not in ("ledger", "manifest") or a.run_id != run_id
+                    or owner.get("kind") != "draft" or owner.get("ref") != run_id):
+                block(a, "草稿没有当前 run 的明确账本归属，保守保留")
+                continue
+            if not a.draft or a.draft != os.path.basename(os.path.abspath(a.path)):
+                block(a, "账本草稿名与路径不一致，保守保留")
+                continue
+            real = os.path.realpath(a.path)
+            if (not projects_root or os.path.islink(a.path) or not os.path.isdir(a.path)
+                    or os.path.normcase(os.path.dirname(real))
+                    != os.path.normcase(os.path.realpath(projects_root))):
+                block(a, "草稿不是剪映草稿根下的直接子目录，保守保留")
+                continue
+            if run_refs is None:
+                block(a, "无法确认其他 Console 任务的草稿归属，保守保留")
+                continue
+            others = run_refs.get(os.path.normcase(real), set()) - {run_id}
+            if others:
+                block(a, "草稿仍被其他 run 引用: " + "、".join(sorted(others)[:3]))
+                continue
+            draft_candidates.append(a)
+
+        draft_items, draft_warnings = ([], [])
+        if draft_candidates:
+            draft_items, draft_warnings = _cleanup_engine.plan(
+                draft_candidates, ("draft",), roots=[projects_root])
+        warnings.extend(draft_warnings)
+        try:
+            import manual_guard as mg
+            owners = (mg.referenced_owners(projects_root)
+                      if any(a.scope in ("intermediate", "draft")
+                             for a in base_items + draft_items) else {})
+        except Exception:
+            owners = None
+
+        params = rec.get("params") or {}
+        protected = [rec.get("series_dir") or params.get("series_dir"), known.get("series")]
+        protected = [os.path.abspath(p) for p in protected if p]
+        activity = Runner._draft_activity(run_id) if draft_items else ""
+        valid_drafts = []
+        for a in draft_items:
+            valid, stopped = _cleanup_engine.validate(
+                [a], roots=[projects_root], protected_roots=protected,
+                active_check=lambda _item: activity,
+                reference_owners=owners, require_references=True,
+                ignore_references=[a.draft], require_owner=True, run_id=run_id)
+            valid_drafts.extend(valid)
+            blocked.extend(stopped)
+
+        valid_base, base_blocked = _cleanup_engine.validate(
+            base_items, roots=base_roots, protected_roots=protected,
+            reference_owners=owners, require_references=True,
+            ignore_references=[a.draft for a in valid_drafts])
+        blocked.extend(base_blocked)
+        valid = valid_drafts + valid_base
+        policy = "console_history+drafts" if include_drafts else "console_history"
+        preview = _cleanup_engine.apply(
+            valid, dry_run=True, audit_policy=policy, blocked=blocked)
+        result = _cleanup_engine.apply(
+            valid, dry_run=False, audit_policy=policy, blocked=blocked)
+        removed = [e["path"] for e in result["deleted"]]
+
+        # 空 workdir 才删（state、成品或账本还在则保留目录）。
+        if os.path.isdir(work_path) and paths.within(work_path, paths.WORK_ROOT):
+            try:
+                os.rmdir(work_path)
+                removed.append(work_path)
+            except OSError:
+                pass
+        notes = []
+        if include_drafts and not raw_drafts:
+            notes.append("没有账本明确归属于该任务的现存草稿；未按草稿名猜测删除")
+
+        # 清理后复查：按本次口径统计仍存在的可清理项。成品(artifact)与断点(state)不算残留。
+        # 只有 residual==0 才允许界面显示「已清理」并收起清理入口；否则必须还能再清一次。
+        residual, residual_drafts = 0, []
+        try:
+            for a in _cleanup_ui_source.discover(work_path):
+                if a.scope in ("log", "intermediate") and os.path.exists(a.path):
+                    residual += 1
+            if include_drafts:
+                try:
+                    _names = _cleanup_manifest.load(work_path).get("draft_names") or []
+                except Exception:
+                    _names = []
+                for nm in _names:
+                    dp = os.path.join(projects_root, nm) if projects_root else ""
+                    if dp and os.path.isdir(dp):
+                        residual += 1
+                        residual_drafts.append(nm)
+        except Exception:
+            residual = -1  # 复查失败：未知，前端保留清理入口
+
+        # 清理结果写回 run 记录（只追加最新行），前端据此展示「已清理」徽标与审计明细。
+        # 即便无可删项（已无残留）或存在阻断，也记录本次动作，让用户能追溯是否清理过。
+        latest = Runner.get_run(run_id)
+        if latest:
+            snap = dict(latest)
+            snap.update({
+                "cleaned_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+                "cleaned_count": len(removed),
+                "cleaned_freed": result["freed"],
+                "cleaned_blocked": len(result.get("blocked") or []),
+                "cleaned_failed": len(result.get("failed") or []),
+                "cleaned_include_drafts": bool(include_drafts),
+                "cleaned_audit_path": result.get("audit_path") or "",
+                "cleaned_residual": residual,
+                "cleaned_residual_drafts": residual_drafts,
+            })
+            Runner._append_run_record(snap)
+
+        return {"removed": removed, "freed": result["freed"],
+                "planned": preview["deleted"], "blocked": result["blocked"],
+                "failed": result["failed"], "warnings": warnings, "notes": notes,
+                "include_drafts": bool(include_drafts),
+                "residual": residual, "residual_drafts": residual_drafts,
+                "audit_path": result.get("audit_path") or ""}

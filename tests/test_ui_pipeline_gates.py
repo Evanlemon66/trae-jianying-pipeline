@@ -29,6 +29,39 @@ class _FakeClock:
         self.now += seconds
 
 
+def test_layout_uses_workdir_draft_name_without_mtime_guess(monkeypatch, tmp_path):
+    drafts = tmp_path / 'drafts'
+    current = drafts / 'current'
+    stale = drafts / 'stale'
+    current.mkdir(parents=True)
+    stale.mkdir()
+    (current / 'draft_content.json').write_text(json.dumps({
+        'tracks': [{'type': 'video'}, {'type': 'text'}, {'type': 'audio'}],
+    }), encoding='utf-8')
+    (stale / 'draft_content.json').write_text(json.dumps({
+        'tracks': [{'type': 'video'}],
+    }), encoding='utf-8')
+    workdir = tmp_path / 'work'
+    workdir.mkdir()
+    (workdir / '_state.json').write_text(
+        json.dumps({'draft_name': 'current', 'completed': ['init_draft']}),
+        encoding='utf-8')
+    monkeypatch.setattr(ui_recognize_translate, 'DRAFT_ROOT', str(drafts))
+    monkeypatch.setattr(ui_recognize_translate, '_active_draft_name',
+                        lambda: (_ for _ in ()).throw(AssertionError('不应按 mtime 猜草稿')))
+
+    assert ui_verify._draft_display_types(str(workdir)) == (
+        ['audio', 'text', 'video'], 'current')
+
+
+def test_layout_without_recorded_draft_name_safely_degrades(monkeypatch, tmp_path):
+    monkeypatch.setattr(ui_recognize_translate, 'DRAFT_ROOT', str(tmp_path))
+    monkeypatch.setattr(ui_recognize_translate, '_active_draft_name',
+                        lambda: (_ for _ in ()).throw(AssertionError('不应按 mtime 猜草稿')))
+
+    assert ui_verify._draft_display_types(str(tmp_path)) == (None, None)
+
+
 def test_restore_last_light_failure_forces_full_scan_and_fails(monkeypatch):
     win = object()
     row = {'type': 'text', 'ymid': 100, 'hidden': True}
