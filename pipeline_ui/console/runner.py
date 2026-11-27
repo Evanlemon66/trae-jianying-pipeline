@@ -19,6 +19,7 @@ import threading
 import time
 import uuid
 
+import batch_contract
 import paths
 import status
 from cleanup import engine as _cleanup_engine
@@ -280,6 +281,16 @@ class Runner:
     def normalize(payload):
         if not isinstance(payload, dict):
             raise ValueError("参数格式错误")
+        # v2 多剧批量剪辑：阶段 0 仅冻结契约，执行尚未实施。先做结构校验（错误可定位），
+        # 结构合法则明确报 unsupported，绝不静默降级成单剧 v1。
+        sv = payload.get("schema_version")
+        if sv == 2 or "jobs" in payload:
+            batch_contract.validate_v2_request(payload)
+            raise batch_contract.UnsupportedBatchContract(
+                "v2 多剧批量剪辑尚未实施（schema_version=2 / jobs[]），当前仅支持单剧任务"
+            )
+        if sv not in (None, 1):
+            raise ValueError(f"不支持的 schema_version: {sv!r}")
         mode = payload.get("mode") or "batch"
         if mode not in ("batch", "ui"):
             raise ValueError("mode 只能是 batch 或 ui")
