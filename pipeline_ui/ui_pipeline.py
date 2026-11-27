@@ -581,11 +581,13 @@ STEP_IMPL = {
 }
 
 
-def _export_extra_profiles(base_draft, profiles, cover_fallback="abort"):
+def _export_extra_profiles(base_draft, profiles, cover_fallback="abort",
+                           version_covers=None, do_export=True):
     """多账号：复用已剪好的草稿，只换预设层生成独立草稿并串行导出。
 
     不重跑任何 UI 步骤（ASR/翻译/人声分离只做一次），走 `rebase_presets.py`
     的「复制 → 剥离旧预设层 → 合入新组预设 → 导出」链路，与标准串流同源。
+    version_covers={组名: 图片路径} 时逐组显式指定封面；do_export=False 只建版本草稿不导出。
     打印的行格式与控制台多账号识别正则保持一致：
       `串行导出 i/n: <草稿> → <成品>`
       `克隆账号预设草稿失败（<组>）: ...`
@@ -599,6 +601,7 @@ def _export_extra_profiles(base_draft, profiles, cover_fallback="abort"):
     if not os.path.isfile(script):
         dprint(f"  ⚠️ 找不到 {script}，跳过多预设导出")
         return False
+    covers = version_covers or {}
     total = len(profiles) + 1
     failed = []
     for i, prof in enumerate(profiles, start=2):
@@ -608,11 +611,16 @@ def _export_extra_profiles(base_draft, profiles, cover_fallback="abort"):
             out = export_mp4_path(new_draft)
         except Exception:
             out = ""
-        cmd = [sys.executable, script, base_draft, "--profile", prof,
-               "--export", "--overwrite"]
+        cmd = [sys.executable, script, base_draft, "--profile", prof, "--overwrite"]
+        if do_export:
+            cmd += ["--export"]
         if cover_fallback == "source":
             cmd += ["--cover-fallback", "source"]
-        dprint(f"\n👥 串行导出 {i}/{total}: {new_draft} → {out}")
+        cover = covers.get(preset_profile_name(prof)) or covers.get(prof)
+        if cover:
+            cmd += ["--cover-image", cover]
+        dprint(f"\n👥 {'串行导出' if do_export else '建版本草稿'} {i}/{total}: "
+               f"{new_draft} → {out if do_export else '(不导出)'}")
         try:
             rc = subprocess.run(cmd, cwd=repo).returncode
         except Exception as e:
@@ -623,11 +631,43 @@ def _export_extra_profiles(base_draft, profiles, cover_fallback="abort"):
             dprint(f"  ❌ 克隆账号预设草稿失败（{prof}）: exit={rc}")
             failed.append(new_draft)
         else:
-            dprint(f"  ✅ 账号成品就绪: {new_draft}")
+            dprint(f"  ✅ {'账号成品就绪' if do_export else '版本草稿就绪'}: {new_draft}")
     if failed:
         dprint("以下账号草稿导出失败: " + "、".join(failed))
         return False
     return True
+
+
+def _parse_version_covers(values, known_profiles, flag="--version-cover"):
+    """解析逐版本封面：<预设组>=<图片路径>（可多次）。只接受 extra-profiles 中的组。
+
+    首组封面仍用 --cover-image；组名拼错/路径为空/重复指定直接报错。
+    """
+    from export_config import preset_profile_name
+
+    covers = {}
+    if not values:
+        return covers
+    known = [preset_profile_name(p) for p in (known_profiles or [])]
+    for raw in values:
+        text = str(raw or "").strip()
+        if "=" not in text:
+            raise ValueError(f"{flag} 需要 <预设组>=<图片路径>，收到: {text!r}")
+        name, path = text.split("=", 1)
+        prof = preset_profile_name(name)
+        path = path.strip()
+        if not prof:
+            raise ValueError(f"{flag} 缺少预设组名: {text!r}")
+        if not path:
+            raise ValueError(f"{flag} 缺少图片路径: {text!r}")
+        if prof not in known:
+            raise ValueError(
+                f"{flag} 的组 {prof!r} 不在 --extra-profiles 中"
+                f"（{', '.join(known) or '未指定'}）；首组封面请用 --cover-image")
+        if prof in covers:
+            raise ValueError(f"{flag} 重复指定组 {prof!r}")
+        covers[prof] = path
+    return covers
 
 
 def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None,
@@ -687,7 +727,8 @@ def run_pipeline_ui(workdir: str,
                     preset_profile: str = None,
                     extra_profiles: list = None,
                     cover_fallback: str = 'abort',
-                    export_resolution: str = None):
+                    export_resolution: str = None,
+                    version_covers: dict = None):
     """
     执行纯 UI 自动化 pipeline。
 
@@ -873,13 +914,17 @@ def run_pipeline_ui(workdir: str,
             break
 
     total_elapsed = time.time() - overall_t0
-    # 多账号：首组已剪好并导出，其余只换预设层串行导出（不重跑 ASR/翻译/人声分离）
-    if all_ok and extra_profiles and 'export' in completed:
+    # 多账号：首组已剪好并导出，其余只换预设层串行导出（不重跑 ASR/翻译/人声分离）。
+    # 跳过导出时（--no-export）仍建版本草稿，只是不产物 mp4。
+    _export_skipped = 'export' in skip
+    if all_ok and extra_profiles and ('export' in completed or _export_skipped):
         if not draft_name:
-            dprint("  ⚠️ 未传 --draft-name，无法推导多预设草稿名，跳过多账号导出")
+            dprint("  ⚠️ 未传 --draft-name，无法推导多预设草稿名，跳过多预设处理")
         else:
             dprint(f"\n👥 多账号预设：{', '.join(extra_profiles)}（复用首组草稿，只换预设层）")
-            all_ok = _export_extra_profiles(draft_name, extra_profiles, cover_fallback)
+            all_ok = _export_extra_profiles(
+                draft_name, extra_profiles, cover_fallback,
+                version_covers=version_covers, do_export=not _export_skipped)
     dprint(f"\n{'='*60}")
     dprint(f"🏁 pipeline_ui {'✅全部完成' if all_ok else '⚠️部分失败'}")
     dprint(f"  总耗时 {total_elapsed:.1f}s  ({total_elapsed/60:.1f}min)")
@@ -955,9 +1000,21 @@ def main():
                         choices=['abort', 'source'], default='abort',
                         help='多账号换预设时组封面缺失的兜底：abort=抽帧/中止（默认），'
                              'source=复用源草稿封面')
+    parser.add_argument('--no-export', action='store_true',
+                        help='[8] 跳过导出（等于 --skip export）：只剪草稿不导出，'
+                             '多账号时只建各版本草稿不产物 mp4')
+    parser.add_argument('--version-cover', action='append', default=[], metavar='组=图片',
+                        help='多账号逐版本封面：<预设组>=<图片路径>，可多次传入'
+                             '（如 --version-cover b=D:\\covers\\b.png）；首组仍用 --cover-image')
     args = parser.parse_args()
 
     extra_profiles = [p.strip() for p in (args.extra_profiles or "").split(",") if p.strip()]
+    version_covers = _parse_version_covers(args.version_cover, extra_profiles)
+    if args.no_export:
+        args.skip = list(args.skip or []) + ['export']
+    if version_covers:
+        print("🖼️ 逐版本封面: "
+              + "；".join(f"{k} → {v}" for k, v in version_covers.items()))
 
     _power_keepalive(True)
     try:
@@ -981,6 +1038,7 @@ def main():
             extra_profiles=extra_profiles,
             cover_fallback=args.cover_fallback,
             export_resolution=args.export_resolution,
+            version_covers=version_covers,
         )
     finally:
         _power_keepalive(False)

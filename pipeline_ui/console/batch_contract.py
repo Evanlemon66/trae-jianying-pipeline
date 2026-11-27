@@ -131,9 +131,15 @@ def _validate_versions(versions, job_index):
             seen.add(profile)
         cover_image = str(ver.get("cover_image") or "").strip()
         fb = str(ver.get("cover_fallback") or "").strip().lower()
-        cover_fallback = "source" if fb in ("1", "true", "source", "yes", "on") else "abort"
-        _check(cover_fallback in COVER_FALLBACKS, "bad_cover_fallback",
-               f"{f}.cover_fallback 非法", job_index, f + ".cover_fallback")
+        if not fb or fb in ("0", "false", "abort", "no", "off"):
+            cover_fallback = "abort"
+        elif fb in ("1", "true", "source", "yes", "on"):
+            cover_fallback = "source"
+        else:
+            # 拼错的兜底值不静默当 abort：直接报错，避免"以为开了其实没开"
+            _check(False, "bad_cover_fallback",
+                   f"{f}.cover_fallback 必须是 {COVER_FALLBACKS}", job_index, f + ".cover_fallback")
+            cover_fallback = "abort"
         out.append({"profile": profile, "cover_image": cover_image,
                     "cover_fallback": cover_fallback})
     return out
@@ -163,7 +169,15 @@ def _validate_export(exp, mode, job_index):
     _check(0 <= retries <= 5, "bad_retries",
            "export.retries 应在 0–5", job_index, "export.retries")
     delay_s = exp.get("delay_s")
-    delay_s = None if delay_s in (None, "") else float(delay_s)
+    if delay_s in (None, ""):
+        delay_s = None
+    else:
+        try:
+            delay_s = float(delay_s)
+        except (TypeError, ValueError):
+            _check(False, "bad_delay", "export.delay_s 必须是数字",
+                   job_index, "export.delay_s")
+            delay_s = None
     if delay_s is not None:
         _check(delay_s >= 0, "bad_delay", "export.delay_s 不能为负", job_index, "export.delay_s")
     verify = bool(exp.get("verify", True))

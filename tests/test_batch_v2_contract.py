@@ -342,6 +342,36 @@ def test_cover_fallback_coerced_to_known_values():
     assert contract["jobs"][0]["versions"][0]["cover_fallback"] == "source"
 
 
+def test_cover_fallback_typo_rejected_not_silently_abort():
+    """拼错的兜底值不能静默变 abort（否则用户以为开了 source 其实没开）。"""
+    p = _valid_batch_payload()
+    p["jobs"][0]["versions"][0]["cover_fallback"] = "sorce"
+    _expect_error(p, "bad_cover_fallback", job_index=0,
+                  field="versions[0].cover_fallback")
+
+
+def test_cover_fallback_falsey_values_map_to_abort():
+    for raw in ("", "0", "false", "no", "off", "ABORT"):
+        p = _valid_batch_payload()
+        p["jobs"][0]["versions"][0]["cover_fallback"] = raw
+        contract = batch_contract.validate_v2_request(p)
+        assert contract["jobs"][0]["versions"][0]["cover_fallback"] == "abort"
+
+
+def test_delay_s_non_numeric_reports_contract_error():
+    """delay_s 传非数字必须报可定位的 bad_delay，而不是原生 float() 异常。"""
+    p = _valid_batch_payload()
+    p["jobs"][0]["export"]["delay_s"] = "abc"
+    _expect_error(p, "bad_delay", job_index=0, field="export.delay_s")
+
+
+def test_delay_s_numeric_string_accepted():
+    p = _valid_batch_payload()
+    p["jobs"][0]["export"]["delay_s"] = "3.5"
+    contract = batch_contract.validate_v2_request(p)
+    assert contract["jobs"][0]["export"]["delay_s"] == 3.5
+
+
 def test_defaults_not_used_as_backend_default_source():
     """defaults 仅模板：job 省略某字段时不读 defaults 补齐，而用系统默认。"""
     p = _valid_batch_payload()

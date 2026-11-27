@@ -40,7 +40,7 @@ import pipeline as pl  # noqa: E402
 from no_window import NO_WINDOW, install_default_hidden, hidden_child_env  # noqa: E402
 install_default_hidden()  # 无控制台托管时兜底隐藏所有子进程窗口（有控制台不生效）
 from utils.notifier import toast as _toast  # noqa: E402
-from export_config import export_mp4_path, parse_preset_profiles  # noqa: E402
+from export_config import export_mp4_path, parse_preset_profiles, preset_profile_name  # noqa: E402
 import preset_ops as _po  # noqa: E402
 import job_manifest as jm  # noqa: E402
 import subtitle_guard  # noqa: E402
@@ -138,6 +138,42 @@ def _parse_only(values):
             continue
         eps.add(int(raw))
     return eps, open_min
+
+
+def _parse_version_covers(values, known_profiles, flag="--version-cover"):
+    """解析逐版本封面：<预设组>=<图片路径>，可多次传入。
+
+    只接受本次 --profile 里确实存在的克隆组（首组/主草稿封面仍由 --cover-image 指定）。
+    组名拼错、路径为空、重复指定都直接报错，避免封面静默失效。
+    返回 {归一化组名: 图片路径}。
+    """
+    covers = {}
+    if not values:
+        return covers
+    known = list(known_profiles or [])
+    for raw in values:
+        text = str(raw or "").strip()
+        if "=" not in text:
+            raise ValueError(f"{flag} 需要 <预设组>=<图片路径>，收到: {text!r}")
+        name, path = text.split("=", 1)
+        prof = preset_profile_name(name)
+        path = path.strip()
+        if not prof:
+            raise ValueError(f"{flag} 缺少预设组名: {text!r}")
+        if not path:
+            raise ValueError(f"{flag} 缺少图片路径: {text!r}")
+        if prof not in known:
+            raise ValueError(
+                f"{flag} 的组 {prof!r} 不在本次 --profile 中"
+                f"（{', '.join(known) or '未指定'}）；首组封面请用 --cover-image")
+        if known and prof == known[0]:
+            # 首组就是主草稿本身，--version-cover 只服务后续克隆组，避免"给了却不生效"
+            raise ValueError(
+                f"{flag} 不接受首组 {prof!r}（主草稿封面请用 --cover-image）")
+        if prof in covers:
+            raise ValueError(f"{flag} 重复指定组 {prof!r}")
+        covers[prof] = path
+    return covers
 
 
 def _only_match(ep, only_eps, open_min):
@@ -516,6 +552,10 @@ def main():
     ap.add_argument("--cover-fallback", choices=("abort", "source"), default="abort",
                     help="多组预设时，组封面缺失的兜底：abort=抽帧/中止（默认）；"
                          "source=复用源草稿封面")
+    ap.add_argument("--version-cover", action="append", default=[], metavar="组=图片",
+                    help="逐版本封面：<预设组>=<图片路径>，可多次传入"
+                         "（如 --version-cover b=D:\\covers\\b.png）。首组/主草稿封面仍用 "
+                         "--cover-image；未指定的组按组封面自动发现与 --cover-fallback 兜底")
     ap.add_argument("--watch", dest="watch", action="store_true", default=True,
                     help="(默认) 启动 watcher 守护进程（后台监控状态变化，桌面通知，脚本崩溃也能告知）")
     ap.add_argument("--no-watch", dest="watch", action="store_false",
@@ -537,6 +577,10 @@ def main():
     if profiles:
         print(f"👥 预设组: {', '.join(profiles)}"
               + ("（第一组正常构建，其余复制草稿换预设）" if len(profiles) > 1 else ""))
+    version_covers = _parse_version_covers(args.version_cover, profiles)
+    if version_covers:
+        print("🖼️ 逐版本封面: "
+              + "；".join(f"{k} → {v}" for k, v in version_covers.items()))
     job_dir = os.path.join(series_dir, "cover_job")  # 缺字幕清单所在任务目录
     if not os.path.isdir(series_dir):
         print(f"✗ 目录不存在: {series_dir}")
@@ -745,7 +789,8 @@ def main():
             try:
                 rep = _po.clone_draft_with_presets(
                     draft_name, preset_profile=prof, overwrite=True,
-                    job_dir=job_dir, cover_fallback=args.cover_fallback)
+                    job_dir=job_dir, cover_fallback=args.cover_fallback,
+                    cover_image=version_covers.get(prof))
                 export_drafts.append(rep["target"])
                 print(f"  👥 账号预设草稿就绪: {rep['target']}（{prof}）")
             except Exception as e:

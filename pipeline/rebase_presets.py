@@ -105,6 +105,8 @@ def main():
     ap.add_argument("--cover-fallback", choices=("abort", "source"), default="abort",
                     help="预设组缺少竖版封面时：abort=抽帧兜底（抽不到则中止）；"
                          "source=直接复用源草稿封面")
+    ap.add_argument("--cover-image", default=None,
+                    help="该版本的显式封面图（优先级最高：高于组封面自动发现与 --cover-fallback）")
     args = ap.parse_args()
 
     job_dir = args.job_dir or _infer_job_dir(args.source)
@@ -121,6 +123,7 @@ def main():
             overwrite=args.overwrite,
             job_dir=job_dir,
             cover_fallback=args.cover_fallback,
+            cover_image=args.cover_image,
         )
     except Exception as e:
         print(f"❌ {e}")
