@@ -19,7 +19,7 @@ import sys
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, parse_qs
 
 import doctor
 import envinit
@@ -390,7 +390,25 @@ class Handler(BaseHTTPRequestHandler):
                             log = "".join(f.readlines()[-300:])
                     except OSError:
                         log = ""
-                return self._json({"run": rec, "log_tail": log})
+                response = {"run": rec, "log_tail": log}
+                if rec.get("schema_version") == 2:
+                    query = parse_qs(urlparse(self.path).query)
+                    child_id = (query.get("child") or [""])[0]
+                    child = next((j for j in rec.get("jobs") or []
+                                  if j.get("id") == child_id or j.get("job_id") == child_id), None)
+                    if child_id and not child:
+                        return self._err("子任务不存在", 404)
+                    if child:
+                        child_log = ""
+                        cp = child.get("log_path")
+                        if cp and os.path.isfile(cp):
+                            try:
+                                with open(cp, encoding="utf-8", errors="replace") as f:
+                                    child_log = "".join(f.readlines()[-300:])
+                            except OSError:
+                                pass
+                        response.update({"child": child, "child_log_tail": child_log})
+                return self._json(response)
             if path == "/api/manifests":
                 return self._json({"manifests": status.manifest_list()})
             # ── 环境初始化 ──
@@ -414,6 +432,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 return self._err("未知接口", 404)
             return self._text("Not Found", 404)
+        except runner_mod.batch_contract.BatchContractError as e:
+            return self._json({"error": str(e), "contract": e.to_dict()}, 400)
         except ValueError as e:
             return self._err(e, 400)
         except Exception as e:
@@ -466,10 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                 rec = RUNNER.get_run(rid)
                 if not rec:
                     return self._err("记录不存在", 404)
-                params = rec.get("params") or {}
-                if params.get("mode") == "export_only":
-                    return self._json(RUNNER.export_only(params))
-                return self._json(RUNNER.start(params))
+                return self._json(RUNNER.rerun(rid, scope=(body or {}).get("scope") or "all"))
             if path == "/api/run/export-only":
                 items = body.get("items")
                 if items:
@@ -497,6 +514,8 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 return self._err("未知接口", 404)
             return self._text("Not Found", 404)
+        except runner_mod.batch_contract.BatchContractError as e:
+            return self._json({"error": str(e), "contract": e.to_dict()}, 400)
         except ValueError as e:
             return self._err(e, 400)
         except Exception as e:

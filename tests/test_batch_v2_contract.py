@@ -3,7 +3,7 @@
 
 本文件只验证**契约结构**与**兼容边界**，不验证执行（执行在阶段 2 落地）。
 覆盖：
-  A. v2 合法样例（标准串流 2 剧 / UI 2 剧）→ 结构可归一化，Runner.normalize 明确报 unsupported
+  A. v2 合法样例（标准串流 2 剧 / UI 2 剧）→ 结构可归一化，阶段 2 可继续物化
   B. v1 兼容（无 schema_version / schema_version=1）→ 仍走单剧 normalize
   C. 错误样例矩阵 → 每个错误有稳定 code + job_index + field，前端可定位
   D. 顺序与逐版本封面独立性 → jobs 顺序、versions 顺序、各版本 cover 互不串用
@@ -23,7 +23,6 @@ import batch_contract  # noqa: E402
 import runner  # noqa: E402
 
 BatchContractError = batch_contract.BatchContractError
-UnsupportedBatchContract = batch_contract.UnsupportedBatchContract
 
 
 @pytest.fixture(autouse=True)
@@ -31,6 +30,8 @@ def _bypass_path_whitelist(monkeypatch):
     """只测结构，不碰真实业务根：绕开路径白名单。"""
     monkeypatch.setattr(runner.paths, "check",
                         lambda p, **kw: os.path.abspath(str(p)))
+    monkeypatch.setattr(runner.status, "select_episodes", lambda series, sel: ([1], [1]))
+    monkeypatch.setattr(runner.Runner, "_default_profile", staticmethod(lambda: "a"))
 
 
 # ── 合法 v2 样例 ──────────────────────────────────────────────────
@@ -106,24 +107,26 @@ def _valid_ui_payload():
 
 # ── A. 合法 v2 样例 ───────────────────────────────────────────────
 
-def test_batch_v2_valid_normalizes_and_marks_unsupported():
+def test_batch_v2_valid_normalizes_and_materializes():
     payload = _valid_batch_payload()
     contract = batch_contract.validate_v2_request(payload)
     assert contract["schema_version"] == 2
     assert contract["mode"] == "batch"
     assert len(contract["jobs"]) == 2
-    # Runner 入口：结构合法但未实施 → 明确 unsupported，不是静默降级
-    with pytest.raises(UnsupportedBatchContract):
-        runner.Runner.normalize(payload)
+    params = runner.Runner.normalize(payload)
+    assert params["schema_version"] == 2
+    assert len(params["jobs"]) == 2
+    assert params["jobs"][0]["preview"]["episode_count"] == 1
 
 
-def test_ui_v2_valid_normalizes_and_marks_unsupported():
+def test_ui_v2_valid_normalizes_and_materializes():
     payload = _valid_ui_payload()
     contract = batch_contract.validate_v2_request(payload)
     assert contract["mode"] == "ui"
     assert contract["jobs"][0]["ui"]["vocal_mode"] == "vocal"
-    with pytest.raises(UnsupportedBatchContract):
-        runner.Runner.normalize(payload)
+    params = runner.Runner.normalize(payload)
+    assert params["jobs"][0]["params"]["vocal_mode"] == "vocal"
+    assert "--no-watch" in params["jobs"][0]["preview"]["cmd"]
 
 
 # ── B. v1 兼容 ────────────────────────────────────────────────────

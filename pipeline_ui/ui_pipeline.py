@@ -338,7 +338,8 @@ def step_finalize(workdir):
             'error': None if ok else 'verify failed'}
 
 
-def step_export(workdir, draft_name=None, resolution=None, require_cover=None, cover_image=None):
+def step_export(workdir, draft_name=None, resolution=None, require_cover=None, cover_image=None,
+                export_dir=None, export_timeout_min=None, export_retries=None):
     """导出 MP4。调用 .trae/skills/jianying-editor/examples/robust_auto_export.py。
     其 CLI: robust_auto_export.py <draft_name> <output_path> [--move] [--retries N] [--resolution X]
 
@@ -429,7 +430,12 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
                 pass
 
         os.makedirs(workdir, exist_ok=True)
-        output_path = os.path.join(os.path.abspath(workdir), f'{draft_name}.mp4')
+        if export_dir:
+            from export_config import export_mp4_path
+            output_path = export_mp4_path(draft_name, export_dir)
+            os.makedirs(os.path.dirname(output_path), exist_ok=True)
+        else:
+            output_path = os.path.join(os.path.abspath(workdir), f'{draft_name}.mp4')
 
         # 草稿时长：传给导出脚本做「成品不得短于草稿 2s」的校验
         expected_s = None
@@ -441,6 +447,10 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
             dprint(f"  [warn] 读草稿时长失败，导出不做时长校验: {e}")
 
         cmd = [sys.executable, export_script, draft_name, output_path, '--move']
+        if export_dir:
+            cmd += ['--fallback-dir', export_dir]
+        if export_retries is not None:
+            cmd += ['--retries', str(export_retries)]
         if expected_s:
             cmd += ['--expect-duration', str(expected_s)]
         if resolution:
@@ -459,7 +469,8 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
             if draft_cover and os.path.isfile(draft_cover):
                 cmd += ['--cover-fallback-image', draft_cover]
                 dprint(f"  封面补位来源：{draft_cover}")
-        timeout = _step_timeout('export', expected_s)
+        timeout = (float(export_timeout_min) * 60 if export_timeout_min is not None
+                   else _step_timeout('export', expected_s))
         dprint(f"  导出草稿「{draft_name}」→ {output_path}（时长 {expected_s}s，"
                f"分辨率 {resolution or '沿用剪映当前值'}，导出后搬回 workdir，超时 {timeout}s）")
 
@@ -582,7 +593,8 @@ STEP_IMPL = {
 
 
 def _export_extra_profiles(base_draft, profiles, cover_fallback="abort",
-                           version_covers=None, do_export=True):
+                           version_covers=None, do_export=True, export_dir=None,
+                           export_timeout_min=None, export_retries=None):
     """多账号：复用已剪好的草稿，只换预设层生成独立草稿并串行导出。
 
     不重跑任何 UI 步骤（ASR/翻译/人声分离只做一次），走 `rebase_presets.py`
@@ -608,12 +620,18 @@ def _export_extra_profiles(base_draft, profiles, cover_fallback="abort",
         suffix = preset_profile_name(prof) or "copy"
         new_draft = f"{base_draft}_{suffix}"
         try:
-            out = export_mp4_path(new_draft)
+            out = export_mp4_path(new_draft, export_dir or None)
         except Exception:
             out = ""
         cmd = [sys.executable, script, base_draft, "--profile", prof, "--overwrite"]
         if do_export:
             cmd += ["--export"]
+            if export_dir:
+                cmd += ["--export-dir", export_dir]
+            if export_timeout_min is not None:
+                cmd += ["--export-timeout", str(export_timeout_min)]
+            if export_retries is not None:
+                cmd += ["--retries", str(export_retries)]
         if cover_fallback == "source":
             cmd += ["--cover-fallback", "source"]
         cover = covers.get(preset_profile_name(prof)) or covers.get(prof)
@@ -630,6 +648,10 @@ def _export_extra_profiles(base_draft, profiles, cover_fallback="abort",
         if rc != 0:
             dprint(f"  ❌ 克隆账号预设草稿失败（{prof}）: exit={rc}")
             failed.append(new_draft)
+            if rc == 3:
+                dprint("⛔ 上次导出清理未确认，停止后续版本，避免导出重叠")
+                dprint("以下账号草稿导出失败: " + "、".join(failed))
+                return False
         else:
             dprint(f"  ✅ {'账号成品就绪' if do_export else '版本草稿就绪'}: {new_draft}")
     if failed:
@@ -672,7 +694,8 @@ def _parse_version_covers(values, known_profiles, flag="--version-cover"):
 
 def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None,
                 video_limit=None, video_range=None, normalize=False, export_resolution=None,
-                preset_profile=None, cover_image=None, cover_any_image=False):
+                preset_profile=None, cover_image=None, cover_any_image=False,
+                export_dir=None, export_timeout_min=None, export_retries=None):
     """每个步骤的实参（调度统一 impl(**kw)）。"""
     if step_key == 'init_draft':
         return {'workdir': workdir, 'draft_name': draft_name, 'video_dir': video_dir,
@@ -685,7 +708,8 @@ def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None
         return {'workdir': workdir, 'cut_s': cut_s}
     if step_key == 'export':
         return {'workdir': workdir, 'draft_name': draft_name, 'resolution': export_resolution,
-                'cover_image': cover_image}
+                'cover_image': cover_image, 'export_dir': export_dir,
+                'export_timeout_min': export_timeout_min, 'export_retries': export_retries}
     return {'workdir': workdir}
 
 
@@ -728,7 +752,10 @@ def run_pipeline_ui(workdir: str,
                     extra_profiles: list = None,
                     cover_fallback: str = 'abort',
                     export_resolution: str = None,
-                    version_covers: dict = None):
+                    version_covers: dict = None,
+                    export_dir: str = None,
+                    export_timeout_min: float = None,
+                    export_retries: int = None):
     """
     执行纯 UI 自动化 pipeline。
 
@@ -756,8 +783,12 @@ def run_pipeline_ui(workdir: str,
         _cm.record(workdir, _state_path(workdir), "state", "断点续跑状态", **common)
         _cm.record(workdir, _timings_path(workdir), "intermediate", "阶段耗时", **common)
         if draft_name:
-            _cm.record(workdir, os.path.join(workdir, f"{draft_name}.mp4"),
-                       "artifact", "UI 导出成品", **common)
+            if export_dir:
+                from export_config import export_mp4_path
+                artifact_path = export_mp4_path(draft_name, export_dir)
+            else:
+                artifact_path = os.path.join(workdir, f"{draft_name}.mp4")
+            _cm.record(workdir, artifact_path, "artifact", "UI 导出成品", **common)
             # 草稿也要登记，否则「连草稿清理」永远找不到归属条目，
             # 只能清掉几 MB 中间文件而把几 GB 草稿留在剪映草稿箱。
             try:
@@ -868,13 +899,16 @@ def run_pipeline_ui(workdir: str,
         kw = step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s,
                          video_limit, video_range, normalize, export_resolution,
                          preset_profile=preset_profile, cover_image=cover_image,
-                         cover_any_image=cover_any_image)
+                         cover_any_image=cover_any_image, export_dir=export_dir,
+                         export_timeout_min=export_timeout_min, export_retries=export_retries)
         ui_calibration.take_trace()          # 清掉轨迹；UI 入参由准入测试记录落盘
         try:
             # step 子预算：用动态超时（准入基线×草稿时长×130%）；
             # 算不出来（无基线/无草稿时长）就不额外限制，只受总预算约束。
             try:
-                _step_max = _step_timeout(step_key, _draft_duration_s())
+                _step_max = (float(export_timeout_min) * 60
+                             if step_key == 'export' and export_timeout_min is not None
+                             else _step_timeout(step_key, _draft_duration_s()))
             except Exception:
                 _step_max = None
             if _step_max:
@@ -924,7 +958,9 @@ def run_pipeline_ui(workdir: str,
             dprint(f"\n👥 多账号预设：{', '.join(extra_profiles)}（复用首组草稿，只换预设层）")
             all_ok = _export_extra_profiles(
                 draft_name, extra_profiles, cover_fallback,
-                version_covers=version_covers, do_export=not _export_skipped)
+                version_covers=version_covers, do_export=not _export_skipped,
+                export_dir=export_dir, export_timeout_min=export_timeout_min,
+                export_retries=export_retries)
     dprint(f"\n{'='*60}")
     dprint(f"🏁 pipeline_ui {'✅全部完成' if all_ok else '⚠️部分失败'}")
     dprint(f"  总耗时 {total_elapsed:.1f}s  ({total_elapsed/60:.1f}min)")
@@ -969,6 +1005,13 @@ def main():
     parser.add_argument('--export-resolution', default=None,
                         choices=['480P', '720P', '1080P', '2K', '4K'],
                         help='[8] 导出分辨率（默认 None=沿用剪映当前值）')
+    parser.add_argument('--export-dir', default=None,
+                        help='[8] 本作业成品导出根目录（默认 workdir / presets.json）')
+    parser.add_argument('--export-timeout', dest='export_timeout_min', type=float, default=None,
+                        metavar='分钟', help='[8] 本作业导出超时分钟数（默认动态预算）')
+    parser.add_argument('--retries', dest='export_retries', type=int, default=None,
+                        help='[8] 本作业导出重试次数（默认 exporter 内置值）')
+    parser.add_argument('--no-watch', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--draft-name', default=None, help='[0] 初始化草稿的草稿名（默认取 init_draft 配置）')
     parser.add_argument('--video-dir', default=None, help='[0] 初始化草稿的视频目录（默认取 init_draft 配置）')
     parser.add_argument('--cut', dest='cut_s', type=float, default=None,
@@ -1039,6 +1082,9 @@ def main():
             cover_fallback=args.cover_fallback,
             export_resolution=args.export_resolution,
             version_covers=version_covers,
+            export_dir=args.export_dir,
+            export_timeout_min=args.export_timeout_min,
+            export_retries=args.export_retries,
         )
     finally:
         _power_keepalive(False)

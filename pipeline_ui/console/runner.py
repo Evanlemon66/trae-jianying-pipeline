@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import copy
 import datetime
 import json
 import os
@@ -269,6 +270,9 @@ class Runner:
         self._worker = None
         self._proc = None
         self._stop_requested = False
+        # 仅 v2 调度异常使用：子进程停止未确认时，任何排队/新任务都不得再 spawn。
+        self._queue_halted = False
+        self._queue_halted_reason = ""
         # Console 重启时对撞孤儿记录：running/queued 但进程已死 → 标失败；
         # running 且进程仍活 → 续跑日志（任务本身不中断）。
         try:
@@ -281,14 +285,10 @@ class Runner:
     def normalize(payload):
         if not isinstance(payload, dict):
             raise ValueError("参数格式错误")
-        # v2 多剧批量剪辑：阶段 0 仅冻结契约，执行尚未实施。先做结构校验（错误可定位），
-        # 结构合法则明确报 unsupported，绝不静默降级成单剧 v1。
+        # v2 多剧批量剪辑：先走冻结的结构契约，再做路径/选剧/预设等运行时物化。
         sv = payload.get("schema_version")
         if sv == 2 or "jobs" in payload:
-            batch_contract.validate_v2_request(payload)
-            raise batch_contract.UnsupportedBatchContract(
-                "v2 多剧批量剪辑尚未实施（schema_version=2 / jobs[]），当前仅支持单剧任务"
-            )
+            return Runner._normalize_v2(payload)
         if sv not in (None, 1):
             raise ValueError(f"不支持的 schema_version: {sv!r}")
         mode = payload.get("mode") or "batch"
@@ -377,14 +377,123 @@ class Runner:
         }
 
     @staticmethod
-    def build_command(params, run_id=None):
+    def _default_profile():
+        path = os.path.join(paths.REPO, "pipeline", "presets.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = (json.load(f).get("default_preset_profile") or "")
+        except (OSError, ValueError):
+            return ""
+        profiles = _norm_profiles({"profiles": [raw]}) if raw else []
+        return profiles[0] if profiles else ""
+
+    @staticmethod
+    def _normalize_v2(payload):
+        contract = batch_contract.validate_v2_request(payload)
+        mode = contract["mode"]
+        raw_jobs = payload.get("jobs") or []
+        defaults = contract.get("defaults")
+        for i, job in enumerate(contract["jobs"]):
+            raw = raw_jobs[i]
+            # 批量默认值只在物化时显式复制；执行期不再读取 defaults。
+            if defaults:
+                for key, value in defaults.items():
+                    if key not in raw:
+                        job[key] = copy.deepcopy(value)
+            versions = job["versions"]
+            if not versions[0]["profile"]:
+                versions[0]["profile"] = Runner._default_profile()
+            if len(versions) > 1 and not versions[0]["profile"]:
+                raise batch_contract.BatchContractError(
+                    "missing_default_profile",
+                    "首组使用默认预设且有克隆版时，必须在 presets.json 配置 default_preset_profile",
+                    i, "versions[0].profile")
+            profiles = [v["profile"] for v in versions if v["profile"]]
+            if len(profiles) != len(set(profiles)):
+                raise batch_contract.BatchContractError(
+                    "duplicate_version_profile", "默认首组解析后与克隆版预设组重复",
+                    i, "versions")
+            clones = versions[1:]
+            if len({v["cover_fallback"] for v in clones}) > 1:
+                raise batch_contract.BatchContractError(
+                    "inconsistent_cover_fallback",
+                    "同一剧的克隆版 cover_fallback 必须一致；当前底层只支持一个全局回退策略",
+                    i, "versions")
+            try:
+                series = paths.check(job["series_dir"], kind="dir")
+            except ValueError as e:
+                raise batch_contract.BatchContractError(
+                    "bad_series_dir", str(e), i, "series_dir") from e
+            for vi, version in enumerate(versions):
+                if version["cover_image"]:
+                    try:
+                        version["cover_image"] = paths.check(version["cover_image"], kind="file")
+                    except ValueError as e:
+                        raise batch_contract.BatchContractError(
+                            "bad_cover_image", str(e), i, f"versions[{vi}].cover_image") from e
+            export_dir = job["export"].get("dir") or ""
+            if export_dir:
+                try:
+                    export_dir = paths.check(export_dir, kind="dir")
+                except ValueError as e:
+                    raise batch_contract.BatchContractError(
+                        "bad_export_dir", str(e), i, "export.dir") from e
+                job["export"]["dir"] = export_dir
+            try:
+                episodes, _idxs = status.select_episodes(series, job["selection"])
+            except ValueError as e:
+                raise batch_contract.BatchContractError(
+                    "bad_selection", str(e), i, "selection") from e
+            if not episodes:
+                raise batch_contract.BatchContractError(
+                    "empty_selection", "选区没有匹配到视频", i, "selection")
+            job["series_dir"] = series
+            first = versions[0]
+            cover = first["cover_image"]
+            params = {
+                "mode": mode, "series_dir": series, "selection": job["selection"],
+                "cut": job["cut"], "cover_image": cover,
+                "cover_source": ("upload" if cover and paths.within(cover, paths.UPLOAD_DIR)
+                                 else "path" if cover else "auto"),
+                "profiles": profiles, "profile": profiles[0] if profiles else "",
+                "version_covers": {v["profile"]: v["cover_image"] for v in clones
+                                   if v["cover_image"]},
+                # 底层是全局 fallback；首组只决定自己的封面，克隆组使用统一的克隆策略。
+                "cover_fallback": clones[0]["cover_fallback"] if clones else first["cover_fallback"],
+                "export": job["export"]["enabled"],
+                "export_verify": job["export"]["verify"],
+                "export_dir": export_dir or None,
+                "draft_prefix": job["draft_prefix"],
+                "retries": job["export"]["retries"],
+                "export_timeout": job["export"]["timeout_min"],
+                "delay": job["export"]["delay_s"],
+                "export_resolution": job["export"]["resolution"] if mode == "ui" else None,
+                "vocal_mode": (job["ui"] or {}).get("vocal_mode", "none") if mode == "ui" else "none",
+                "normalize": bool((job["ui"] or {}).get("normalize")) if mode == "ui" else False,
+                "cover_any_image": False,
+                "v2": True,
+            }
+            cmd, draft = Runner.build_command(params)
+            job["params"] = params
+            job["preview"] = {
+                "cmd": subprocess.list2cmdline(cmd), "draft_name": draft or None,
+                "episode_count": len(episodes), "version_count": len(versions),
+                "export_count": len(versions) if params["export"] else 0,
+                "cover_plan": [{"profile": v["profile"], "source": "explicit" if v["cover_image"]
+                                else "auto", "cover_fallback": v["cover_fallback"]}
+                               for v in versions],
+            }
+        return contract
+
+    @staticmethod
+    def build_command(params, run_id=None, workdir=None):
         repo = paths.REPO
         series = params["series_dir"]
         sel = params["selection"]
         prefix = params["draft_prefix"] or os.path.basename(series.rstrip("\\/"))
 
         if params["mode"] == "batch":
-            workdir = os.path.join(paths.WORK_ROOT, run_id or "preview")
+            workdir = workdir or os.path.join(paths.WORK_ROOT, run_id or "preview")
             cmd = [sys.executable, "-u", os.path.join(repo, "pipeline", "batch_runner.py"), series,
                    "--workdir", workdir, "--register-artifacts"]
             if sel["mode"] == "range":
@@ -401,8 +510,14 @@ class Runner:
                 cmd += ["--profile", ",".join(params["profiles"])]
             if params.get("cover_fallback") == "source" and len(params["profiles"]) > 1:
                 cmd += ["--cover-fallback", "source"]
+            for profile, cover in (params.get("version_covers") or {}).items():
+                cmd += ["--version-cover", f"{profile}={cover}"]
+            if params.get("v2") and params.get("export_dir"):
+                cmd += ["--export-dir", params["export_dir"]]
             if not params["export"]:
                 cmd += ["--no-export"]
+            if params.get("v2") and not params.get("export_verify", True):
+                cmd += ["--no-verify"]
             cmd += ["--retries", str(params["retries"])]
             cmd += ["--export-timeout", str(params["export_timeout"])]
             if params["draft_prefix"]:
@@ -417,7 +532,7 @@ class Runner:
         if not eps:
             raise ValueError("选区没有匹配到视频")
         draft = status.derive_draft_name(prefix, eps)
-        workdir = os.path.join(paths.WORK_ROOT, run_id or "preview")
+        workdir = workdir or os.path.join(paths.WORK_ROOT, run_id or "preview")
         cmd = [sys.executable, "-u", os.path.join(repo, "pipeline_ui", "ui_pipeline.py"),
                "--workdir", workdir, "--video-dir", series, "--draft-name", draft,
                "--vocal-mode", params["vocal_mode"]]
@@ -438,6 +553,17 @@ class Runner:
                 cmd += ["--extra-profiles", ",".join(params["profiles"][1:])]
                 if params.get("cover_fallback") == "source":
                     cmd += ["--cover-fallback", "source"]
+        for profile, cover in (params.get("version_covers") or {}).items():
+            cmd += ["--version-cover", f"{profile}={cover}"]
+        if params.get("v2"):
+            if params.get("export_dir"):
+                cmd += ["--export-dir", params["export_dir"]]
+            cmd += ["--export-timeout", str(params["export_timeout"]),
+                    "--retries", str(params["retries"])]
+            if not params["export"]:
+                cmd += ["--no-export"]
+            # UI 链路本身没有 watcher；该显式开关用于统一批次命令契约。
+            cmd += ["--no-watch"]
         if sel["mode"] == "range":
             cmd += ["--video-range", f"{idxs[0]}-{idxs[-1]}"]
         elif sel["mode"] == "first":
@@ -447,6 +573,13 @@ class Runner:
     @staticmethod
     def preview(payload):
         params = Runner.normalize(payload)
+        if params.get("schema_version") == 2:
+            return {"schema_version": 2, "mode": params["mode"],
+                    "defaults": params.get("defaults"), "job_total": len(params["jobs"]),
+                    "jobs": [{"sequence": i + 1, "series_dir": j["series_dir"],
+                              "selection": j["selection"], "versions": j["versions"],
+                              "export": j["export"], **j["preview"]}
+                             for i, j in enumerate(params["jobs"])]}
         cmd, draft = Runner.build_command(params)
         return {"cmd": subprocess.list2cmdline(cmd), "draft_name": draft,
                 "mode": params["mode"], "profiles": params["profiles"]}
@@ -459,6 +592,9 @@ class Runner:
         queued 行覆盖（runs.jsonl 以最后一条为准）。
         """
         with self._lock:
+            if self._queue_halted:
+                raise ValueError(self._queue_halted_reason
+                                 or "上一批次子进程停止状态未确认，已阻断队列；请重启 Console")
             busy = bool(self._current
                         and self._current.get("status") in ("queued", "running")
                         and self._current.get("id") != run.get("id"))
@@ -482,11 +618,11 @@ class Runner:
         snap["queued_position"] = position if busy else 0
         return snap
 
-    def start(self, payload):
-        params = self.normalize(payload)
-        run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
-        cmd, draft = self.build_command(params, run_id)
-        run = {
+    @staticmethod
+    def _make_run(params, run_id, workdir=None):
+        workdir = workdir or os.path.join(paths.WORK_ROOT, run_id)
+        cmd, draft = Runner.build_command(params, run_id, workdir=workdir)
+        return {
             "id": run_id, "status": "queued", "mode": params["mode"],
             "series_dir": params["series_dir"], "params": params,
             "cover_source": params.get("cover_source", "auto"),
@@ -497,17 +633,83 @@ class Runner:
             "exit_code": None, "started_at": None, "ended_at": None,
             "queued_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "log_path": os.path.join(paths.LOG_DIR, f"{run_id}.log"),
-            "workdir": os.path.join(paths.WORK_ROOT, run_id),
+            "workdir": workdir,
             "cmd": subprocess.list2cmdline(cmd), "artifact": None,
             "last_line": "", "stop_requested": False,
-            # 多账号：accounts 为空列表 = 单账号（保持改动前行为）
             "accounts": (_new_accounts(params["profiles"], draft)
                          if len(params["profiles"]) > 1 else []),
             "account_total": len(params["profiles"]) if len(params["profiles"]) > 1 else 0,
             "account_index": 0, "outcome": None,
             "cleaned_drafts": [],
         }
+
+    def _start_batch(self, params, rerun_of=None):
+        batch_id = time.strftime("%Y%m%d-%H%M%S") + "-b" + uuid.uuid4().hex[:4]
+        jobs = []
+        for i, job in enumerate(params["jobs"]):
+            child_id = f"{batch_id}-j{i + 1:02d}"
+            child_workdir = os.path.join(paths.WORK_ROOT, batch_id, "jobs", child_id)
+            child = self._make_run(job["params"], child_id, workdir=child_workdir)
+            child.update({
+                "kind": "job", "job_id": child_id, "parent_run_id": batch_id,
+                "sequence": i + 1, "not_started": True,
+                "title": f"{i + 1:02d} · {os.path.basename(child['series_dir'].rstrip(chr(92) + '/'))}",
+                "versions": copy.deepcopy(job["versions"]),
+                "cleanup_manifest_path": os.path.join(
+                    child["workdir"], _cleanup_manifest.MANIFEST_NAME),
+            })
+            jobs.append(child)
+        run = {
+            "id": batch_id, "schema_version": 2, "kind": "batch",
+            "status": "queued", "mode": params["mode"], "series_dir": None,
+            "params": params, "jobs": jobs, "job_total": len(jobs), "job_finished": 0,
+            "current_job_id": None, "stage": None, "percent": 0,
+            "progress": {"percent": 0, "job_total": len(jobs), "job_finished": 0},
+            "progress_basis": "按子任务折算", "error_class": None, "error_line": None,
+            "exit_code": None, "started_at": None, "ended_at": None,
+            "queued_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "log_path": os.path.join(paths.LOG_DIR, f"{batch_id}.log"),
+            "workdir": os.path.join(paths.WORK_ROOT, batch_id),
+            "cmd": "", "artifact": None, "last_line": "", "stop_requested": False,
+            "accounts": [], "account_total": 0, "account_index": 0,
+            "outcome": None, "cleaned_drafts": [],
+        }
+        if rerun_of:
+            run["rerun_of"] = rerun_of
         return self._enqueue(run)
+
+    def start(self, payload):
+        params = self.normalize(payload)
+        if params.get("schema_version") == 2:
+            return self._start_batch(params)
+        run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+        return self._enqueue(self._make_run(params, run_id))
+
+    def rerun(self, run_id, scope="all"):
+        rec = self.get_run(run_id)
+        if not rec:
+            raise ValueError("记录不存在")
+        if scope not in ("all", "failed"):
+            raise ValueError("scope 只能是 all 或 failed")
+        params = rec.get("params") or {}
+        if rec.get("schema_version") != 2:
+            # v1 重跑保持原行为；scope=failed 是 v2 父子批次的新能力。
+            if params.get("mode") == "export_only":
+                return self.export_only(params)
+            return self.start(params)
+        source = copy.deepcopy(params)
+        source["schema_version"] = 2
+        if scope == "failed":
+            selected = []
+            source_jobs = source.get("jobs") or []
+            for i, child in enumerate(rec.get("jobs") or []):
+                if child.get("status") in ("failed", "stopped") and i < len(source_jobs):
+                    selected.append(source_jobs[i])
+            if not selected:
+                raise ValueError("没有失败或停止的剧可重跑")
+            source["jobs"] = selected
+        normalized = self.normalize(source)
+        return self._start_batch(normalized, rerun_of=run_id)
 
     # ── 仅导出：草稿已存在，跳过建稿 / 帧对齐 / 分镜图 ───────────────
     def export_only(self, payload):
@@ -598,7 +800,11 @@ class Runner:
                 return {"stopped": False, "reason": "没有在跑的任务"}
             self._stop_requested = True
             run["stop_requested"] = True
-            pid = proc.pid if proc else None
+            queued_batch = run.get("schema_version") == 2 and run.get("status") == "queued"
+            pid = proc.pid if proc else (run.get("_pid") if run.get("schema_version") == 2 else None)
+        if queued_batch:
+            self._finalize_batch(run, stopped=True)
+            return {"stopped": True, "pid": None}
         if pid:
             try:
                 subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
@@ -607,6 +813,36 @@ class Runner:
             except Exception as e:
                 return {"stopped": False, "reason": f"终止失败: {e}"}
         return {"stopped": True, "pid": pid}
+
+    def _terminate_batch_process(self, pid):
+        """v2 调度异常后的定向停止；命令成功且 PID 确认消失才允许队列继续。"""
+        failure = None
+        try:
+            result = subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                                    capture_output=True, timeout=20, creationflags=_NO_WINDOW)
+            rc = getattr(result, "returncode", None)
+            if rc != 0:
+                failure = f"taskkill 返回码 {rc!r}"
+        except Exception as e:
+            failure = f"taskkill 异常: {e}"
+        try:
+            pid_state = status.pid_state(pid)
+        except Exception as e:
+            pid_state = "unknown"
+            failure = f"{failure}；PID 检查异常: {e}" if failure else f"PID 检查异常: {e}"
+        confirmed = failure is None and pid_state == "dead"
+        if confirmed:
+            return True
+        detail = failure or f"PID 状态 {pid_state}"
+        with self._lock:
+            self._queue_halted = True
+            self._queue_halted_reason = (
+                f"上一批次子进程停止状态未确认（PID {pid}，{detail}），"
+                "已阻断队列；请检查进程并重启 Console")
+            current = self._current
+        if current and current.get("schema_version") == 2:
+            self._batch_log(current, self._queue_halted_reason)
+        return False
 
     # ── 工作线程 ────────────────────────────────────────────────────
     def _loop(self):
@@ -620,17 +856,40 @@ class Runner:
                 self._current = run
                 self._stop_requested = False
                 self._proc = None
+                halted = self._queue_halted
+                halt_reason = self._queue_halted_reason
+            if halted:
+                # 不确定旧子进程是否仍活着时，只落失败终态，绝不执行后续任务。
+                reason = halt_reason or "上一批次子进程停止状态未确认，队列已阻断"
+                if run.get("schema_version") == 2:
+                    self._finalize_batch(run, scheduler_error=RuntimeError(reason))
+                else:
+                    with self._lock:
+                        run["status"] = "failed"
+                        run["outcome"] = "failed"
+                        run["error_class"] = "process_stop_unconfirmed"
+                        run["error_line"] = reason
+                        run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                        run["exit_code"] = -1
+                    self._record(run)
+                continue
             try:
                 self._execute(run)
             except Exception as e:  # 兜底：不让线程死掉
-                with self._lock:
-                    run["status"] = "failed"
-                    run["error_class"] = "runner_internal"
-                    run["error_line"] = str(e)
-                    run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-                self._record(run)
+                if run.get("schema_version") == 2:
+                    self._finalize_batch(run, scheduler_error=e)
+                else:
+                    with self._lock:
+                        run["status"] = "failed"
+                        run["error_class"] = "runner_internal"
+                        run["error_line"] = str(e)
+                        run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                    self._record(run)
 
-    def _execute(self, run):
+    def _execute(self, run, _record_run=True):
+        if run.get("schema_version") == 2:
+            self._execute_batch(run)
+            return
         # 排队阶段没有 proc 可杀；若已收到停止，必须在 spawn/import 之前直接收官。
         if run.get("stop_requested") or self._stop_requested:
             with self._lock:
@@ -639,14 +898,15 @@ class Runner:
                 run["stage"] = {"key": "stopped", "label": "已停止",
                                 "percent": run.get("percent") or 0}
                 run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
-            self._record(run)
+            if _record_run:
+                self._record(run)
             return
         if run["mode"] == "export_only":
             self._execute_export_only(run)
             return
         paths.ensure_runtime_dirs()
         params = run["params"]
-        cmd, _ = self.build_command(params, run["id"])
+        cmd, _ = self.build_command(params, run["id"], workdir=run.get("workdir"))
         with self._lock:
             run["status"] = "running"
             run["started_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
@@ -674,7 +934,8 @@ class Runner:
                 run["error_line"] = str(e)
                 run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                 run["exit_code"] = -1
-            self._record(run)
+            if _record_run:
+                self._record(run)
             return
         with self._lock:
             self._proc = proc
@@ -684,7 +945,30 @@ class Runner:
             stop_pending = bool(run.get("stop_requested") or self._stop_requested)
         if stop_pending:
             self.stop()  # 关闭 Popen 与 _proc 登记之间的停止竞态
-        self._record(run)  # 立即落盘：Console 崩溃/重启后记录不丢失
+        if _record_run:
+            self._record(run)  # 立即落盘：Console 崩溃/重启后记录不丢失
+        elif run.get("parent_run_id"):
+            # 父记录只保存当前子 PID，重启对账不需要把子任务另列顶层历史。
+            with self._lock:
+                parent = self._current
+                if parent and parent.get("id") == run.get("parent_run_id"):
+                    parent["_pid"] = proc.pid
+            if not parent or not self._record(parent):
+                run["_batch_record_failed"] = True
+                run["error_class"] = "state_persist_failed"
+                run["error_line"] = "子任务 PID 落盘失败"
+                stop_confirmed = self._terminate_batch_process(proc.pid)
+                if not stop_confirmed:
+                    run["_batch_stop_unconfirmed"] = True
+                try:
+                    log.close()
+                except OSError:
+                    pass
+                with self._lock:
+                    if stop_confirmed:
+                        self._proc = None
+                self._finalize(run, -1, _record_run=False)
+                return
         # 父进程不再写日志（子进程独占写入），关闭父端句柄避免占用
         try:
             log.close()
@@ -715,7 +999,148 @@ class Runner:
                 pass
             with self._lock:
                 self._proc = None
-        self._finalize(run, rc)
+        self._finalize(run, rc, _record_run=_record_run)
+
+    @staticmethod
+    def _batch_log(run, message):
+        try:
+            with open(run["log_path"], "a", encoding="utf-8", errors="replace") as f:
+                f.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
+        except OSError:
+            pass
+
+    @staticmethod
+    def _annotate_child_manifest(child):
+        path = child.get("cleanup_manifest_path") or ""
+        data = _loads(path) if path else None
+        if not isinstance(data, dict):
+            return
+        data["run_id"] = child["id"]
+        data["parent_run_id"] = child.get("parent_run_id")
+        data["job_id"] = child.get("job_id") or child["id"]
+        data["sequence"] = child.get("sequence")
+        for item in data.get("items") or []:
+            if isinstance(item, dict):
+                item["run_id"] = child["id"]
+        tmp = path + ".tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                if os.path.exists(tmp):
+                    os.remove(tmp)
+            except OSError:
+                pass
+
+    def _execute_batch(self, run):
+        if run.get("status") in _TERMINAL:
+            return
+        if run.get("stop_requested") or self._stop_requested:
+            self._finalize_batch(run, stopped=True)
+            return
+        paths.ensure_runtime_dirs()
+        os.makedirs(run["workdir"], exist_ok=True)
+        with self._lock:
+            run["status"] = "running"
+            run["started_at"] = run.get("started_at") or time.strftime("%Y-%m-%dT%H:%M:%S")
+        self._batch_log(run, f"父批次启动，共 {len(run.get('jobs') or [])} 剧，严格串行")
+        if not self._record(run):
+            self._finalize_batch(run, scheduler_error=OSError("父批次初始状态落盘失败"))
+            return
+        self._run_batch_jobs(run, 0)
+
+    def _run_batch_jobs(self, run, start_index=0):
+        jobs = run.get("jobs") or []
+        try:
+            for index in range(start_index, len(jobs)):
+                child = jobs[index]
+                if run.get("stop_requested") or self._stop_requested:
+                    break
+                child["not_started"] = False
+                run["current_job_id"] = child["id"]
+                run["last_line"] = f"开始子任务 {index + 1}/{len(jobs)}: {child.get('title') or child['id']}"
+                self._batch_log(run, run["last_line"])
+                if not self._record(run):
+                    raise OSError("子任务启动前父状态落盘失败")
+                # 子任务完全复用单剧执行器；禁止子记录单独进入历史顶层。
+                self._execute(child, _record_run=False)
+                if child.pop("_batch_record_failed", False):
+                    raise OSError("子任务 PID 落盘失败，已定向终止当前子任务")
+                if child.get("status") == "stopped" and not child.get("started_at"):
+                    child["not_started"] = True
+                self._annotate_child_manifest(child)
+                with self._lock:
+                    run.pop("_pid", None)
+                    child["percent"] = 100 if child.get("status") == "succeeded" else self._percent(child)
+                self._batch_log(run, f"子任务结束: {child['id']} status={child.get('status')} "
+                                     f"exit={child.get('exit_code')}")
+                if not self._record(run):
+                    raise OSError("子任务终态落盘失败，停止推进后续剧")
+            self._finalize_batch(run)
+        except Exception as e:
+            # spawn/tail/账本等任何调度异常都不能杀死 worker；当前剧失败，后续不盲目启动。
+            current = next((j for j in jobs if j.get("status") == "running"), None)
+            proc = self._proc
+            pid = proc.pid if proc else (current or {}).get("_pid")
+            if pid and not self._queue_halted and status.pid_state(pid) == "alive":
+                self._terminate_batch_process(pid)
+            with self._lock:
+                if not self._queue_halted:
+                    self._proc = None
+            if current:
+                current["status"] = "failed"
+                current["error_class"] = "batch_scheduler"
+                current["error_line"] = str(e)
+                current["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+                current["exit_code"] = -1
+            self._finalize_batch(run, scheduler_error=e)
+
+    def _finalize_batch(self, run, stopped=False, scheduler_error=None):
+        jobs = run.get("jobs") or []
+        stopped = stopped or bool(run.get("stop_requested") or self._stop_requested)
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with self._lock:
+            for child in jobs:
+                if child.get("status") not in ("queued", "running"):
+                    continue
+                was_queued = child.get("status") == "queued"
+                child["status"] = "stopped" if stopped else "failed"
+                child["not_started"] = was_queued
+                child["ended_at"] = now
+                child["stage"] = {"key": "stopped" if stopped else "failed",
+                                  "label": "未启动（批次停止）" if stopped else "未启动（父调度失败）",
+                                  "percent": child.get("percent") or 0}
+                if not stopped:
+                    child["error_class"] = "batch_scheduler"
+                    child["error_line"] = str(scheduler_error or "父批次未执行该子任务")
+                    child["exit_code"] = -1
+            succeeded = sum(1 for j in jobs if j.get("status") == "succeeded")
+            run["job_finished"] = sum(1 for j in jobs if j.get("status") in _TERMINAL)
+            run["percent"] = 100
+            run["progress"] = {"percent": 100, "job_total": len(jobs),
+                               "job_finished": run["job_finished"]}
+            run["ended_at"] = now
+            run.pop("_pid", None)
+            if stopped:
+                run["status"] = "stopped"
+                run["outcome"] = "stopped"
+            elif scheduler_error is not None or succeeded == 0:
+                run["status"] = "failed"
+                run["outcome"] = "all_failed"
+            else:
+                run["status"] = "succeeded"
+                run["outcome"] = "all_ok" if succeeded == len(jobs) else "partial"
+            if scheduler_error is not None:
+                run["error_class"] = "batch_scheduler"
+                run["error_line"] = str(scheduler_error)
+                run["exit_code"] = -1
+            run["stage"] = {"key": "stopped" if stopped else run["status"],
+                            "label": "已停止" if stopped else "批次完成",
+                            "percent": 100}
+        self._batch_log(run, f"父批次终态: {run['status']}/{run['outcome']}")
+        self._record(run)
 
     def _handle_line(self, run, line):
         with self._lock:
@@ -1050,7 +1475,7 @@ class Runner:
                 out_mp4 = None
         return ok, out_mp4, new_draft
 
-    def _finalize(self, run, rc):
+    def _finalize(self, run, rc, _record_run=True):
         with self._lock:
             stop_req = self._stop_requested or run.get("stop_requested")
             run["exit_code"] = rc
@@ -1069,13 +1494,15 @@ class Runner:
             run["progress_basis"] = self._basis(run)
             draft = run.get("draft_name")
         self._cleanup_lock(run)
-        self._cleanup_partial_accounts(run)
+        if not run.get("_batch_stop_unconfirmed"):
+            self._cleanup_partial_accounts(run)
         if draft:
             prog = status.read_progress(draft)
             if prog and prog.get("final_mb"):
                 # 取成品 mp4（output），不能取 _path——那是进度文件自身
                 run["artifact"] = run.get("artifact") or prog.get("output")
-        self._record(run)
+        if _record_run:
+            self._record(run)
 
     # ── 多账号收尾 ──────────────────────────────────────────────────
     @classmethod
@@ -1171,15 +1598,35 @@ class Runner:
             paths.ensure_runtime_dirs()
             with open(paths.RUNS_FILE, "a", encoding="utf-8") as f:
                 f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            return True
         except OSError:
-            pass
+            return False
 
     def _record(self, run):
         rec = {k: v for k, v in run.items() if not k.startswith("_")}
         # pid 用于 Console 重启后判断孤儿进程是否还活着，必须落盘
         if "_pid" in run:
             rec["pid"] = run["_pid"]
-        Runner._append_run_record(rec)
+        if run.get("schema_version") == 2:
+            rec["jobs"] = []
+            for job in run.get("jobs") or []:
+                item = {k: v for k, v in job.items() if not k.startswith("_")}
+                if "_pid" in job:
+                    item["pid"] = job["_pid"]
+                rec["jobs"].append(item)
+        recorded = Runner._append_run_record(rec)
+        if run.get("schema_version") == 2:
+            # 父状态独立原子落盘；runs.jsonl 仍只有父批次一条顶层记录。
+            try:
+                os.makedirs(run["workdir"], exist_ok=True)
+                state_path = os.path.join(run["workdir"], "batch_state.json")
+                tmp = state_path + f".{uuid.uuid4().hex}.tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    json.dump(rec, f, ensure_ascii=False, indent=2)
+                os.replace(tmp, state_path)
+            except OSError:
+                recorded = False
+        return recorded
 
     def _record_manifest(self, draft, export_file, draft_dir=""):
         """仅导出成功后补写串流台账（D6）。抽成方法便于单测 Mock，避免写真实文件。"""
@@ -1218,6 +1665,9 @@ class Runner:
             run["_pid"] = rec.get("pid")
             run.setdefault("accounts", [])
             run.setdefault("params", {})
+            if run.get("schema_version") == 2:
+                self._reconcile_batch(run)
+                continue
             if st == "queued":
                 with self._lock:
                     run["status"] = "failed"
@@ -1246,6 +1696,88 @@ class Runner:
                     run["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
                     run["exit_code"] = -1
                 self._record(run)
+
+    def _reconcile_batch(self, run):
+        jobs = run.get("jobs") or []
+        if run.get("status") == "queued":
+            self._finalize_batch(run, scheduler_error=RuntimeError("Console 重启，排队批次未执行"))
+            return
+        uncertain = next((j for j in jobs
+                          if j.get("status") == "queued" and j.get("not_started") is False), None)
+        if uncertain is not None:
+            # 已进入启动窗口但没有持久化 PID：不能判断旧子进程是否存在，绝不重跑同剧。
+            uncertain["status"] = "failed"
+            uncertain["error_class"] = "console_restart_unknown_pid"
+            uncertain["error_line"] = "Console 在子任务启动窗口中断，无法确认旧进程；为避免重复执行已保守中止"
+            uncertain["exit_code"] = -1
+            uncertain["ended_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+            self._finalize_batch(run, scheduler_error=RuntimeError(uncertain["error_line"]))
+            return
+        active_index = next((i for i, j in enumerate(jobs) if j.get("status") == "running"), None)
+        queued_index = next((i for i, j in enumerate(jobs) if j.get("status") == "queued"), None)
+        pid = run.get("_pid") or run.get("pid")
+        alive = active_index is not None and status.pid_state(pid) == "alive"
+        start_index = active_index if active_index is not None else queued_index
+        if active_index is not None and not alive:
+            child = jobs[active_index]
+            child["_pid"] = pid
+            child["error_class"] = "console_restart"
+            child["error_line"] = "Console 中断，按子日志推断退出状态"
+            rc = self._infer_exit_code(child.get("log_path") or "")
+            self._finalize(child, rc, _record_run=False)
+            self._annotate_child_manifest(child)
+            run.pop("_pid", None)
+            start_index = active_index + 1
+        if start_index is None:
+            self._finalize_batch(run)
+            return
+        with self._lock:
+            self._current = run
+            self._stop_requested = False
+            if alive:
+                jobs[active_index]["_pid"] = pid
+                run["_pid"] = pid
+        self._worker = threading.Thread(target=self._resume_batch,
+                                        name="runner-batch-resume",
+                                        args=(run, start_index, alive), daemon=True)
+        self._worker.start()
+
+    def _resume_batch(self, run, start_index, attached):
+        if attached:
+            child = (run.get("jobs") or [])[start_index]
+            pid = child.get("_pid") or run.get("_pid")
+            tail = None
+            try:
+                if os.path.isfile(child.get("log_path") or ""):
+                    tail = open(child["log_path"], "r", encoding="utf-8", errors="replace")
+                    tail.seek(0, 2)
+                while status.pid_state(pid) == "alive":
+                    if tail is not None:
+                        line = tail.readline()
+                        if line:
+                            line = line.rstrip("\r\n")
+                            if line:
+                                self._handle_line(child, line)
+                            continue
+                    time.sleep(0.5)
+                if tail is not None:
+                    for line in tail:
+                        line = line.rstrip("\r\n")
+                        if line:
+                            self._handle_line(child, line)
+            finally:
+                if tail is not None:
+                    try:
+                        tail.close()
+                    except OSError:
+                        pass
+            rc = self._infer_exit_code(child.get("log_path") or "")
+            self._finalize(child, rc, _record_run=False)
+            self._annotate_child_manifest(child)
+            run.pop("_pid", None)
+            self._record(run)
+            start_index += 1
+        self._run_batch_jobs(run, start_index)
 
     def _resume_loop(self, run):
         """续跑：只 tail 日志 + 轮询 PID，不重新启动子进程。"""
@@ -1380,6 +1912,8 @@ class Runner:
                     "current_dismissed": {"id": run.get("id"),
                                           "status": run.get("status"),
                                           "reason": "retention"}}
+        if run.get("schema_version") == 2:
+            return {"run": self._snapshot_batch(run), "queue": qsize, "pending": pending}
         if run.get("mode") == "export_only":
             # 仅导出没有剪辑阶段：进度=各草稿串行导出的整体完成度，当前草稿细看 percent_value
             return {"run": self._snapshot_export_only(run), "queue": qsize,
@@ -1446,6 +1980,65 @@ class Runner:
                             cur[k] = run[k]
         run["job"] = status.job_info(run["series_dir"]) if run.get("series_dir") else None
         return {"run": run, "queue": qsize, "pending": pending}
+
+    def _snapshot_batch(self, run):
+        jobs = run.get("jobs") or []
+        total = max(1, len(jobs))
+        active = None
+        for index, child in enumerate(jobs):
+            if child.get("status") == "succeeded":
+                child["percent"] = 100
+            if child.get("status") != "running":
+                continue
+            active = (index, child)
+            stage_pct = (child.get("stage") or {}).get("percent") or 0
+            pct = float(stage_pct)
+            pprog = status.read_pipeline_progress(child.get("workdir") or "")
+            file_pct = status.progress_percent(pprog) if pprog else None
+            if file_pct is not None:
+                pct = max(pct, float(file_pct))
+            if (child.get("stage") or {}).get("key") == "export" and child.get("draft_name"):
+                progress_dirs = [child.get("workdir") or ""]
+                export_dir = (child.get("params") or {}).get("export_dir")
+                if export_dir:
+                    progress_dirs.extend([export_dir, os.path.join(export_dir, child["draft_name"])])
+                prog = status.read_progress(child["draft_name"], progress_dirs)
+                pv = (prog or {}).get("percent_value")
+                if isinstance(pv, (int, float)):
+                    pct = max(pct, min(99.0, 90 + float(pv) / 10))
+            floor = float(child.get("_pct_floor") or 0)
+            child["_pct_floor"] = max(floor, pct)
+            child["percent"] = round(max(floor, pct), 1)
+        finished = sum(1 for j in jobs if j.get("status") in _TERMINAL)
+        current_fraction = (float(active[1].get("percent") or 0) / 100.0) if active else 0.0
+        calculated = 100.0 * (finished + current_fraction) / total
+        floor = float(run.get("_pct_floor") or 0)
+        percent = 100 if run.get("status") in _TERMINAL else max(floor, calculated)
+        run["_pct_floor"] = percent
+        run["percent"] = round(percent, 1)
+        run["job_finished"] = finished
+        run["job_total"] = len(jobs)
+        run["progress"] = {"percent": run["percent"], "job_total": len(jobs),
+                           "job_finished": finished}
+        if active:
+            index, child = active
+            run["current_job_id"] = child["id"]
+            run["stage"] = {"key": "running", "percent": run["percent"],
+                            "label": f"剧集 {index + 1}/{len(jobs)} · {child.get('title') or child['id']}"}
+            run["progress_basis"] = f"子任务 {finished}/{len(jobs)} + 当前剧 {child.get('percent') or 0}%"
+        # snapshot 是深拷贝；单调基准写回当前父/子，避免下一次采样回退。
+        with self._lock:
+            cur = self._current
+            if cur and cur.get("id") == run.get("id"):
+                cur["_pct_floor"] = run["_pct_floor"]
+                cur["percent"] = run["percent"]
+                cur["job_finished"] = finished
+                cur["progress"] = run["progress"]
+                for saved, fresh in zip(cur.get("jobs") or [], jobs):
+                    if "_pct_floor" in fresh:
+                        saved["_pct_floor"] = fresh["_pct_floor"]
+                    saved["percent"] = fresh.get("percent")
+        return run
 
     def _snapshot_export_only(self, run):
         """仅导出：逐草稿串行，整体 percent = 已完成稿数 + 当前稿百分比。
@@ -1622,7 +2215,7 @@ class Runner:
 
     @staticmethod
     def _console_draft_references():
-        """只读扫描 Console 账本，找同一路径被其他 run 归属的草稿。"""
+        """只读扫描 Console 单层与 v2 jobs/<child>/ 嵌套账本。"""
         if not os.path.isdir(paths.WORK_ROOT):
             return {}
         refs = {}
@@ -1630,8 +2223,21 @@ class Runner:
             names = os.listdir(paths.WORK_ROOT)
         except OSError:
             return None
+        manifest_paths = []
         for name in names:
-            mp = os.path.join(paths.WORK_ROOT, name, _cleanup_manifest.MANIFEST_NAME)
+            root = os.path.join(paths.WORK_ROOT, name)
+            manifest_paths.append(os.path.join(root, _cleanup_manifest.MANIFEST_NAME))
+            jobs_root = os.path.join(root, "jobs")
+            if not os.path.isdir(jobs_root):
+                continue
+            try:
+                children = os.listdir(jobs_root)
+            except OSError:
+                return None
+            for child in children:
+                manifest_paths.append(os.path.join(
+                    jobs_root, child, _cleanup_manifest.MANIFEST_NAME))
+        for mp in manifest_paths:
             if not os.path.isfile(mp):
                 continue
             try:
@@ -1642,20 +2248,17 @@ class Runner:
                     return None
             except (OSError, ValueError, TypeError):
                 return None
+            owner = str(data.get("run_id") or os.path.basename(os.path.dirname(mp)))
             for it in items:
                 if not isinstance(it, dict) or it.get("scope") != "draft" or not it.get("path"):
                     continue
                 key = os.path.normcase(os.path.realpath(os.path.abspath(it["path"])))
-                refs.setdefault(key, set()).add(str(it.get("run_id") or name))
+                refs.setdefault(key, set()).add(str(it.get("run_id") or owner))
         return refs
 
     @staticmethod
     def clean_run(run_id, include_drafts=False):
-        """清理 Console 残留；默认保留草稿，显式选项只删当前 run 账本拥有的草稿。
-
-        始终保留 state 与 artifact。执行顺序为 discover → plan → validate →
-        dry-run → apply → audit；运行中/排队中的当前记录拒绝清理。
-        """
+        """清理 v1 单剧或 v2 父批次；父清理只汇总各子账本，不重复拥有子产物。"""
         if not re.match(r"^[A-Za-z0-9_-]+$", run_id or ""):
             return False
         rec = Runner.get_run(run_id)
@@ -1663,10 +2266,46 @@ class Runner:
             return False
         if rec.get("status") in ("running", "queued"):
             return "active"
+        if rec.get("schema_version") != 2:
+            return Runner._clean_record(rec, include_drafts)
+        results = [Runner._clean_record(child, include_drafts)
+                   for child in rec.get("jobs") or []]
+        try:
+            os.rmdir(os.path.join(rec.get("workdir") or "", "jobs"))
+        except OSError:
+            pass
+        results.append(Runner._clean_record(rec, False))
+        return {
+            "removed": [p for r in results for p in r["removed"]],
+            "freed": sum(r["freed"] for r in results),
+            "planned": [p for r in results for p in r["planned"]],
+            "blocked": [p for r in results for p in r["blocked"]],
+            "failed": [p for r in results for p in r["failed"]],
+            "warnings": [p for r in results for p in r["warnings"]],
+            "notes": [f"已按 {len(results) - 1} 个子账本分别清理"]
+                     + [p for r in results for p in r["notes"]],
+            "include_drafts": bool(include_drafts),
+            "residual": sum(max(0, r.get("residual") or 0) for r in results),
+            "residual_drafts": [p for r in results for p in r.get("residual_drafts") or []],
+            "audit_path": results[-1].get("audit_path") or "",
+        }
 
-        log_path = os.path.join(paths.LOG_DIR, run_id + ".log")
-        work_path = os.path.join(paths.WORK_ROOT, run_id)
+    @staticmethod
+    def _clean_record(rec, include_drafts=False):
+        """清理一条已物化记录；始终保留 state 与 artifact。"""
+        run_id = rec["id"]
+        log_path = os.path.abspath(rec.get("log_path")
+                                   or os.path.join(paths.LOG_DIR, run_id + ".log"))
+        work_path = os.path.abspath(rec.get("workdir")
+                                    or os.path.join(paths.WORK_ROOT, run_id))
+        if not paths.within(work_path, paths.WORK_ROOT) or not paths.within(log_path, paths.LOG_DIR):
+            raise ValueError("记录中的日志/工作目录不在 Console 白名单内，保守停止清理")
         discovered = list(_cleanup_ui_source.discover(work_path))
+        jobs_root = None
+        if rec.get("schema_version") == 2:
+            # 父账本不拥有任何子任务产物；尤其不能把 jobs/ 当父级 intermediate 递归删除。
+            jobs_root = os.path.join(work_path, "jobs")
+            discovered = [a for a in discovered if not paths.within(a.path, jobs_root)]
         arts = [a for a in discovered if a.scope != "draft"]
         known = paths.known_roots()
         projects_root = os.path.abspath(known.get("projects") or "") if known.get("projects") else ""
@@ -1742,6 +2381,8 @@ class Runner:
 
         params = rec.get("params") or {}
         protected = [rec.get("series_dir") or params.get("series_dir"), known.get("series")]
+        if rec.get("schema_version") == 2:
+            protected.extend(j.get("series_dir") for j in rec.get("jobs") or [])
         protected = [os.path.abspath(p) for p in protected if p]
         activity = Runner._draft_activity(run_id) if draft_items else ""
         valid_drafts = []
@@ -1783,6 +2424,8 @@ class Runner:
         residual, residual_drafts = 0, []
         try:
             for a in _cleanup_ui_source.discover(work_path):
+                if jobs_root and paths.within(a.path, jobs_root):
+                    continue
                 if a.scope in ("log", "intermediate") and os.path.exists(a.path):
                     residual += 1
             if include_drafts:

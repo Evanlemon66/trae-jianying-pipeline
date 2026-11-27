@@ -41,8 +41,8 @@ def discover(workdir: str) -> list:
             lower = name.lower()
             if lower == manifest.MANIFEST_NAME:
                 continue
-            # 状态文件：UI 用 _state.json，串流（batch_runner）用 _batch_state.json / _run.json
-            if lower in ("_state.json", "_batch_state.json", "_run.json"):
+            # 状态文件：UI 用 _state.json，串流用 _batch_state.json / _run.json，v2 父批次用 batch_state.json
+            if lower in ("_state.json", "_batch_state.json", "_run.json", "batch_state.json"):
                 sc = "state"
             elif lower in ("_timings.jsonl",):
                 sc = "intermediate"
