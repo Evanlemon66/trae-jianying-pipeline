@@ -530,6 +530,32 @@ code {
 .acc-hint { margin-left: auto; font-size: var(--fs-xs); color: var(--faint); }
 .acc[open] summary { border-bottom: 1px solid var(--border); }
 
+/* 多剧批次：有序剧卡、逐版本封面与父子状态 */
+.batch-job-list, .batch-child-list, .version-list { display: grid; gap: var(--sp-3); }
+.batch-job > summary, .batch-child > summary, .batch-detail-job > summary { background: var(--panel); }
+.batch-job.contract-invalid { border-color: var(--danger); }
+.batch-child.current { border-color: var(--brand); }
+.job-source { display: flex; align-items: flex-start; justify-content: space-between; gap: var(--sp-3); }
+.job-source > .mono { min-width: 0; word-break: break-all; font-size: var(--fs-xs); color: var(--muted); }
+.job-source .actions { flex: none; margin-top: 0; }
+.manual-series { align-items: stretch; flex-wrap: nowrap; }
+.manual-series input { flex: 1; width: auto; }
+.series-pick .pick-name { min-width: 0; }
+.series-pick .pick-name small { display: block; color: var(--muted); font-weight: 400; }
+.version-card { padding: var(--sp-3); border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--panel-2); }
+.version-head { display: flex; align-items: center; gap: var(--sp-2); margin-bottom: var(--sp-3); }
+.version-head .btn { margin-left: auto; }
+.version-card .uploader { background: var(--panel); }
+.version-card .up-preview img { width: 72px; height: 128px; }
+.field-invalid { border-color: var(--danger) !important; box-shadow: 0 0 0 2px var(--danger-soft) !important; }
+.preview-job, .batch-detail-jobs, .batch-detail-job, .batch-child { margin-top: var(--sp-3); }
+.batch-history-fold { margin-top: 6px; font-size: var(--fs-xs); }
+.batch-history-fold summary { color: var(--brand); cursor: pointer; }
+.batch-history-children { display: grid; gap: 5px; padding-top: 7px; }
+.batch-history-child { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.batch-history-child .hint { flex-basis: 100%; margin: 0; word-break: break-all; }
+.batch-rerun-actions { position: static; }
+
 /* ── 内联提示条 ───────────────────────────────────────────────── */
 .notice {
   display: flex; align-items: flex-start; gap: 8px;
