@@ -140,6 +140,7 @@ _S0_RATIO = {
     'export': 311.9 / 551.77,              # 两轮 295.3/328.5 取均值
 }
 _EXPORT_JITTER = 0.10   # 导出两轮实测抖动 ≈10%（295.3s vs 328.5s），显式计入
+_VOCAL_MIN_TIMEOUT = 90  # 短剧实测产物约 20–30s 才齐，还需稳定 30s 与轮询余量
 # 兜底基线（2026-10-30 准入实测 551.77s 草稿：分离 70.7s / 识别 53.6s / 导出 563.1s）
 _FALLBACK_RATIO = {'vocal_separate': 0.128, 'recognize_translate': 0.097, 'export': 1.021}
 
@@ -182,7 +183,10 @@ def _step_timeout(step_key, duration_s):
                          f'草稿时长={duration_s!r} 基线={ratio!r}（需先成功建草稿/准入报告在位）')
     if step_key == 'export':
         ratio *= (1 + _EXPORT_JITTER)
-    return math.ceil(ratio * float(duration_s) * _TIMEOUT_MARGIN)
+    timeout = math.ceil(ratio * float(duration_s) * _TIMEOUT_MARGIN)
+    if step_key == 'vocal_separate':
+        timeout = max(_VOCAL_MIN_TIMEOUT, timeout)
+    return timeout
 
 
 def _draft_duration_s():
@@ -268,7 +272,7 @@ def step_precheck(workdir):
 
 def step_init_draft(workdir, draft_name=None, video_dir=None, video_limit=None,
                     video_range=None, cut_s=None, normalize=False, preset_profile=None,
-                    cover_image=None):
+                    cover_image=None, cover_any_image=False):
     """[0] 初始化草稿：创建/重置 → 注入视频 → 合并预设 → 发布 → 打开。
     video_limit=None 表示全部集数；传 N 表示取前 N 集。
     normalize=False 直接引用原始视频（跳过逐集重编码）。
@@ -277,7 +281,8 @@ def step_init_draft(workdir, draft_name=None, video_dir=None, video_limit=None,
     t0 = time.time()
     kwargs = {'video_limit': video_limit, 'video_range': video_range,
               'cut_s': cut_s, 'normalize': normalize,
-              'preset_profile': preset_profile, 'cover_image': cover_image}
+              'preset_profile': preset_profile, 'cover_image': cover_image,
+              'cover_any_image': cover_any_image}
     if draft_name:
         kwargs['draft_name'] = draft_name
     if video_dir:

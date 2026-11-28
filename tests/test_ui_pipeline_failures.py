@@ -63,6 +63,16 @@ def test_draft_duration_candidate_from_admission_config(monkeypatch, tmp_path):
     assert ui_pipeline._draft_duration_s() is None
 
 
+@pytest.mark.parametrize(('duration_s', 'expected'), [
+    (42.68, 90),
+    (73.6, 90),
+    (551.77, 195),
+])
+def test_vocal_timeout_covers_artifact_stability_window(duration_s, expected):
+    """短剧等待不得短于产物稳定判据，长剧仍按实测比率计算。"""
+    assert ui_pipeline._step_timeout('vocal_separate', duration_s) == expected
+
+
 def test_state_preserves_explicit_draft_name_across_steps(tmp_path):
     workdir = str(tmp_path)
     ui_pipeline.save_state(workdir, ['init_draft'], draft_name='actual_draft')
@@ -74,15 +84,21 @@ def test_state_preserves_explicit_draft_name_across_steps(tmp_path):
 
 
 def test_init_step_returns_actual_published_draft_name(monkeypatch, tmp_path):
-    monkeypatch.setitem(sys.modules, 'init_draft', SimpleNamespace(
-        init_draft=lambda **kwargs: {
-            'ok': True, 'draft_name': 'name_from_admission', 'error': None,
-        }))
+    captured = {}
 
-    result = ui_pipeline.step_init_draft(str(tmp_path), draft_name='requested_name')
+    def fake_init_draft(**kwargs):
+        captured.update(kwargs)
+        return {'ok': True, 'draft_name': 'name_from_admission', 'error': None}
+
+    monkeypatch.setitem(sys.modules, 'init_draft', SimpleNamespace(
+        init_draft=fake_init_draft))
+
+    result = ui_pipeline.step_init_draft(
+        str(tmp_path), draft_name='requested_name', cover_any_image=True)
 
     assert result['ok'] is True
     assert result['draft_name'] == 'name_from_admission'
+    assert captured['cover_any_image'] is True
 
 
 def test_missing_export_script_is_failure(monkeypatch, tmp_path):

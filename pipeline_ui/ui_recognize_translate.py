@@ -1226,7 +1226,9 @@ def run_recognize_translate(target_lang: str = "英语",
         # --- Step 1: Home + Ctrl+A 选主轨 ---
         dprint("\n[1/4] Home + Ctrl+A 选主轨")
         try:
-            sel_ok = select_main_track()
+            from ui_vocal_separate import _draft_video_segment_count
+            expect_segments = _draft_video_segment_count() or None
+            sel_ok = select_main_track(win=win, expect_segments=expect_segments)
         except Exception as e:
             dprint(f"  ⚠️ 键盘操作异常: {e}")
             sel_ok = False

@@ -29,6 +29,55 @@ class _FakeClock:
         self.now += seconds
 
 
+def test_recognize_selection_uses_actual_single_segment_count(monkeypatch, tmp_path):
+    """单集草稿的两条白边就是完整全选，不能落入默认的至少两段判据。"""
+    win = object()
+    captured = {}
+    monkeypatch.setattr(ui_recognize_translate, 'op_stage', lambda *_args: None)
+    monkeypatch.setattr(ui_recognize_translate, 'dprint', lambda *_args: None)
+    monkeypatch.setattr(ui_recognize_translate, 'connect_jianying', lambda: (win, 'edit'))
+    monkeypatch.setattr(ui_recognize_translate, 'ensure_maximized', lambda current: current)
+    monkeypatch.setattr(ui_recognize_translate, '_draft_texts_count', lambda: 0)
+    monkeypatch.setattr(ui_recognize_translate, '_draft_english_text_count', lambda: 0)
+    monkeypatch.setattr(ui_recognize_translate, 'scan_tracks',
+                        lambda _win: ([{'type': 'text'}], None, 0, 0, 0, 0))
+    monkeypatch.setattr(ui_vocal_separate, '_draft_video_segment_count', lambda: 1)
+
+    def fake_select(**kwargs):
+        captured.update(kwargs)
+        return False
+
+    monkeypatch.setattr(ui_recognize_translate, 'select_main_track', fake_select)
+    result = ui_recognize_translate.run_recognize_translate(workdir=str(tmp_path))
+
+    assert result['ok'] is False
+    assert captured == {'win': win, 'expect_segments': 1}
+
+
+@pytest.mark.parametrize(('observed_segments', 'expected_ok'), [(4, True), (0, False)])
+def test_single_track_selection_rejects_only_missing_segments(
+        monkeypatch, observed_segments, expected_ok):
+    """白色缩略图可增加描边，但只有少于真实段数才说明未完整选中。"""
+    win = object()
+    rect = (0, 0, 200, 200)
+    monkeypatch.setattr(ui_core, 'get_window_rect', lambda _win: rect)
+    monkeypatch.setattr(ui_core, 'require_maximized',
+                        lambda _win, expect_rect=None: (True, expect_rect, False))
+    monkeypatch.setattr(ui_core, 'ensure_keyboard_focus', lambda _win: True)
+    monkeypatch.setattr(ui_core, '_read_playhead_timecode',
+                        lambda _win: ('00:00:00:00', '00000000', ''))
+    monkeypatch.setattr(ui_core, '_main_outline_segments',
+                        lambda _win, _ymid: (observed_segments, [], ''))
+    monkeypatch.setattr(ui_core, 'op_mark', lambda *_args: None)
+    monkeypatch.setattr(ui_core, 'dprint', lambda *_args: None)
+    monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'press', lambda *_args: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'hotkey', lambda *_args: None)
+
+    assert ui_core.select_main_track(
+        settle=0, win=win, main_row={'ymid': 100}, expect_segments=1) is expected_ok
+
+
 def test_layout_uses_workdir_draft_name_without_mtime_guess(monkeypatch, tmp_path):
     drafts = tmp_path / 'drafts'
     current = drafts / 'current'
