@@ -1,16 +1,19 @@
 """export_bundle.py — 导出成品三件套校验（clean / 归档与导出口径共用）。
 
-判定口径（与导出侧一致，缺一不可）：
+判定口径（决定 ok / product_ok，缺一不可）：
   1. `<草稿名>.mp4` 存在且 > 0 B
   2. `<草稿名>.mp4.progress.json` 存在且 done == true
-  3. `<草稿名>-封面.jpg` 存在（兼容 `_封面` / 任意含「封面」的图片名），且为竖版 9:16
+
+封面（`-封面.jpg`，竖版 9:16、短边 ≥ 720）只产出 cover_notes 提示，
+**不进入 missing / ok，不阻断归档、清理与对账**——它属于发布环节的质量要求，
+不是"导出是否成功"的判据。历史上把封面当硬门槛，导致导出成功的剧被误挡在
+归档外并引发误删事故，故此处彻底解耦。
 
 设计约束：
-  - 校验纯只读：不写、不删、不改任何文件；每次调用重新扫描磁盘，
-    因此用户手工补一张 `-封面.jpg` 后重新执行即可自动通过，无需额外登记。
+  - 校验纯只读：不写、不删、不改任何文件；每次调用重新扫描磁盘。
   - 唯一写入点是 log_forced_use：命令带 --force 显式放行时，把被放过的缺件
     追加到 06_publish/audit_forced.log（谁/何时/放过什么/哪条命令）。
-  - 不依赖 Pillow：PNG 读 IHDR、JPEG 扫 SOF 段取宽高，避免运行环境缺库导致误拦。
+  - 不依赖 Pillow：PNG 读 IHDR、JPEG 扫 SOF 段取宽高，避免运行环境缺库导致误判。
 """
 
 from __future__ import annotations
@@ -159,6 +162,7 @@ def audit_bundle(draft_name, export_file=None, export_dir=None):
         missing.append(f"mp4 为空文件: {mp4}")
 
     progress = None
+    progress_done = False
     if mp4:
         cand = [mp4 + ".progress.json"]
         if bundle_dir:
@@ -179,27 +183,40 @@ def audit_bundle(draft_name, export_file=None, export_dir=None):
             pj = {}
         if pj and pj.get("done") is not True:
             missing.append(f"progress.json done != true: {os.path.basename(progress)}")
+        progress_done = bool(pj) and pj.get("done") is True
 
+    # 封面只作为「发布质量提示」，不再进入 missing / ok 判定。
+    # 归档、清理、对账只认 mp4 + progress.done（= 导出是否真的成功）；
+    # 封面是否合格属于发布环节，不阻断任何清理归档动作。
+    cover_notes = []
     cover = find_cover(bundle_dir, draft_name) if bundle_dir else None
     if not cover:
-        missing.append(f"封面缺失（期望 {os.path.join(bundle_dir or '?', draft_name + '-封面.jpg')}）")
+        cover_notes.append(
+            f"封面缺失（期望 {os.path.join(bundle_dir or '?', draft_name + '-封面.jpg')}）")
     else:
         size = _image_size(cover)
         if not size:
-            missing.append(f"封面无法读取尺寸: {os.path.basename(cover)}")
+            cover_notes.append(f"封面无法读取尺寸: {os.path.basename(cover)}")
         else:
             w, h = size
             ratio = (h / float(w)) if w else 0
             if h <= w:
-                missing.append(f"封面不是竖版: {os.path.basename(cover)} {w}x{h}")
+                cover_notes.append(f"封面不是竖版: {os.path.basename(cover)} {w}x{h}")
             elif abs(ratio - COVER_RATIO) / COVER_RATIO > COVER_RATIO_TOL:
-                missing.append(
+                cover_notes.append(
                     f"封面比例异常: {os.path.basename(cover)} {w}x{h}"
                     f"（期望约 9:16，容差 {int(COVER_RATIO_TOL * 100)}%）")
             elif min(w, h) < COVER_MIN_SHORT_SIDE:
-                missing.append(
+                cover_notes.append(
                     f"封面尺寸过小: {os.path.basename(cover)} {w}x{h}"
                     f"（短边需 ≥ {COVER_MIN_SHORT_SIDE}）")
 
+    mp4_ok = bool(mp4) and os.path.isfile(mp4) and os.path.getsize(mp4) > 0
     return {"ok": not missing, "mp4": mp4, "progress": progress,
-            "cover": cover, "missing": missing}
+            "cover": cover, "missing": missing,
+            # product_ok：导出是否真正成功（mp4 非空 + progress.done）。
+            "product_ok": mp4_ok and progress_done,
+            # product_missing：真正阻断归档/清理的缺件（与 missing 同义，保留别名兼容）。
+            "product_missing": list(missing),
+            # cover_notes：封面问题提示，仅供展示，永不算拦截项。
+            "cover_notes": cover_notes}

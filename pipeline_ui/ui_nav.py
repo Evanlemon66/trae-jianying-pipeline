@@ -205,6 +205,23 @@ def _launch_until_card(name, cold_wait=90, max_launch=2, ready_timeout=120.0):
     return None
 
 
+def _real_click_ctrl(ctrl):
+    """用真实鼠标事件点击控件中心。
+
+    剪映首页是 Qt Quick（卡片类名 QQuickText），UIA 的 Click(simulateMove=False)
+    只投递消息、不产生真实鼠标输入，实测点击后仍停留首页 → open_draft 60s 超时。
+    SetCursorPos + mouse_event 的真实单击实测 2s 内即进入编辑页。
+    """
+    import ctypes
+    r = ctrl.BoundingRectangle
+    cx, cy = int((r.left + r.right) / 2), int((r.top + r.bottom) / 2)
+    u32 = ctypes.windll.user32
+    u32.SetCursorPos(cx, cy)
+    time.sleep(0.3)
+    u32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
+    u32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+
+
 def open_draft(name, timeout=60, hot_wait=30, cold_wait=90, max_launch=2,
                allow_cold_restart=True, ready_timeout=120.0):
     """打开指定草稿。
@@ -237,7 +254,7 @@ def open_draft(name, timeout=60, hot_wait=30, cold_wait=90, max_launch=2,
         if ctrl:
             dprint(f'[open_draft] 卡片出现于 +{time.time()-t_open:.1f}s → 点击')
             op_mark('点击', f'草稿卡片「{name}」')
-            ctrl.GetParentControl().Click(simulateMove=False)
+            _real_click_ctrl(ctrl.GetParentControl())
             dprint(f'点击草稿: {name}')
             break
         # 启动即死：进程已退出时不要再空等剩余时间，直接转冷启动重试
@@ -271,7 +288,7 @@ def open_draft(name, timeout=60, hot_wait=30, cold_wait=90, max_launch=2,
         if ctrl:
             dprint(f'[open_draft] 冷启动后卡片出现于 +{time.time()-t_open:.1f}s → 点击')
             op_mark('点击', f'草稿卡片「{name}」（冷启动重载后）')
-            ctrl.GetParentControl().Click(simulateMove=False)
+            _real_click_ctrl(ctrl.GetParentControl())
             dprint(f'点击草稿: {name}（冷启动重载后）')
         else:
             raise RuntimeError(

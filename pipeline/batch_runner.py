@@ -27,7 +27,14 @@ import argparse
 import traceback
 import uuid
 
-sys.stdout.reconfigure(encoding="utf-8")
+# 作为库被窗口化进程（pythonw，无控制台）导入时 sys.stdout 为 None，
+# 这里不能在导入期无条件 reconfigure，否则控制台「仅导出」直接 import 失败。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if _stream is not None:
+            _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_HERE)                    # pipeline/ → 项目根
@@ -447,6 +454,20 @@ def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True
             proc = None
             cmd = [sys.executable, "-u", exporter, dn, out_mp4, "--move",
                    "--fallback-dir", fallback, "--keep-open"]
+            # 剪映 5.9 不再自动落 <剧名>-封面.jpg：草稿里有 draft_cover.jpg 就用它补位过门禁，
+            # 没有则显式声明不校验封面（只验 mp4 + progress）。不声明会让门禁按缺封面判失败，
+            # 出现「成品已完整导出、Console 却显示 export_failed」。
+            try:
+                from utils.formatters import get_default_drafts_root as _drafts_root
+                _cover_src = os.path.join(_drafts_root(), dn, "draft_cover.jpg")
+            except Exception:
+                _cover_src = None
+            if _cover_src and os.path.isfile(_cover_src):
+                cmd += ["--cover-fallback-image", _cover_src]
+                print(f"  封面补位来源：{_cover_src}")
+            else:
+                cmd += ["--no-cover"]
+                print("  三件套口径：无草稿封面 → 只校验 mp4 + progress（封面缺失仅记录）")
             expect_s = _draft_duration_s(dn)
             if expect_s:
                 # 首次导出（无旧成品）也能量出百分比；同时启用成品时长截断校验
@@ -656,8 +677,20 @@ def main():
         print(f"✗ 目录里没找到视频: {series_dir}")
         sys.exit(1)
 
-    # 封面自动探测：cover_job 竖版契约图 → 封面.png/jpg → 任意图片（--cover-any-image，默认关）→ 抽帧
+    # 封面自动探测：首组是 b/c 时先取该组自己的竖版图 → cover_job 通用竖版图 →
+    # 封面.png/jpg → 任意图片（--cover-any-image，默认关）→ 抽帧
     auto_cover = not args.cover_image
+    if not args.cover_image and profiles:
+        _first = str(profiles[0] or "").strip().lower()
+        if _first.startswith("presets_"):
+            _first = _first[len("presets_"):]
+        for _suf in ("_group", "-group", "组"):
+            if _first.endswith(_suf):
+                _first = _first[: -len(_suf)].strip("_-")
+                break
+        if _first and _first not in ("a", "base"):
+            args.cover_image = jm.resolve_profile_cover(
+                os.path.join(series_dir, "cover_job"), profiles[0]) or None
     if not args.cover_image:
         for ext in (".png", ".jpg", ".jpeg", ".webp"):
             p = os.path.join(series_dir, "cover_job", "04_covers", f"cover_04_vertical{ext}")

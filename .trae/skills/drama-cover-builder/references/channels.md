@@ -1,4 +1,4 @@
-# Stage 2 出图渠道矩阵 v1（channels）
+# Stage 2 出图渠道矩阵 v1.1（channels · 风格卡输入）
 
 > 本文件定义 Stage 2 的多渠道契约。所有渠道**输入相同**（`03_prompts/prompts.json` + 参考图），**输出相同**（`04_covers/` 契约文件名 + 同一套后处理与质检），因此不拆 skill，只在本文件登记渠道能力。
 
@@ -25,14 +25,14 @@
 }
 ```
 
-提示词结构见 `prompt-spec.md`；构图差异硬约束见 `cover-spec.md`。
+提示词结构见 `prompt-spec.md`；每条 `style_card` 与差异阈值见 `visual-style-spec.md`；成图门禁见 `cover-spec.md`。上例 `composition` 仅是历史槽位标签，不强制真实机位；各渠道必须原样使用每条标题自己的风格卡和六段提示词。
 
 ## 3. 统一输出与后处理（任何渠道都必过）
 
 1. 文件命名严格按上表，jpg/png 均可；
 2. 精确尺寸断言（不是精确像素 → `PIL Image.LANCZOS` 重缩，拒绝近似）；
-3. 四项质检：无文字 / 无武器 / 无儿童 / 无血腥，任一 Fail 重做该张；
-4. 三张横版构图肉眼可分；
+3. 安全质检：无文字 / 无武器 / 无儿童 / 无血腥，任一 Fail 重做该张；
+4. 风格质检：任意两张至少 4 轴不同且至少 2 个高影响轴不同；缩略图盲检不是只换姿势／滤镜／背景／物件数量；
 5. 写回 `job.json`：`cover_map[].image` / `vertical_cover.image` + `channel`（本表渠道名）+ `status="done"`，hash 由有执行能力的宿主补算。
 
 ## 4. Adapter 接口（程序化渠道专用）

@@ -334,7 +334,7 @@ def build_job(series: str, *, host: str = "trae") -> dict[str, Any]:
             "gate": "pending",
             "prompt_file": None,
             "prompt_sha256": None,
-            "prompt_version": "title-spec-v4.4",
+            "prompt_version": "title-spec-v4.7",
             "selected": [],
             "selected_at": None,
         },

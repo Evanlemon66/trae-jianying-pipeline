@@ -18,9 +18,10 @@
       cut: 0,
       draft_prefix: "",
       versions: [newVersion("")],
+      presets_empty: false,   // true = 未勾选任何预设，回落到默认预设组
       export: { enabled: true, dir: "", resolution: null, timeout_min: 60,
                 retries: 2, delay_s: null, verify: true },
-      ui: { vocal_mode: "none", normalize: false }
+      ui: { vocal_mode: "none", normalize: false, subtitle_align: true }
     };
   }
 
@@ -52,9 +53,8 @@
     manifests: [],
     archiveDraft: "",
     archiveDrafts: [],       // 归档页多选草稿（批量归档/清理）
-    archiveIncludeDrafts: false,
     archiveAction: "archive",
-    archiveIntermediates: false,
+    archiveScope: "inter",   // 清理范围：all 连成品 / drafts 连草稿 / inter 只中间
     lastPlan: null,
     history: [],
     externalHistory: [],
@@ -73,6 +73,7 @@
       defaultsOpen: true,
       defaults: newJobTemplate(),
       jobs: [],           // 有序物化剧卡；选择顺序 = jobs 顺序 = 执行顺序
+      seriesQuery: "",    // 剧集候选搜索词（不影响已选）
       error: null
     }
   };
@@ -128,6 +129,7 @@
     if (name === "env" && window.Env) window.Env.show();
     if (name === "archive") loadManifests();
     if (name === "history") loadHistory();
+    if (name === "ui") loadUiAdmission();
     // 切页默认回到顶部；返回时恢复上次位置
     const top = state.scroll[name] || 0;
     requestAnimationFrame(() => window.scrollTo(0, top));
@@ -142,6 +144,46 @@
       location.hash = h;
       if (after) setTimeout(after, 0);
     }
+  }
+
+  // ── UI 准入页：独立检测「能不能跑 UI 自动剪辑」────────────────────────
+  async function loadUiAdmission() {
+    const el = document.getElementById("page-ui");
+    if (!el) return;
+    try {
+      const d = await API.uiAdmission();
+      state.uiAdmission = d;
+      el.innerHTML = View.uiAdmission(d);
+      // 准入执行中：轮询直到结束，用户能直接看到退出码与新生成的 json
+      if (d.running && state.page === "ui") {
+        setTimeout(() => { if (state.page === "ui") loadUiAdmission(); }, 4000);
+      }
+    } catch (e) {
+      el.innerHTML = `<section class="card"><div class="card-body">加载失败：${escAttr(e.message)}</div></section>`;
+    }
+  }
+
+  function bindUiAdmission() {
+    document.addEventListener("click", async (e) => {
+      if (e.target.closest("[data-ui-refresh]")) { loadUiAdmission(); return; }
+      const rn = e.target.closest("[data-ui-run]");
+      if (!rn) return;
+      const res = await window.Dialog.confirm({
+        title: "运行准入校准",
+        subtitle: "admission_test.py --stop-after export",
+        text: "将自动启动并操作剪映界面，通常需要几分钟。\n期间请勿操作鼠标键盘，也不要手动切换剪映窗口。",
+        confirmText: "开始校准",
+        danger: false
+      });
+      if (!res.ok) return;
+      try {
+        const r = await API.runUiAdmission();
+        toast(r.message || "已启动", r.ok ? "ok" : "err");
+        loadUiAdmission();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
   }
 
   function bindNav() {
@@ -172,6 +214,13 @@
       if (manualHistoryLink) {
         state.focusManualHistory = true;
         goPage("history");
+        return;
+      }
+      const arcBtn = e.target.closest("[data-goto-archive-clean]");
+      if (arcBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        gotoArchiveClean(arcBtn.dataset.gotoArchiveClean);
         return;
       }
       const btn = e.target.closest("[data-goto-page]");
@@ -358,27 +407,44 @@
     }).join("");
   }
 
+  function fmtAgo(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
   function renderDraftList() {
     const page = $("#page-run");
     const list = page && $("#ex-draft-list", page);
     if (!list) return;
     const input = $("#ex-search", page);
     const q = (input && input.value || "").trim().toLowerCase();
-    const items = (state.exDrafts || []).filter((d) => !q || d.name.toLowerCase().includes(q));
+    const all = state.exDrafts || [];
+    const items = all.filter((d) => !q || d.name.toLowerCase().includes(q));
+    const countEl = $("#ex-count", page);
+    if (countEl) countEl.textContent = `已选 ${state.exSelected.length} / ${all.length}`;
     if (!items.length) {
-      list.innerHTML = '<p class="hint">没有匹配的草稿；确认草稿根是否正确，或点「刷新草稿」。</p>';
+      list.innerHTML = '<p class="hint list-empty">没有匹配的草稿；确认草稿根是否正确，或点「刷新草稿」。</p>';
       return;
     }
     // 单剧导出：一次只允许勾一个草稿，已勾选后其余行禁用，取消后才能改选
     const single = state.exMode !== "batch";
     const taken = single && state.exSelected.length >= 1;
-    list.innerHTML = items.slice(0, 300).map((d) => {
+    // 已选置顶，便于在长列表里确认；导出顺序仍按勾选顺序（右侧序号）
+    const ordered = items.slice().sort(function (a, b) {
+      return (state.exSelected.indexOf(b.name) >= 0 ? 1 : 0)
+        - (state.exSelected.indexOf(a.name) >= 0 ? 1 : 0);
+    });
+    list.innerHTML = ordered.slice(0, 300).map((d) => {
       const on = state.exSelected.indexOf(d.name) >= 0;
       const locked = taken && !on;
-      return `<label class="pick${on ? " on" : ""}${locked ? " locked" : ""}"${locked
-        ? ' title="单剧导出一次只导一个草稿，取消已勾选的草稿后才能改选"' : ""}>
+      const title = locked
+        ? "单剧导出一次只导一个草稿，取消已勾选的草稿后才能改选"
+        : d.name;
+      return `<label class="pick row-pick${on ? " on" : ""}${locked ? " locked" : ""}" title="${escHtml(title)}">
         <input type="checkbox" data-ex-draft="${escHtml(d.name)}"${on ? " checked" : ""}${locked ? " disabled" : ""}>
-        <span class="pick-name mono">${escHtml(d.name)}</span>
+        <span class="pick-main"><b class="pick-title">${escHtml(d.name)}</b><small class="pick-sub">${fmtAgo(d.mtime)}</small></span>
         <span class="pick-order">${on ? state.exSelected.indexOf(d.name) + 1 : ""}</span>
       </label>`;
     }).join("");
@@ -505,6 +571,50 @@
     renderEditor();
   }
 
+  // 预设组多选：勾选顺序 = 版本顺序；首版空 profile 视为默认组。
+  // presets_empty=true 表示"一个预设都没勾"，此时仍保留一个默认组版本（空选 = 使用默认预设组）。
+  function versionPreset(v) {
+    if (v.profile) return v.profile;
+    return (state.config && state.config.presets && state.config.presets.default) || "";
+  }
+
+  function defaultPreset() {
+    return (state.config && state.config.presets && state.config.presets.default) || "";
+  }
+
+  function togglePresetPick(jobIndex, profile, on) {
+    const job = editorTarget(jobIndex);
+    if (!job) return;
+    const def = defaultPreset();
+    const vi = job.versions.findIndex((v) => versionPreset(v) === profile);
+    if (on) {
+      if (vi >= 0 && !job.presets_empty) { renderEditor(); return; }
+      if (job.presets_empty) {
+        // 空选兜底：直接把唯一的默认组版本改造成该预设（只选一个就用它）
+        job.versions = [newVersion(profile === def ? "" : profile)];
+        job.presets_empty = false;
+      } else {
+        job.versions.push(newVersion(profile === def ? "" : profile));
+      }
+      if (jobIndex >= 0) job.open = true;
+    } else {
+      if (vi < 0) { renderEditor(); return; }
+      if (job.versions[vi].cover_image) {
+        toast("该版本已上传封面，请在版本卡里用「删除版本」移除", "err");
+        renderEditor();
+        return;
+      }
+      job.versions.splice(vi, 1);
+      if (!job.versions.length) {
+        // 取消到空 = 没有选中预设，回落到默认组版本
+        job.versions = [newVersion("")];
+        job.presets_empty = true;
+      }
+    }
+    clearPreview();
+    renderEditor();
+  }
+
   function changeMode(mode) {
     state.form.mode = mode;
     [state.form.defaults].concat(state.form.jobs).forEach((job) => {
@@ -512,6 +622,7 @@
         job.export.delay_s = null;
         job.export.verify = true;
         job.ui = job.ui || { vocal_mode: "none", normalize: false };
+        if (job.ui.subtitle_align === undefined) job.ui.subtitle_align = true;
       } else {
         job.export.resolution = null;
         job.ui = null;
@@ -525,10 +636,13 @@
     const page = $("#page-run");
     if (!page) return;
     const hint = $("#mode-hint", page);
+    const multi = state.form.jobs.length > 1;
     if (hint) {
       hint.textContent = state.form.mode === "ui"
-        ? "当前批次统一走 UI 自动剪辑；每剧可独立设置分辨率、人声模式与是否导出。"
-        : "当前批次统一走标准串流；每剧参数互不影响，严格按序号执行。";
+        ? (multi ? "当前批次统一走 UI 自动剪辑；每剧可独立设置分辨率、人声模式与是否导出。"
+                 : "当前任务走 UI 自动剪辑；可设置分辨率、人声模式与是否导出。")
+        : (multi ? "当前批次统一走标准串流；每剧参数互不影响，严格按序号执行。"
+                 : "当前任务走标准串流；参数只影响这一部剧。");
     }
     $$('[data-path="cut"]', page).forEach((cutEl) => {
       const note = $(`[data-cut-note="${cutEl.dataset.jobIndex}"]`, page);
@@ -546,7 +660,7 @@
     const versions = state.form.jobs.reduce((n, j) => n + j.versions.length, 0);
     const exports = state.form.jobs.reduce((n, j) => n + (j.export.enabled ? j.versions.length : 0), 0);
     $$('[data-batch-counts]', page).forEach((el) => {
-      el.textContent = `${state.form.jobs.length} 剧 · ${versions} 个版本 · 预计导出 ${exports} 份`;
+      el.textContent = `${state.form.jobs.length} ${multi ? "剧" : "部剧"} · ${versions} 个版本 · 预计导出 ${exports} 份`;
     });
     const defaultSnapshot = JSON.stringify(materializeJob(state.form.defaults, false));
     state.form.jobs.forEach((job, i) => {
@@ -566,10 +680,19 @@
     const start = $("#btn-start", page);
     if (start) {
       start.disabled = !state.form.jobs.length;
-      start.title = active ? "提交后进入队列；当前任务结束后按剧卡顺序执行" : "先自动检查批次，再确认提交";
+      start.title = active ? "提交后进入队列；当前任务结束后按剧卡顺序执行"
+        : (multi ? "先自动检查批次，再确认提交" : "先自动检查任务，再确认提交");
+      const startLabel = start.querySelector("span");
+      if (startLabel) startLabel.textContent = multi ? "开始批次" : "开始任务";
     }
     const preview = $("#btn-preview", page);
-    if (preview) preview.disabled = !state.form.jobs.length;
+    if (preview) {
+      preview.disabled = !state.form.jobs.length;
+      const previewLabel = preview.querySelector("span");
+      if (previewLabel) previewLabel.textContent = multi ? "检查批次（dry-run）" : "检查任务（dry-run）";
+    }
+    const dockNote = $(".action-dock .dock-note", page);
+    if (dockNote) dockNote.textContent = (multi ? "严格按剧卡序号串行" : "单剧任务") + " · 子命令固定 --no-watch";
   }
 
   function numberOrNull(v) {
@@ -603,7 +726,8 @@
       },
       ui: state.form.mode === "ui" ? {
         vocal_mode: (job.ui && job.ui.vocal_mode) || "none",
-        normalize: !!(job.ui && job.ui.normalize)
+        normalize: !!(job.ui && job.ui.normalize),
+        subtitle_align: !job.ui || job.ui.subtitle_align !== false
       } : null
     };
     if (withSeries) out.series_dir = job.series_dir;
@@ -757,6 +881,14 @@
         renderDraftList();
         return;
       }
+      if (e.target.id === "series-search") {
+        const pos = e.target.selectionStart;
+        state.form.seriesQuery = e.target.value;
+        renderEditor();
+        const box = $("#series-search", page);
+        if (box) { box.focus(); box.setSelectionRange(pos, pos); }
+        return;
+      }
       if (e.target.id === "series-manual") {
         state.form.series_manual = e.target.value;
         return;
@@ -819,6 +951,10 @@
       }
       if (e.target.dataset && e.target.dataset.seriesPath != null) {
         selectSeries(e.target.dataset.seriesPath, e.target.checked);
+        return;
+      }
+      if (e.target.dataset && e.target.dataset.presetToggle != null) {
+        togglePresetPick(Number(e.target.dataset.jobIndex), e.target.dataset.presetToggle, e.target.checked);
         return;
       }
       if (e.target.dataset && e.target.dataset.coverFile != null) {
@@ -961,6 +1097,28 @@
         if (btn.dataset.removeJob != null) {
           const job = state.form.jobs[Number(btn.dataset.removeJob)];
           if (job) selectSeries(job.series_dir, false);
+          return;
+        }
+        if (btn.dataset.clearDrafts != null) {
+          if (!state.exSelected.length) return;
+          state.exSelected = [];
+          renderDraftList();
+          updateExHint();
+          return;
+        }
+        if (btn.dataset.clearSeries != null) {
+          if (!state.form.jobs.length) return;
+          const conf = await window.Dialog.confirm({
+            title: "清空已选剧集",
+            subtitle: "移除全部剧卡",
+            text: "已填写的每剧参数会一起丢弃；源剧集目录与已有草稿不受影响。",
+            tone: "danger",
+            confirmText: "清空"
+          });
+          if (!conf.ok) return;
+          state.form.jobs = [];
+          clearPreview();
+          renderEditor();
           return;
         }
         if (id === "btn-series-add") {
@@ -1155,6 +1313,22 @@
     });
     const ok = {};
     eligible.forEach(function (m) { ok[m.draft] = true; });
+    // 历史页「连成品清理」跳入：预选指定剧（含其各版本），动作已是「彻底清理」
+    if (state._archivePreselect) {
+      const target = state._archivePreselect;
+      state._archivePreselect = null;
+      const matched = eligible.filter(function (m) {
+        return m.draft === target || String(m.draft || "").indexOf(target + "_") === 0;
+      }).map(function (m) { return m.draft; });
+      const finals = matched.length ? matched : eligible.filter(function (m) {
+        return String(m.draft || "").indexOf(target) >= 0;
+      }).map(function (m) { return m.draft; });
+      if (finals.length) {
+        state.archiveDrafts = finals;
+        state.archiveDraft = finals[0];
+        return;
+      }
+    }
     state.archiveDrafts = (state.archiveDrafts || []).filter(function (d) { return ok[d]; });
     if (!state.archiveDrafts.length && eligible.length) {
       state.archiveDrafts = [eligible[0].draft];
@@ -1162,19 +1336,37 @@
     state.archiveDraft = state.archiveDrafts[0] || "";
   }
 
+  // 历史页「连成品清理…」：跳到归档/清理页，预选该剧、选中「彻底清理」，
+  // 复用该页的 dry-run 计划 + 确认流程，不在历史页直接删成品。
+  function gotoArchiveClean(draftName) {
+    if (!draftName) return;
+    state.archiveAction = "clean";
+    state._archivePreselect = draftName;
+    goPage("archive");
+  }
+
   function currentArchiveAction() {
     const el = $('input[name="arc-action"]:checked');
-    state.archiveAction = el ? el.value : (state.archiveAction || "archive");
+    state.archiveAction = el ? el.value
+      : (["archive", "archive_clean", "clean"].includes(state.archiveAction) ? state.archiveAction : "archive");
     return state.archiveAction;
+  }
+
+  function currentScope() {
+    const el = $('input[name="arc-scope"]:checked');
+    state.archiveScope = el ? el.value : (state.archiveScope || "inter");
+    return state.archiveScope;
   }
 
   function archivePlanPayload(extraDrafts) {
     const action = currentArchiveAction();
-    const inter = $("#f-arc-inter");
-    const draftsCb = $("#f-arc-drafts");
-    const intermediatesOnly = action === "clean" && !!(inter && inter.checked);
-    const includeDrafts = action !== "archive" && !intermediatesOnly
-      && !!(draftsCb && draftsCb.checked);
+    // 三档优先级：all（全部产物）> drafts（中间+草稿）> inter（只中间）。
+    // 纯归档（archive）不清理任何产物；归档并清理（archive_clean）固定全量；
+    // 清理范围三档只对「彻底清理」有意义。
+    const scope = currentScope();
+    const intermediatesOnly = action === "clean" ? scope !== "all" : false;
+    const includeDrafts = action === "archive_clean" ? true
+      : (action === "clean" ? scope !== "inter" : false);
     return {
       action: action,
       draft: state.archiveDraft,
@@ -1213,16 +1405,11 @@
         renderArchive();
         const area = $("#plan-area");
         if (area) area.innerHTML = `<p class="hint">动作已切换，请重新生成计划。</p>`;
-      } else if (t.id === "f-arc-drafts") {
-        state.archiveIncludeDrafts = t.checked;
-        if (t.checked) {
-          const inter = $("#f-arc-inter");
-          if (inter) inter.checked = false;
-        }
-      } else if (t.id === "f-arc-inter" && t.checked) {
-        const draftsCb = $("#f-arc-drafts");
-        if (draftsCb) draftsCb.checked = false;
-        state.archiveIncludeDrafts = false;
+      } else if (t.name === "arc-scope") {
+        state.archiveScope = t.value;
+        state.lastPlan = null;
+        const area = $("#plan-area");
+        if (area) area.innerHTML = `<p class="hint">清理范围已变更，请重新生成计划。</p>`;
       }
     });
     // 清单筛选（委托，重渲染后仍有效）
@@ -1287,7 +1474,7 @@
             text: includeDrafts
               ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行；依赖草稿的中间目录若草稿删除失败会被跳过。"
               : action === "archive_clean"
-                ? "先归档成品并校验，成功后才清中间产物；归档失败时整单跳过清理，成品 / 草稿 / 中间文件原位保留。"
+                ? "先清中间产物，再归档成品（封面不卡归档，只认 mp4+progress）；失败任务残留与草稿一并清理，有完整成品但归档冲突的版本会保留。"
                 : action === "clean"
                   ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
                   : "只移动并校验成品包，草稿与中间产物保持原位。",
@@ -1467,18 +1654,20 @@
           renderHistoryPage();
           return;
         }
-        // 普通清理保留草稿；连草稿清理是独立的危险入口。
+        // 普通清理保留草稿；连草稿清理是独立的危险入口。jobId 非空 = 只清该子任务。
         const cleanRun = e.target.closest("[data-clean-run],[data-clean-drafts]");
         if (cleanRun) {
           e.stopPropagation();
           const includeDrafts = !!cleanRun.dataset.cleanDrafts;
           const rid = includeDrafts ? cleanRun.dataset.cleanDrafts : cleanRun.dataset.cleanRun;
+          const jobId = cleanRun.dataset.job || "";
+          const target = jobId ? `子任务：${jobId}\n主任务：${rid}` : `运行记录：${rid}`;
           const res = await window.Dialog.confirm({
             title: includeDrafts ? "连同剪映草稿清理" : "清理任务残留",
             subtitle: includeDrafts ? "危险：草稿删除后不可恢复" : "只删控制台日志与可安全删除的中间文件",
             text: includeDrafts
-              ? `运行记录：${rid}\n只删除 cleanup_manifest 明确归属于当前任务的草稿，以及可安全删除的日志/中间文件。\n错误归属、活动任务、共享引用或路径异常都会阻断；旧任务不会按草稿名猜删。成品和断点状态仍保留。`
-              : `运行记录：${rid}\n将删除 Console 日志与可安全删除的中间文件。\n会保留：成品、全部剪映草稿、断点状态及 pipeline/_work_* 中间目录。`,
+              ? `${target}\n只删除 cleanup_manifest 明确归属于${jobId ? "该子任务" : "当前任务"}的草稿，以及可安全删除的日志/中间文件。\n错误归属、活动任务、共享引用或路径异常都会阻断；旧任务不会按草稿名猜删。成品和断点状态仍保留。`
+              : `${target}\n将删除 Console 日志与可安全删除的中间文件。\n会保留：成品、全部剪映草稿、断点状态及 pipeline/_work_* 中间目录。`,
             confirmText: includeDrafts ? "删除草稿与残留" : "清理",
             tone: "danger"
           });
@@ -1487,7 +1676,7 @@
           try {
             cleanRun.disabled = true;
             cleanRun.textContent = includeDrafts ? "删除中…" : "清理中…";
-            const out = await API.cleanRun(rid, includeDrafts);
+            const out = await API.cleanRun(rid, includeDrafts, jobId);
             const mb = (out.freed || 0) / 1024 / 1024;
             const issues = (out.blocked || []).concat(out.failed || []);
             let msg = out.removed && out.removed.length
@@ -1517,6 +1706,85 @@
             toast(err.message, "err");
             cleanRun.disabled = false;
             cleanRun.textContent = btnLabel;
+          }
+          return;
+        }
+        // 删除归档/清理执行记录（audit.jsonl 的 execute 行）
+        const rerunMop = e.target.closest("[data-rerun-manual-op]");
+        if (rerunMop) {
+          e.stopPropagation();
+          const id = rerunMop.dataset.rerunManualOp;
+          const rec = (state.manualHistory || []).find(function (x) { return x.id === id; });
+          if (!rec) { toast("未找到该记录，请刷新历史", "err"); return; }
+          const drafts = rec.drafts || (rec.draft ? [rec.draft] : []);
+          const payload = {
+            action: rec.action,
+            draft: drafts[0] || "",
+            drafts: drafts,
+            intermediates_only: !!rec.intermediates_only,
+            include_drafts: !!rec.include_drafts,
+            extra_drafts: rec.extra_drafts || []
+          };
+          rerunMop.disabled = true;
+          try {
+            const plan = await API.plan(payload);
+            const action = plan.action || rec.action;
+            const includeDrafts = !!plan.include_drafts;
+            const actName = { archive: "纯归档", archive_clean: "归档并清理", clean: "彻底清理" }[action] || action;
+            const conf = await window.Dialog.confirm({
+              title: includeDrafts ? "确认连同剪映草稿删除" : "确认重新执行",
+              subtitle: "按上次相同参数重新执行（将改动磁盘）",
+              text: includeDrafts
+                ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行。"
+                : action === "archive_clean"
+                  ? "先清中间产物，再归档成品（封面不卡归档），最后清失败任务残留与草稿。"
+                  : action === "clean"
+                    ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
+                    : "只移动并校验成品包，草稿与中间产物保持原位。",
+              details: [
+                drafts.length > 1 ? "草稿：批量 " + drafts.length + " 部" : "草稿：" + (drafts[0] || "-"),
+                "动作：" + actName,
+                "连同剪映草稿删除：" + (includeDrafts ? "是" : "否")
+              ],
+              tone: "danger",
+              confirmText: "真实执行"
+            });
+            if (!conf.ok) return;
+            const res = await API.execute({ token: plan.token });
+            await loadHistory();
+            toast(res.exit_code === 0 ? "重新执行成功，已生成新记录"
+              : "重新执行失败（退出码 " + res.exit_code + "），可在新记录里查看失败原因",
+              res.exit_code === 0 ? "ok" : "err");
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            rerunMop.disabled = false;
+          }
+          return;
+        }
+        const delMop = e.target.closest("[data-del-manual-op]");
+        if (delMop) {
+          e.stopPropagation();
+          const id = delMop.dataset.delManualOp;
+          const all = id === "__all__";
+          const res = await window.Dialog.confirm({
+            title: all ? "清空归档 / 清理记录" : "删除这条记录",
+            subtitle: "只删除 audit.jsonl 里的执行记录",
+            text: all
+              ? "将删除全部归档 / 清理执行记录。\n已导出的成品、草稿与日志文件都不会改动。"
+              : "删除后该记录不再显示。\n已导出的成品、草稿与日志文件都不会改动。",
+            confirmText: all ? "清空" : "删除",
+            danger: true
+          });
+          if (!res.ok) return;
+          try {
+            delMop.disabled = true;
+            const out = await API.deleteManualOps(all ? [] : [id], all);
+            toast(`已删除 ${out.deleted || 0} 条记录`, "ok");
+            await loadHistory();
+          } catch (err) {
+            toast(err.message, "err");
+            delMop.disabled = false;
           }
           return;
         }
@@ -1664,6 +1932,12 @@
           const box = $("#history-detail");
           if (box) {
             box.innerHTML = View.historyDetail(state.detail);
+            // 从批次子任务行进入时，直接展开对应的子任务详情
+            const childId = tr.dataset.child;
+            if (childId) {
+              const fold = box.querySelector(`[data-batch-child="${childId}"]`);
+              if (fold) fold.open = true;
+            }
             box.scrollIntoView({ behavior: "smooth", block: "start" });
           }
         } catch (err) {
@@ -1745,6 +2019,7 @@
   async function boot() {
     initTheme();
     bindNav();
+    bindUiAdmission();
     bindRunPage();
     bindArchivePage();
     // 环境页点了「完整检查」后，把任务页引导条也同步更新（用最新完整检查 summary 替换 boot 时的快速盘点）

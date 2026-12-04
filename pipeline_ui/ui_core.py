@@ -1184,6 +1184,58 @@ def _ensure_window_placement(win):
         dprint(f'  [窗口放置] 校验/移动失败: {e}')   # 失败才保留 dprint
 
 
+def ensure_window_geometry(win, strict=False):
+    """标准化剪映窗口几何：最大化 + 客户区尺寸与 calibration 对齐。
+
+    calibration 里所有坐标（main_ymid / eye / ymid…）都是**绝对像素**，
+    窗口客户区一旦不是录制时的尺寸，整条链路就会错位。这里在每次窗口
+    绑定时强制最大化并核对尺寸：
+      - strict=False：只自动修复 + 告警（运行期每次绑定窗口用）
+      - strict=True ：尺寸仍不符则中止（初检用，避免带错坐标跑完整条链路）
+    返回 (ok, message)。
+    """
+    try:
+        import ctypes
+        from ctypes import wintypes
+        import ui_calibration
+    except Exception as e:
+        return True, f'窗口几何校验跳过（依赖不可用: {e}）'
+    calib = ui_calibration.load_calibration(win)
+    if not calib:
+        return True, '窗口几何校验跳过（无匹配 calibration，由初检负责阻断）'
+    want = (calib.get('env') or {}).get('fullscreen_rect')
+    tol = int((calib.get('env') or {}).get('rect_tolerance') or 5)
+    if not want or len(want) != 4:
+        return True, '窗口几何校验跳过（calibration 未记录 fullscreen_rect）'
+    ww, wh = want[2] - want[0], want[3] - want[1]
+    try:
+        hwnd = win.NativeWindowHandle
+        user32 = ctypes.windll.user32
+        SW_MAXIMIZE = 3
+        if not user32.IsZoomed(hwnd):
+            user32.ShowWindow(hwnd, SW_MAXIMIZE)
+            time.sleep(0.4)
+
+        class _RECT(ctypes.Structure):
+            _fields_ = [('left', wintypes.LONG), ('top', wintypes.LONG),
+                        ('right', wintypes.LONG), ('bottom', wintypes.LONG)]
+        rc = _RECT()
+        user32.GetClientRect(hwnd, ctypes.byref(rc))
+        cw, ch = rc.right - rc.left, rc.bottom - rc.top
+    except Exception as e:
+        return True, f'窗口几何校验跳过（Win32 调用失败: {e}）'
+    if abs(cw - ww) <= tol and abs(ch - wh) <= tol:
+        ddebug(f'  [窗口几何] 客户区 {cw}x{ch} 与校准一致')
+        return True, f'窗口 {cw}x{ch} 与校准一致'
+    msg = (f'窗口尺寸与校准不符：实际客户区 {cw}x{ch}，期望 {ww}x{wh}'
+           f'（容差 {tol}px）；请把剪映窗口最大化后重试，'
+           f'或环境确实变了则重跑准入校准')
+    dprint(f'  [窗口几何] ⚠️ {msg}')
+    if strict:
+        return False, msg
+    return False, msg
+
+
 def _activate_and_classify(win, known_cls=None, activate=True):
     _t_act = _t_page = None
     if activate:
@@ -1192,6 +1244,10 @@ def _activate_and_classify(win, known_cls=None, activate=True):
         _t_act = time.time()
         jpd.activate_window(win, log=dprint)
         _ensure_window_placement(win)
+        try:
+            ensure_window_geometry(win)   # 自动最大化；不符只告警，初检会严格阻断
+        except Exception as _ge:
+            dprint(f'  [窗口几何] 校验异常（忽略）: {_ge}')
         _nvtrace('activate', _t_act, f'hwnd={getattr(win, "NativeWindowHandle", 0)}')
 
     # 判页统一走 jy_page_detect（Description 特征优先，类名仅兜底提示）
@@ -1722,6 +1778,34 @@ def _read_playhead_timecode(win):
     return cand[0][1], cand[0][2], ''
 
 
+def _verify_home_timecode(win, retries=2):
+    """读时间码验证 Home 是否生效（分层早停 + 严格校验，不拼接多次结果）。
+
+    2026-12-01 实测：OCR 偶尔读到首页文案/噪声而非时间码（窗口切页瞬态或
+    弹层覆盖），单次"未识别"就按不确定=不通过中止整条 pipeline 过于脆弱。
+
+    判定三态：
+      • 'zero'    —— 读到全零时间码（≥6 位全 0）→ Home 确认，立即返回。
+      • 'nonzero' —— 读到合法但非零时间码 → Home 未生效，**硬失败，不重试**
+                     （它不会自己变回零，重试只会放大噪声，参考 246078 教训）。
+      • 'uncertain' —— 没匹配到任何时间码（OCR 噪声/首页文案）→ 重试 retries 次，
+                       每次间隔 0.4s；耗尽仍无匹配才返回，交由调用方用白描边
+                       证据降级判定。
+    返回 (kind, info)。
+    """
+    last_info = ''
+    for attempt in range(retries + 1):
+        tc_text, tc_digits, tc_err = _read_playhead_timecode(win)
+        if tc_digits and len(tc_digits) >= 6:
+            if set(tc_digits) == {'0'}:
+                return 'zero', tc_text or tc_digits
+            return 'nonzero', tc_text or tc_digits
+        last_info = tc_err or tc_text or '未识别到时间码'
+        if attempt < retries:
+            time.sleep(0.4)
+    return 'uncertain', last_info
+
+
 def _main_outline_segments(win, ymid, half_h=40):
     """数主轨片段的白描边 → (段数, 竖线 x 列表, 失败原因)。
 
@@ -1758,21 +1842,159 @@ def _main_outline_segments(win, ymid, half_h=40):
     return max(0, len(lines) - 1), xs, ''
 
 
-def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None):
+def _outline_covers_view(win, line_xs):
+    """白描边线是否铺满可视时间线宽度（缩放漏数兜底的判据之一）。
+
+    返回 (是否铺满, 说明)。口径与 _main_outline_segments 一致：
+    截图区 x ∈ [tr0 + 0.075*ww, tr2 - 4]。Ctrl+A 生效会让描边覆盖整轨；
+    若只选中开头几段，白线只会聚在左端，跨度比例明显偏低。
+
+    ⚠️ 此函数已**降级为辅助日志**，不再作为放行判据使用。2026-12-01 两次
+    失败（b514c-j01/j02）显示：整轨短于可视区时白线只到 74%，被判成
+    "未铺满"，实则完整全选。新判据见 _borders_hug_content。
     """
-    Home 回时间线首 → Ctrl+A 全选主轨片段，并用可验证的取证判定选中是否成立。
-    高频操作（识别字幕/分离音频/导出前都要用），统一封装。
-    用 pyautogui 物理按键（剪映时间线只认真实输入焦点，SendKeys 对 Home 不可靠）。
+    try:
+        tr = _find_timeline_rect(win)
+        if not tr:
+            return False, '取不到时间线矩形'
+        _wl, _wt, ww, _wh = get_window_rect(win)
+        x0 = int(tr[0]) + int(0.075 * ww)
+        x1 = int(tr[2]) - 4
+        view_w = x1 - x0
+        if view_w <= 0 or len(line_xs) < 2:
+            return False, f'可视区异常 view_w={view_w} 或白线不足'
+        lo, hi = min(line_xs), max(line_xs)
+        ratio = (hi - lo) / view_w
+        ok = ratio >= 0.80
+        return ok, f'白线跨度 {hi - lo}/{view_w}={ratio:.0%}'
+    except Exception as e:
+        return False, f'判定异常 {type(e).__name__}: {e}'
 
-    ⚠️ 不点片段：点片段只会选中被点的那一段，Home/Ctrl+A 一旦被丢弃就停在那儿
-    （2026-11-15 用户两次实测 + 截图：只选中第 01 集）。分离音频前置的正确序列
-    就是 Home + Ctrl+A；键盘焦点问题由 ensure_keyboard_focus 负责，不在这步用点击绕过。
 
-    判据（两条都成立才算选中）：
-      1) Home 后播放器时间码回到 00:00:00（OCR 播放器控制条最左侧时间码）；
-      2) 主轨白描边竖线数 = 选中段数 + 1 → 段数 == expect_segments（未给则要求 ≥2）。
-    不再用条带像素差（200/480 没有区分力，163511 的"选中取证"是假阳性）。
-    返回 True/False 供调用方判断。
+def _main_track_content_bounds(win, ymid, half_h=40):
+    """测主轨条带里"有素材"的左右端点（未选中态截图，Ctrl+A 之前调用）。
+
+    思路：未选中时轨道底是均匀深灰（实测极差=4、亮度中位数 50.3），素材缩略图
+    既有色彩离散（极差 >40）也更亮（80~190）。按列判「极差 ≥24 或 亮度中位数
+    ≥65」= 有素材，再按 ≤24px 间隙聚成区段，取**最右且宽 ≥40px** 的区段。
+    返回 (cx0, cx1, 说明)，cx0/cx1 是绝对屏幕坐标（px）。退化时返回
+    (None, None, 原因)。
+
+    设计约束：
+      - 必须在 Ctrl+A **之前**截屏（选中后轨道底变高亮条，离散度基准漂移）；
+      - 与 _main_outline_segments 用**同一条带坐标**（x0 = tr0+0.075*ww，
+        x1 = tr2-4，ymid±half_h），避免两套口径对不齐；
+      - **cx0 不可信**：x0 落在轨道头图标列（锁定/眼睛图标在深底上极差同样很高），
+        实测 cx0 恒偏左 ~49px。调用方只应使用 cx1；
+      - 取"最右可信段"而不是"最长段"：暗场缩略图列会把素材切成多段，
+        实测最长段会停在素材中间（1482），而最右可信段才是真实右端（1970）；
+      - 条带最右缘重绘假命中只有 5 列宽，被 ≥40px 门槛滤掉（它会把右端拉到 2536）。
+    """
+    import numpy as np
+    tr = _find_timeline_rect(win)
+    if not tr:
+        return None, None, '取不到时间线矩形'
+    _wl, _wt, ww, _wh = get_window_rect(win)
+    y0, y1 = int(ymid) - int(half_h), int(ymid) + int(half_h) + 1
+    x0 = int(tr[0]) + int(0.075 * ww)
+    x1 = int(tr[2]) - 4
+    time.sleep(0.2)   # 窗口刚最大化/切换草稿后 QML 可能仍在重绘，等一拍再截
+    try:
+        img = np.array(capture_region(x0, y0, max(1, x1 - x0), max(1, y1 - y0)))
+    except Exception as e:
+        return None, None, f'条带截图失败 {type(e).__name__}: {e}'
+    if img.ndim != 3 or img.shape[2] < 3:
+        return None, None, f'条带截图通道异常 shape={tuple(img.shape)}'
+    band = img[:, :, :3].astype(int)
+    # 列判据 = 「色彩离散」或「够亮」：
+    #   空轨道底实测 极差=4、亮度中位数≈50.3；素材列极差普遍 >40、亮度 80~190；
+    #   但暗场缩略图列可能出现极差 <24（会被误判成空隙）→ 用亮度兜住。
+    col_range = band.max(axis=(0, 2)) - band.min(axis=(0, 2))   # [width]
+    col_lum = np.median(band.mean(axis=2), axis=0)              # [width]
+    hits = (col_range >= 24) | (col_lum >= 65)
+    cols = [x for x in range(band.shape[1]) if hits[x]]
+    if not cols:
+        return None, None, '无素材列（极差<24 且亮度<65）'
+    # 区段合并：允许 ≤24px 间隙（一个缩略图宽度），把内部暗帧/白描边切断的段接回来。
+    runs = []
+    start = prev = cols[0]
+    for x in cols[1:]:
+        if x - prev <= 24:
+            prev = x
+            continue
+        runs.append((start, prev))
+        start = prev = x
+    runs.append((start, prev))
+    # 取**最靠右**且宽度 ≥40px 的区段：素材本体在最右；条带最右缘重绘假命中
+    # （实测 5 列、极差 60、宽 <40）会被宽度门槛滤掉。
+    solid = [r for r in runs if r[1] - r[0] >= 40]
+    if not solid:
+        return None, None, f'无可信素材段（区段 {runs}）'
+    cx0_rel, cx1_rel = solid[-1]
+    cx0 = x0 + cx0_rel
+    cx1 = x0 + cx1_rel
+    return cx0, cx1, (f'内容 x=[{cx0},{cx1}] 宽 {cx1 - cx0}px '
+                      f'（段 {runs}，取最右可信段）')
+
+
+def _borders_hug_content(line_xs, bounds, right_tol=16):
+    """判断白描边右端点是否贴住主轨素材右端。
+
+    line_xs 是 Ctrl+A 后 _main_outline_segments 返回的竖线 x 列表；
+    bounds = (cx0, cx1, _why) 是 Ctrl+A 前 _main_track_content_bounds 返回的
+    主轨素材端点（绝对 px）。返回 (ok, detail)。
+
+    **只看右端**：cx1 - max(line_xs) ≤ right_tol。
+    左端不参与判定 —— 2026-12-01 在 60 集真实草稿上实测，x0（= tr0+0.075*ww）
+    落在轨道头图标列，列极差同样很高，被误测成"素材左端 205"，而真实素材从 254
+    开始，左差恒为 +49px。左端既不可靠也不必要：Ctrl+A 只会"全选/不选"，
+    部分选中一定体现在右端（只选前几段 → 右差几百上千 px）。
+
+    允许 dR 为负（选中描边比素材略外扩 1-2px 是正常的）。
+    """
+    if not line_xs:
+        return False, '无白描边线'
+    if bounds is None or bounds[0] is None or bounds[1] is None:
+        return False, '内容端点不可用（无 bounds）'
+    cx0, cx1, _why = bounds
+    hi = max(line_xs)
+    dR = cx1 - hi
+    ok = dR <= right_tol
+    return ok, (f'白线右端 {hi} vs 内容右端 {cx1} → 右差 {dR:+d}px (tol={right_tol})'
+                f'；左端 {min(line_xs)}（仅日志，轨道头图标列不可信）')
+
+
+def _read_draft_main_segments():
+    """延迟读当前草稿主轨视频段数（缩放漏数兜底用）。读不到/异常返回 None。
+
+    复用 ui_vocal_separate._draft_video_segment_count（取 segments 最多的 video
+    轨 = 主轨），不在这里重写草稿解析，避免双份口径。函数体内延迟 import 规避
+    ui_core ↔ ui_vocal_separate 的循环依赖。
+    """
+    try:
+        from ui_vocal_separate import _draft_video_segment_count
+        n = _draft_video_segment_count()
+        return int(n) if n else None
+    except Exception:
+        return None
+
+
+def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None):
+    """Home 回时间线首 → Ctrl+A 全选主轨片段，并用分层取证判定选中是否成立。
+
+    判据分三档（2026-12-01 重写，替代旧的"数白线段数 + 视宽 80%"）：
+      exp == 1 → 不数段数（单段缩略图白内容会虚增白线），改用"白描边右端是否贴住
+                 主轨素材右端"判定；
+      exp ≥ 2  → 事后 JSON 对账才是唯一真相（分离后 audio 段数 == 主轨段数），
+                 事前只留"有描边 + 右端对齐" + 时间码归零两道廉价闸门；
+      exp=None → 再读一次草稿；仍 None **中止，不放行**（不确定=不通过）。
+
+    任何档位下，素材右端（_main_track_content_bounds 的 cx1）都作为**主判据**；
+    左端不可用（轨道头图标列会被误判成素材），只做日志输出。视宽 80% 判据
+    （_outline_covers_view）同样降级为日志，不再放行。
+
+    不变的安全屏障：最大化窗口断言 + 键盘焦点守卫前后 rect 不变 + Home 后
+    播放器时间码归零。
     """
     import pyautogui
     pyautogui.FAILSAFE = False
@@ -1807,6 +2029,9 @@ def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None)
     if not focus_ok:
         dprint("  ⚠️ 键盘焦点守卫未通过（Home/Ctrl+A 可能被丢弃），仍按键，交给下面取证判定")
 
+    # ===== Ctrl+A 前：测主轨素材端点（未选中态，缩略图正常） =====
+    bounds = _main_track_content_bounds(win, ymid)
+
     op_mark('按键', 'Home（回时间线首）')
     pyautogui.press('home')
     time.sleep(0.3)
@@ -1814,27 +2039,101 @@ def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None)
     pyautogui.hotkey('ctrl', 'a')
     time.sleep(settle)
 
-    tc_text, tc_digits, tc_err = _read_playhead_timecode(win)
-    tc_ok = bool(tc_digits) and len(tc_digits) >= 6 and set(tc_digits) == {'0'}
     segs, line_xs, seg_err = _main_outline_segments(win, ymid)
+    tc_kind, tc_info = _verify_home_timecode(win, retries=2)
+    tc_text = tc_info if isinstance(tc_info, str) and tc_info else None
+
+    # 时间码判定（含 OCR 不确定时的降级）：
+    #   zero     → 通过；
+    #   nonzero  → 硬失败（Home 真没生效，不重试不降级）；
+    #   uncertain→ 时间码读不到（首页文案/噪声），用白描边最左线是否贴轨道头
+    #              交叉验证"时间线在起点"。贴 → 降级放行并显式打 ⚠️；不贴 → 中止。
+    if tc_kind == 'zero':
+        tc_ok, tc_why = True, '00:00:00 通过'
+    elif tc_kind == 'nonzero':
+        tc_ok, tc_why = False, f'Home 未生效，读到非零时间码 {tc_info}'
+    else:
+        tr = _find_timeline_rect(win)
+        x0 = (int(tr[0]) + int(0.075 * get_window_rect(win)[2])) if tr else None
+        left_at_start = bool(line_xs) and x0 is not None and (min(line_xs) - x0) <= 60
+        if left_at_start:
+            tc_ok, tc_why = (True, f'时间码不确定（{tc_info}），降级放行：'
+                                   f'最左白线 x={min(line_xs)} 贴轨道头 x0={x0}')
+        else:
+            tc_ok, tc_why = (False, f'时间码不确定且最左白线未贴轨道头 '
+                                   f'（{tc_info}）→ 中止（不确定=不通过）')
+
+    # ===== 分档判据 =====
+    draft_n = _read_draft_main_segments()  # 读 draft 真实段数，所有档共用
     if expect_segments is None:
-        seg_ok = segs is not None and segs >= 2
-        expect_txt = '≥2'
+        dprint("  ⚠️ expect_segments=None：再读一次草稿主轨段数")
+        if draft_n is None:
+            dprint("  ❌ expect_segments=None 且草稿读不到主轨段数，中止不放行（不确定=不通过）")
+            seg_ok, seg_why = False, 'exp=None 且 draft 段数 None'
+        else:
+            exp = int(draft_n)
+            dprint(f"  ℹ️ 用 draft 主轨段数补全 expect_segments={exp}")
+            expect_segments = exp
+            seg_ok, seg_why = _grade_borders(segs, line_xs, exp, bounds, draft_n, win)
     else:
         exp = int(expect_segments)
-        # 只允许「多」不允许「少」：缩略图里的白色内容会被数成描边线；单集实测
-        # 1 段可出现 5 条线（被计为 4 段），固定上限仍会误杀完整全选。
-        seg_ok = segs is not None and segs >= exp
-        expect_txt = f'≥{exp}（缩略图白线只多不少，不设段数上限）'
+        seg_ok, seg_why = _grade_borders(segs, line_xs, exp, bounds, draft_n, win)
+
     ok = tc_ok and seg_ok
-    tc_why = '00:00:00 通过' if tc_ok else ('未通过: ' + (tc_err or tc_text or '非零'))
-    seg_why = f'期望 {expect_txt}' + ('' if seg_ok else '，未通过') + (f'，{seg_err}' if seg_err else '')
-    if seg_ok and expect_segments is not None and segs != int(expect_segments):
-        seg_why += f'（多出 {segs - int(expect_segments)} 条，疑似缩略图白色内容，按全选通过）'
+    bounds_why = bounds[2] if bounds else 'bounds=None'
+    cover_ok, cover_detail = _outline_covers_view(win, line_xs) if len(line_xs) >= 2 else (False, '白线不足')
     dprint(f"  {'✅' if ok else '⚠️'} 选中取证: 时间码={tc_text or '未读到'}（{tc_why}）；"
-           f"主轨白描边 {len(line_xs)} 条 x={line_xs} → {segs} 段（{seg_why}）；"
+           f"主轨白描边 {len(line_xs)} 条 → {segs} 段；"
+           f"内容端点 {bounds_why}；"
+           f"覆盖视图 {cover_ok} {cover_detail}；"
+           f"分段判据={seg_why}；"
            f"键盘焦点={focus_ok}")
     return ok
+
+
+def _grade_borders(segs, line_xs, exp, bounds, draft_n, win):
+    """按 expect_segments 分档判定白描边是否合格。返回 (ok, 理由字符串)。
+
+    三档策略（详见 select_main_track docstring）：
+      exp == 1 → 右端对齐（单段时数量不可信）
+      exp >= 2 → 右端对齐 + segs>=2（事后 JSON 对账才是真相）
+      bounds is None → 仅降级到 segs 数量（不看视宽 80%），并标注降级
+
+    为什么不算左端：实测轨道头图标列会被 _main_track_content_bounds 当成素材，
+    左端恒偏左 ~49px，作为判据会误杀完整全选。
+    """
+    # 端点对齐：所有档位下都是主判据（若 bounds 可用）
+    hug_ok, hug_detail = _borders_hug_content(line_xs, bounds)
+    if exp == 1:
+        # 单段：不数 segs（缩略图白内容会虚增），右端对齐是唯一主判据
+        if bounds is None:
+            return False, (f'exp=1 但内容端点不可用 → 不放行（单段无可用像素判据）')
+        return hug_ok, (f'exp=1 右端对齐 {"通过" if hug_ok else "未通过"} '
+                       f'({hug_detail})')
+    # exp >= 2
+    min_segs = 2
+    if segs is None or segs < min_segs or len(line_xs) < 2:
+        return False, f'exp={exp} segs={segs}<{min_segs} → 无有效描边'
+    # 右端对齐作为主判据
+    if bounds is not None:
+        if hug_ok:
+            # 右端对齐通过，合并比保险（防伪通过：内容端误测得窄 + 白线又少）
+            ratio = exp / segs
+            if ratio > 3.0:
+                return False, (f'exp={exp} segs={segs} 合并比 {ratio:.2f}>3.0 → '
+                               f'疑似内容端测窄或白描边过少，不放行')
+            draft_ok = draft_n is not None and draft_n == exp
+            extra = '' if draft_ok else f'（draft 段数 {draft_n} != {exp}）'
+            return True, (f'exp={exp} segs={segs} 右端对齐通过 ({hug_detail}) '
+                          f'合并比 {ratio:.2f}{extra}')
+        return False, f'exp={exp} 右端对齐未通过 ({hug_detail})'
+    # bounds is None → 降级：只看 segs≥min_segs + draft 对得上
+    draft_ok = draft_n is not None and draft_n == exp
+    if draft_ok:
+        return True, (f'exp={exp} bounds=None 降级 → segs={segs}≥{min_segs} '
+                      f'+ draft={draft_n}=={exp}')
+    return False, (f'exp={exp} bounds=None 降级 → segs={segs}≥{min_segs} '
+                   f'但 draft={draft_n}!={exp}，不放行')
 
 
 # ================= 截图 =================

@@ -1,6 +1,6 @@
 ---
 name: drama-cover-builder
-description: 中文短剧封面全链路——生成 T/N 标题候选池（24 条）、七维评分与分组选题，按各组标题生成横/竖封面、抽帧及写入草稿。用于短剧封面、做封面、生成短剧标题、抽帧、合成封面；不用于非短剧海报、剧本分镜、日历选题或单独图片精修。默认停在标题门禁，不自动出图。
+description: 中文短剧多赛道封面全链路——按简介判定家庭伦理、赶海、狩猎赶山、末世囤货、高武系统御兽或隐藏身份赛道，用差异化钩子生成24条标题、七维评分和逐标题独立风格图片提示词，再生成去同质化横竖封面。用于短剧封面、做封面、生成短剧标题；不用于通用海报或剧本。默认停在标题门禁。
 ---
 
 # Drama Cover Builder（短剧封面流水线）
@@ -12,19 +12,21 @@ description: 中文短剧封面全链路——生成 T/N 标题候选池（24 �
 | 文件 | 内容 | 何时必读 |
 | --- | --- | --- |
 | `references/handoff-contract.md` | 任务目录、`job.json` 字段、状态机、标题与封面映射、参考图选择规则 | 建目录、读写 `job.json`、跨宿主交接时**必读** |
-| `references/title-spec.md` | 标题生成唯一执行标准（方案层、版本层、版4 机制族、素材白名单/黑名单、钩子手法、递进链、打脸四式、质检清单） | 生成或修改任何标题时**必读** |
+| `references/track-spec.md` | 六赛道判定、72 钩子的 `opening/escalation/closing` 角色、四类因果组合、覆盖规则与各赛道递进链 | 生成或修改任何标题前**先读**；Stage 2 赛道视觉纠错时复读 |
+| `references/title-spec.md` | 标题生成唯一执行标准（分层有效爆点、伪爆点识别、前 15 字语义去重、T/N 结构、七维呈现与门禁） | 赛道判定后、生成或修改任何标题时**必读** |
 | `references/cover-spec.md` | 出图硬约束（无文字/无武器/无儿童/无血腥）、三版构图、尺寸、质检门禁 | 进入 Stage 2 时**必读** |
 | `references/runbook-cover-8p.md` | 多账号组封面的 12 步执行手册、即梦精修、裁切与交付检查 | Stage 2 执行与成品复核时**必读** |
-| `references/prompt-spec.md` | 出图提示词五段结构（身份锚点→构图→画面元素→硬约束→尺寸）、元素提取规则、落盘格式 | 生成 Stage 2 提示词时**必读** |
+| `references/prompt-spec.md` | 逐标题视觉拆解卡与六段提示词，落实视角、景别、机位、几何、焦距、配色、光线和材质 | 生成 Stage 2 提示词时**必读** |
+| `references/visual-style-spec.md` | 12 轴视觉风格卡、六赛道风格路线、跨封面差异阈值、同标题 A/B 与缩略图盲检 | 每组写提示词前**必读**；成图去同质化验收时复读 |
 | `references/channels.md` | 出图渠道矩阵（doubao-jimeng / volcano-ark / trae-host）、统一后处理、adapter 接口 | Stage 2 选渠道或接新渠道时必读 |
 | `references/scorecard.md` | 七维评分、硬门槛、矩阵推荐标注、落选稿去向 | 候选池出稿后、交付门禁前读取 |
-| `references/failure-cases.md` | 失败模式分类、真实翻车记录、已验证标题台账、规范升级触发条件 | 每部剧收尾时写入；季度复盘时通读 |
+| `references/failure-cases.md` | 失败分类、选择／淘汰、封面错配、真实投放反馈、弱钩子降级与规范升级 | 每部剧收尾时写入；季度复盘时通读 |
 | `references/platform-rules.md` | 审核红线、平台标题规格、烧字字数档位、压缩规则 | 进入 Stage 2 前、涉及平台标题或烧字时必读 |
-| `references/ab-testing.md` | 发布侧 A/B 设计（当前未启用，预留） | **默认不读**；用户明确要求发布对照实验时再读 |
+| `references/ab-testing.md` | 真实表现回收口径与发布侧单变量 A/B 设计 | 有真实曝光／点击／转化或用户要求对照实验时**必读**；普通比稿不读 |
 | `assets/compose_styles/pillow_styles.json` | Pillow 4 样式 × 2 尺寸族的视觉参数 | 只用 Stage 2b 兜底时读取/调参 |
 | `references/archive/v3-spec.md` | v3 历史规范，仅追溯用 | 不主动读取 |
 
-标题细则只在 `title-spec.md` 维护。本文件与 spec 冲突时，**以 spec 为准**；本文件只保留不可破纪律摘要。
+赛道判定与赛道钩子只在 `track-spec.md` 维护，标题格式与候选结构只在 `title-spec.md` 维护。本文件与两份 spec 冲突时，**以对应 spec 为准**；这里只保留不可破纪律摘要。
 
 ## 一、能力边界与任务路由
 
@@ -47,7 +49,7 @@ description: 中文短剧封面全链路——生成 T/N 标题候选池（24 �
 | 输入状态 | 必须采取的动作 | 禁止行为 |
 | --- | --- | --- |
 | 剧名 + 简介 + 剧集目录，且要求落盘 | 先走 Stage 0 建任务目录（Trae 侧 `job_manifest.create_job()`），再进 Stage 1 | 跳过目录与 `job.json` 直接开写 |
-| 只有简介 | 先出素材卡片 → 默认生成 T+N 24 条候选 → 停在门禁 | 自动进入 Stage 2/3 |
+| 只有简介 | 先出赛道判定卡与素材卡片 → 按主赛道钩子生成 T+N 24 条候选 → 停在门禁 | 未判赛道就写标题；自动进入 Stage 2/3 |
 | 简介 + 底图 | 同上；底图仅登记为身份锚点 | 直接把文字压在底图上交付 |
 | 只有视频 | 只抽帧，给 3 个候选帧 | 顺手生成标题或写草稿 |
 | 只有标题、无简介 | 追问「主角身份 / 关键道具或异能 / 最大冲突」三项 | 凭空补剧情、猜设定 |
@@ -70,7 +72,7 @@ description: 中文短剧封面全链路——生成 T/N 标题候选池（24 �
 Stage 0 的建目录入口已从脚本迁到 **Trae 侧库函数** `lib/job_manifest.py::create_job()`（没有 CLI 子命令；`scripts/drama_cover.py` 已移除 `prepare`）：
 
 ```powershell
-python -c "import sys; sys.path.insert(0,'lib'); import job_manifest as jm; jm.create_job(series_dir=r'<剧集根>\重生八零，打猎卖货养妻女')"
+python -c "import sys; sys.path.insert(0,'lib'); import job_manifest as jm; jm.create_job(series_dir=r'<剧集根>\<剧名>')"
 ```
 
 - 返回 `{job_dir, job_path, job, reference, synopsis, video}`；`job.json` 已存在时抛 `FileExistsError`，需要 `force=True` 重建（对应历史 `history` 事件仍记 `prepare`）。
@@ -98,15 +100,15 @@ python -c "import sys; sys.path.insert(0,'lib'); import job_manifest as jm; jm.c
 
 **Stage 1（标题候选池 + 分组门禁）**
 
-3. 用户回复“已建目录”后，读 `references/title-spec.md`，生成 T 策划层 `T1—T12` + N 投放层 `N1—N12` 共 24 条（`titles.count=24`）。N 层已合并原 B 账号差异层（心理学三维度＝N 标准 2/3/4），**不再另出 B1—B12，也不会出现 36 条**。把 `02_titles/prompt.txt`、`titles.json`、`titles.md` 三个文件**全文**输出给用户保存。**不需要输出 job.json**——`stage=titles_done` 由 Trae 侧 `record-titles` 登记。
+3. 用户回复“已建目录”后，先读 `references/track-spec.md` 并输出**赛道判定卡**（主赛道／辅助赛道／置信度／简介原句证据／核心反转动力／禁用错位），再读 `references/title-spec.md`，主钩子只从主赛道 8 个 `opening` 中选，生成 T 策划层 `T1—T12` + N 投放层 `N1—N12` 共 24 条（`titles.count=24`）；正常全池至少覆盖 8 种主钩子、同一 ID 最多 3 次。T 层副钩子只用四种因果组合，按版本控制有效爆点并剔除伪爆点，全池做前 15 字语义去重；`escalation/closing` 不硬做强开场，素材不足则减条不编造。`titles.json` 顶层写 `track_decision`，每条写 `track` 与赛道 `hook`；同批不得按六赛道平分。N 层已合并原 B 账号差异层，**不再另出 B1—B12，也不会出现 36 条**。把 `02_titles/prompt.txt`、`titles.json`、`titles.md` 三个文件**全文**输出给用户保存。**不需要输出 job.json**——`stage=titles_done` 由 Trae 侧 `record-titles` 登记。
    硬约束（候选容器唯一）：`titles.json` 的候选只能放进**同一个数组**——`{"items":[...]}`（现行）或 `{"titles":[...]}`（旧版）/裸数组。按 `T1—T12` → `N1—N12` 顺序排，**全部在 `items` 这一个数组里**；顶层只保留 `spec_version` 等元信息，**禁止另起第二个候选数组**（如 `placement`、`extra_titles`）各装一组——契约不承认，Trae 侧只会告警后按兼容兜底处理。
-   条目字段硬约束：`id`（编号）与 `text`（标题全文）是必填的**规范字段名**；`title_id` / `title` 仅是旧数据兼容名，禁止新写。其余字段（`chars`/`plan`/`version`/`hook`/`face_slap`/`source`/`scores`/`total`/`rec`/`std`/`slot`）可选、仅审计。**完整字段表以 `references/handoff-contract.md` §4「候选条目字段表」为准**；上面的人读表格（编号/方案×版本/标题全文/字数…）只是展示形式，不要据此改 JSON 键名。
+   条目字段硬约束：`id`（编号）与 `text`（标题全文）是必填的**规范字段名**；`title_id` / `title` 仅是旧数据兼容名，禁止新写。`track`/`hook`/`hook_role`/`beat_count`/`combo_type`/`opening_pattern`/`opening_15`/`source`/`scores` 在 title-spec-v4.7 新写必填；有副钩子时再写 `secondary_hook_role`/`combo_note`，无副钩子 `combo_type=null`。其余字段（`chars`/`plan`/`version`/`face_slap`/`total`/`rec`/`std`/`slot`）可选、仅审计；旧数据缺 v4.7 审计字段不阻断读取。**完整字段表以 `references/handoff-contract.md` §4「候选条目字段表」为准**；上面的人读表格（编号/方案×版本/标题全文/字数…）只是展示形式，不要据此改 JSON 键名。
 4. 停在门禁：用户用**分组选择表达式**回复（`title-spec.md` §9.6，如 `t1 t2 n1，t5 t9 n12` = 2 组）后，只输出 `02_titles/selection.json`（单组 `{"picks":["T9","T10","T7"],"selected_by":"user"}`；多组 `{"groups":[{"group":"A","picks":["T1","T2","N1"]},{"group":"B","picks":["T5","T9","N12"]}],"selected_by":"user"}`）让用户保存。**不再手写 job.json**——`titles.selected`（第一组）、`cover_map` 回填、`stage=titles_selected` 由 Trae 侧 `ingest`/`select` 生成；多组的 `titles.selected_groups` 待代码接入（契约 §4.1）。每组竖版标题默认取该组 3 条中**总分最高**的一条，同分取靠前的一条；若 `vertical_cover.title_id` 已被人工显式写入则优先保留。硬约束：`titles.gate` 只允许 `pending` / `done` 两值，`titles.selected` 必须是 3 个对象 `{slot,title_id,title}`——禁止自造枚举（如 `gate="selected"`）或字符串数组；已有违规形态由 Trae 侧 `validate --fix` 修复。
 
 **Stage 2（即梦出图）**
 
-5. 读 `references/cover-spec.md` 与 `references/prompt-spec.md`，按门禁结果为**每组各 4 张图**反推提示词：3 张横版分别使用该组选中的 3 条标题，竖版使用该组总分最高的一条；五段结构中构图由封面位决定（1 爆点仰拍 / 2 冷暖对比 / 3 守护挡身；竖版胸像逆光）。第二组必须使用第二组标题，不得复用第一组；只有跨组选中相同标题时才追加视觉加码。提示词写入 `03_prompts/prompts.json` 与 `prompts.md` 全文输出给用户保存（`channel` 按 `references/channels.md` 填写，`group` 按 A/B/C… 标记）。**不需要输出 job.json**——`prompts` 登记由 Trae 侧 `ingest` 从 prompts.json 重建。
-6. 调用即梦：每张上传 `01_input` 里的参考图作身份锚点 + 对应提示词，逐张生成；按 cover-spec §一 硬约束逐条自检（无文字/无武器/无血腥/无儿童/动物完整/竖版元素完整），不合格重做该张。
+5. 读 `references/visual-style-spec.md`、`cover-spec.md` 与 `prompt-spec.md`，按门禁结果为**每组各 4 张图**逐标题反推提示词。每条先写独立 `visual_thesis`、`title_elements` 和 12 轴 `style_card`；整组 4 张先过差异矩阵，再写六段全文。封面位只锁叙事功能，真实视角／景别／机位／几何／焦距／配色／光线／材质由风格卡决定。任意两张至少 4 轴不同且至少 2 个高影响轴不同；禁止共用段落或只换滤镜。同标题竖版／跨组 A/B 必须换视觉路线，不是只加光效或物件。提示词写入 `03_prompts/prompts.json` 与 `prompts.md` 全文输出给用户保存（`channel` 按 `references/channels.md` 填写，`group` 按 A/B/C… 标记）。**不需要输出 job.json**——`prompts` 登记由 Trae 侧 `ingest` 从 prompts.json 重建。
+6. 调用即梦：每张上传 `01_input` 里的参考图作身份锚点 + 该标题自己的提示词，逐张生成；按 cover-spec §一 硬约束逐条自检（标题赛道匹配／无文字武器儿童血腥／动物完整／竖版元素完整），再把同组缩略图打乱盲检风格；标题错配或同质化都重做对应槽位。
 7. **每组 4 张图**按组存入 `04_covers/`：A 组在根目录，B 组在 `b_group/`，更多组按契约账号目录扩展。**文件名可任意**（`cover_01_hit` / `封面图1` / `T2 封面` / `竖版` 都行，png/jpg/jpeg/webp）——Trae 侧 `ingest` 会按组、竖版宽高比与编号自动识别并改名到契约名。**不需要输出 job.json**——`cover_map` 登记与 hash 由 `ingest` 重建。**版本判定 job 优先、prompts 兜底**：先读 `job.json` 的 `titles.selected_groups` / `prompts.items` / `workflow.preset_profile`，job 没有或不完整才回落 `03_prompts/prompts.json` 的标题组；job 声明了 B 就一定会出第二版本，`b_group/` 有图但 job/prompts 都没有第二组时才是单版本。**某组缺 `presets_<组>` 只把该组标 blocked（写进 `video.outputs.<组>`），A 照常生成导出**，不静默降级、也不伪装成功。
 7.5. 若用户在发起任务时指定了**裁剪秒数 / 派生平台 / 只剪辑不导出**，再输出 `dispatch.json` 全文让用户存入 `cover_job/`（无需指定则不输出，缺省=不裁剪、不派生、先剪辑再导出）：
 
@@ -122,16 +124,17 @@ python -c "import sys; sys.path.insert(0,'lib'); import job_manifest as jm; jm.c
 
 唯一规则：**不在对话里手写 job.json**（它是 Trae 侧 CLI 的收口产物），也绝不编造 hash；只交内容产物，文件内容必须完整可复制，不给“略”。
 
-## 三、输入建模：素材卡片
+## 三、输入建模：赛道判定与素材卡片
 
-Stage 1 开始前，先从简介中抽出要素，**以卡片形式呈现给用户核对**。这是防编造的前置闸门，比事后拦截更省返工。
+Stage 1 开始后，先按 `track-spec.md` 输出**赛道判定卡**，再把简介要素抽成素材卡片，两者都呈现给用户核对。赛道判定决定后续钩子库；素材卡片是防编造闸门。只有简介原句证据，不能凭剧名或单个热词定赛道。
 
 | 栏位 | 内容 | 简介出处 |
 | --- | --- | --- |
-| 主角身份 | | 引用简介原句 |
-| 关键道具/异能 | | 引用简介原句 |
+| 主赛道／辅助赛道 | | 赛道判定卡 + 引用简介原句 |
+| 主角身份／家庭关系 | | 引用简介原句 |
+| 关键道具/异能/机制 | | 引用简介原句；没有则不补 |
 | 核心冲突 | | 引用简介原句 |
-| 地位/财富反转 | | 引用简介原句 |
+| 地位／关系／资源／实力变化 | | 引用简介原句；按主赛道选择，没有则不补 |
 | 禁区（简介未写） | 背叛方式、反派下场、亲人死因等 | — |
 
 缺失分级：
@@ -142,13 +145,14 @@ Stage 1 开始前，先从简介中抽出要素，**以卡片形式呈现给用�
 
 ## 四、Stage 1：标题生成
 
-读取 `references/title-spec.md`。三条不可破纪律（细则以 spec 为准）：
+先读 `references/track-spec.md`，再读 `references/title-spec.md`。四条不可破纪律：
 
-1. **素材边界**：简介没写的事件一律不存在；只允许在 spec §2.1 的五个白名单维度上放大。
-2. **形式契约**：T 层每条 60—80 字（版3 反问允许 55—70），N 层 32—40 字；全部全繁体、第三人称、无主角本名。
-3. **产出结构**：固定两层候选池——T 策划层 3 方案 × 4 版本 = 12 条（版1/2/3 叙事版 + 版4 机制版），N 投放层四标准 × 3 = 12 条（`N1—N12`，32—40 字，`title-spec.md §9`）。N 层已合并原 B 账号差异层（心理学三维度＝标准 2/3/4），`titles.count` 固定 24（只出 T 层时 12）。
+1. **赛道与角色门禁**：先输出主赛道、辅助赛道、置信度和简介证据，未完成 `track_decision` 不得写标题；主钩子只从本赛道 8 个 `opening` 中选，`escalation/closing` 不得硬做强开场。全池至少覆盖 8 种（素材不足则报缺口），不把六赛道混成一锅。
+2. **素材边界**：简介没写的事件一律不存在；只允许在 title-spec §2.1 的五个通用维度上按主赛道放大，不用赛道技法创造事实。
+3. **形式与有效密度**：T 层每条 60—80 字（版3 反问允许 55—70），N 层 32—40 字；按 title-spec §4.1 分版本控制爆点，不再统一堆 5—6 个，伪爆点不计。全部全繁体、第三人称、无主角本名。
+4. **产出结构与审计**：固定两层候选池——T 策划层 3 方案 × 4 版本 = 12 条，N 投放层四标准 × 3 = 12 条（`N1—N12`），`titles.count` 固定 24（只出 T 层时 12）。每条落盘 `track/hook/hook_role/beat_count/combo_type/opening_pattern/opening_15`，有副钩子再写 `secondary_hook_role/combo_note`；不另出 B 层。
 
-生成流程按 spec §8 执行：素材圈定 → 白名单对照 → T 层 12 格矩阵 → N 层四标准 × 三讲法 → §6 质检 → 差异化检查 → 评分（`scorecard.md`）→ 分组交付门禁。
+生成流程按 spec §8 执行：素材圈定 → 赛道判定 → 白名单对照 → 选 `opening` 主钩子 → 四类因果组合（可选）→ 分配开场模式 → T/N 分层密度写作 → 事实与伪爆点质检 → 前 15 字语义去重 → 评分 → 分组交付门禁。
 
 ## 五、Stage 1 输出契约与用户门禁
 
@@ -156,12 +160,12 @@ Stage 1 开始前，先从简介中抽出要素，**以卡片形式呈现给用�
 
 候选层**平铺编号**（T 策划层 `T1—T12`；N 投放层 `N1—N12` 紧接其后。编号不限前缀、同批唯一即可），呈现格式以 `title-spec.md` §10 为准（全候选层统一格式），每条必须包含：
 
-| 编号 | 组 | 标题全文 | 字数 | 七维（7 项斜杠分隔） | 合计 | 均值 | 推荐 |
-| --- | --- | --- | --- | --- | --- | --- | --- |
+| 编号 | 组 | 赛道钩子 | 标题全文 | 字数 | 七维（7 项斜杠分隔） | 合计 | 均值 | 推荐 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
 
 - **每条必须当场上屏七维分项 + 合计 + 均值 + 推荐**；只给推荐不给分数、只给总分不给分项＝不合格（`title-spec.md` §10 硬约束）；
 - 每套 12 条必须完整可复制，不得只给摘要、骨架或占位；
-- 版4 的「钩子手法」列写机制族（M1—M8）；
+- 「赛道钩子」列写 FAM／SEA／HUNT／END／CULT／ID 主钩子；版4可追加机制族（如 `FAM-H4+M7`）；
 - 「简介出处」写清该条最亮素材来自简介哪一句；
 - 「推荐」按 `scorecard.md` §3 标注，只推荐不排序、不删条；
 - 用户要「再来几条」时，替换最弱条目，不追加第 13 条。
@@ -178,9 +182,9 @@ Stage 1 开始前，先从简介中抽出要素，**以卡片形式呈现给用�
 t1 t2 n1，t5 t9 n12
 ```
 
-- 一段 = 一个发布账号组；每段 3 个编号，顺序依次对应封面1（爆点）/ 封面2（冷暖）/ 封面3（守护）；上例 = A/B 两组；
+- 一段 = 一个发布账号组；每段 3 个编号，顺序依次对应封面1（爆点）/ 封面2（冷暖）/ 封面3（守护／对峙／真相关系）；上例 = A/B 两组；
 - 组内用空格或英文逗号分隔，组间用中文逗号 `，` 或分号 `；`；`T*` / `N*` 可混选，编号大小写不敏感；
-- **不按版本或候选层锁位**：任意编号可选入任意封面位，构图由封面位决定；
+- **不按版本或候选层锁位**：任意编号可选入任意封面位；封面位只定叙事功能，真实构图由逐标题风格卡决定；
 - 跨组允许重复；两组选中相同 3 条时，退化为同标题视觉 A/B 测试；组内不可重复；
 - 候选条数超过选择题上限，因此**不用 AskUserQuestion**，改为编号点选；
 - 每组未选满 3 条、编号不存在或组内重复时不得进入 Stage 2；Agent 不代选、不预设默认项；
@@ -201,22 +205,24 @@ python lib/job_manifest.py select --job "<cover_job>" --groups "t1 t2 n1，t5 t9
 
 ## 六、Stage 2：AI 封面生成
 
-读取 `references/cover-spec.md`（硬约束与构图）、`references/prompt-spec.md`（提示词五段结构）与 `references/channels.md`（渠道矩阵），按选定标题生成提示词并交渠道出图。封面是**重新生成的图**，不是底图压字；底图只作身份锚点（人物、服装、猛兽种类、环境），构图、光影、致富元素、黑影对比全部重做。
+读取 `references/visual-style-spec.md`（风格卡与去同质化）、`cover-spec.md`（硬约束与叙事功能）、`prompt-spec.md`（逐标题六段结构）与 `references/channels.md`（渠道矩阵），按选定标题生成提示词并交渠道出图。封面是**重新生成的图**，不是底图压字；底图只作身份锚点（人物、合适的发型服装、年代／世界质感），每条标题的动作、关系、构图、光影、物件与环境全部独立重做。
 
 ### 6.1 输出契约
 
-以下四槽对**每个发布账号组分别生成**。每组使用本组选中的 3 条标题，第二组不得复用第一组标题；只有跨组选中相同标题时，才按 `cover-spec.md` §二.5 做视觉加码。
+以下四槽对**每个发布账号组分别生成**。每组使用本组选中的 3 条标题，第二组不得复用第一组标题；跨组同标题按 `cover-spec.md` §二.5 改换视觉路线做 A/B，不沿用构图或只做光效加码。
+
+**逐标题独立风格与提示词（P0）**：`prompts.json` 每条必须带 `title_id/title/track/hook/source/visual_thesis/title_elements/style_card/style_signature/differentiation_note/composition/size/prompt`。至少 2 个可视线索只属于当前标题；`style_card` 写全视觉路线、视角、景别、机位、几何、焦距、三色、光源、材质、调度与理由。整组任意两张至少 4 轴不同，其中至少 2 个是视角／景别／机位／几何；`style_signature` 全批唯一。只换滤镜、姿势、背景或物件数量判同质化。竖版即使同标题也必须更换真实镜头路线并保留元素完整。
 
 | 产物 | 尺寸 | 构图来源 |
 | --- | --- | --- |
-| 封面1 横版 | 2848×1600 | 版1 爆点仰拍 |
-| 封面2 横版 | 2848×1600 | 版2 冷暖对比 |
-| 封面3 横版 | 2848×1600 | 版3 守护挡身 |
-| 竖版 | 1080×1920 | 竖版胸像逆光 |
+| 封面1 横版 | 2848×1600 | 爆点定格；真实镜头由本标题风格卡决定 |
+| 封面2 横版 | 2848×1600 | 双重信息对照；不强制冷暖和左右分屏 |
+| 封面3 横版 | 2848×1600 | 守护／对峙／真相关系；不强制挡身 |
+| 竖版 | 1080×1920 | 情绪主视觉；不强制胸像、正面或逆光 |
 
 - 模型原始输出必须用 `PIL Image.LANCZOS` 缩放到精确像素，不接受近似尺寸；
-- 每张交付时附四项质检结论：无文字 / 无武器 / 无儿童 / 无血腥，任一项 Fail 即重做该张；
-- 三张横版构图必须肉眼可分，不能都是"主角居中金光"；
+- 每张交付时附质检结论：标题／赛道匹配、无文字、无武器、无儿童、无血腥；动物如出现须完整，竖版须兑现自己的标题元素，任一项 Fail 即重做该张；
+- 三张横版与竖版须通过风格矩阵和缩略图盲检：不能都是正面居中、同景别焦距、蓝金／黑金或逆光；只换姿势／滤镜／背景／物件数量即 Fail；
 - 交付时给文件绝对路径，不只给图片说明；
 - 出图前先过 §七 的三步审核扫描；需烧字时按 `platform-rules.md` C 层档位检查行数与安全区。
 
@@ -275,9 +281,9 @@ Stage 2 出图前执行三步扫描：字面（A 层）→ 语义（承诺/迷�
 
 ## 八、复盘与规范升级
 
-每部剧收尾（Stage 2 完成或用户中途放弃）后，向 `references/failure-cases.md` 补记 5 行：采用的格位、是否用自定义标题、被否原因归类、下次要试的机制。
+每部剧收尾（Stage 2 完成或用户中途放弃）后，按 `references/failure-cases.md` §5—§6 记录：选中／明确淘汰／仅未选、用户否定原话与 F 类原因、封面标题错配、实际 CTR／留存／转化，以及钩子角色复核。没有真实数据写「未记录」，不拿七维分冒充投放效果。
 
-季度或满 5 部剧时通读台账，按 `failure-cases.md` §4 的四个触发条件判断是否启动 v5 规范修订；没有数据支撑就不改规范。
+有真实曝光／点击／转化或用户要求对照实验时，再读 `references/ab-testing.md` 核对单变量、统计窗口、分母和样本门槛；样本不足写「不显著」，封面错配不归因给钩子。季度或满 5 部剧时通读台账，按 `failure-cases.md` §4 与 §6.4 判断是否修订规范或把弱 `opening` 降为副钩子；单次否稿不直接改角色。
 
 ## 九、命令与 Python API
 

@@ -1,16 +1,25 @@
-"""手工归档入口（archive --manual）：只搬成品 bundle，源剧集目录原地不动。
+"""手工归档入口（archive --manual）：两个动作，语义不同，别混。
+
+- 纯归档（archive --manual）：只把源剧集目录 <root>/<剧名> 整体移动到
+  <archive_root>/<剧名>（源视频、cover_job 封面工程随目录一起走，原位置不留
+  副本），并回写清单与 job 状态。本地成品、剪映草稿、中间产物一律不动。
+  版本状态记 series_archived（= 剧集目录已入池，产物尚未清理）。
+- 归档并清理（archive --manual --clean-after）：先删除该剧全部版本的本地成品
+  （mp4 / 封面 / progress）、中间产物（__jycache__ / _work_* / 历史批次残留）
+  与剪映草稿（含克隆版），再把剧集目录整体迁入归档池；版本状态记 cleaned。
+  成品不进归档池——剧已发布，本地不再保留几 GB 的导出视频。
 
 与默认路径（pipeline/archive_job.py）的差异：
-- 默认实现把**整个剧集目录** `<root>/<剧名>` 搬进归档池；手工这条只搬成品
-  bundle，源视频/源目录留在原地，watcher 完全感知不到目录位置变化。
-- 判据只有清单字段 + 磁盘事实：成品完整性 = 三件套（mp4/progress.done/封面）
-  + 清单 `versions.<p>.state`。不读 .watcher.lock / .export_state.json /
-  job.json / freshness。
-- job 回写退为可选镜像（`mirror` 回调由 CLI 层在 `--mirror-job` 时注入），
-  没有 job 或写失败只告警，不影响返回码。默认一次 job 侧文件都不碰。
-- 目标已存在且状态一致 → skip（幂等）；不一致 → 报冲突，需人工处理。
+- 默认实现由 watcher 驱动、要求 publish 回执 / export_state=cleaned；手工这条
+  只读清单字段 + 磁盘事实，不读 job.json / .watcher.lock / .export_state.json。
+- 清理复用 manual_clean 的固定范围（成品 / 草稿 / __jycache__ / _work_* /
+  导出中断残留 / 历史批次 workdir）；归档池内的历史成品一律不动。
+- 目标已存在 → 冲突并中止，不覆盖也不删除（先人工处理，避免删完搬不走）；
+  归档并清理时有任何产物没删掉 → 不迁移，返回非 0，可处理后重跑。
+- 幂等：剧集目录已在池内 → 纯归档直接 skip；归档并清理只做残留清理。
 
-CLI 由 stream_manifest.py 的 `archive --manual` 分流进入。
+CLI 由 stream_manifest.py 的 `archive --manual` 分流进入；`--include-drafts`、
+`--clean-artifacts` 只是兼容写法，不改变上述语义。
 """
 import json
 import os
@@ -23,90 +32,73 @@ for _p in (os.path.join(_REPO, "lib"), _HERE):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from export_bundle import audit_bundle  # noqa: E402  # 纯磁盘三件套校验
-import export_config  # noqa: E402  # 归档根 / 草稿根（中立配置）
+import export_config  # noqa: E402  # 归档根 / 扫描根（中立配置）
 import manual_guard as mg  # noqa: E402  # 手工侧公共守卫 + 锁兜底
 import stream_manifest as sm  # noqa: E402  # 清单读写 / 目录大小（中立工具）
-import manual_clean as mc  # noqa: E402  # 组合流程的固定范围清中间产物
+import manual_clean as mc  # noqa: E402  # 固定范围清理（成品/草稿/中间产物）
 from manual_clean import _group, _index  # noqa: E402  # 手工侧内部复用，与默认路径无关
 
 
-def _drafts_root():
+def _series_target(root, src):
+    """返回 (归档目标路径, 拒绝原因)。只认扫描根的直接子级。
+
+    与默认路径同一安全口径：shutil.move 不可逆，缺这层断言时一旦 source_dir
+    指到共享父目录，会把整层目录（甚至 D:\\）搬进归档池。
+    """
+    real = mg.real(src)
+    if os.path.normcase(os.path.dirname(real)) == os.path.normcase(real):
+        return "", f"剧集目录不能是盘符根/文件系统根: {src}"
     try:
-        return export_config.get_projects_root()
+        roots = [r for r in (export_config.get_watch_roots() or []) if r]
     except Exception:
-        return ""
+        roots = []
+    if not roots:
+        return "", "有效扫描根为空，无法校验剧集目录位置（fail-closed，拒绝迁移）"
+    parent = os.path.dirname(real).rstrip("\\/")
+    for r in roots:
+        rr = mg.real(r).rstrip("\\/")
+        if os.path.normcase(parent) == os.path.normcase(rr):
+            return os.path.join(root, os.path.basename(os.path.normpath(src))), ""
+    return "", (f"剧集目录必须是某个有效扫描根的直接子级"
+                f"（实际: {src}；roots: {', '.join(roots)}）")
 
 
-def _bundle_of(ent):
-    """成品包目录（目录名 == 草稿名）；平铺布局返回空串。"""
-    draft = ent["draft"]
-    ef, ed = ent.get("export_file") or "", ent.get("export_dir") or ""
-    if ed and os.path.basename(os.path.abspath(ed)) == draft:
-        return os.path.abspath(ed)
-    if ef:
-        parent = os.path.dirname(os.path.abspath(ef))
-        if os.path.basename(parent) == draft:
-            return parent
-    return ""
+def _mark(group, index, base, target, state, dry_run):
+    """迁移后回写同组清单：source_dir 指向归档池新路径，版本状态按动作记录。
 
+    series_archived = 纯归档（只入池，产物未清理）；cleaned = 归档并清理
+    （成品已删）。两者都不能写成 archived——verify 对 archived 会要求归档池里
+    有成品三件套，而成品从来不进池。
 
-def _flat_files(ent):
-    """平铺布局的成品与伴随文件（存在的才列）。"""
-    ef = ent.get("export_file") or ""
-    if not ef:
-        return []
-    ef = os.path.abspath(ef)
-    stem = os.path.splitext(ef)[0]
-    out = []
-    for p in (ef, ef + ".progress.json", stem + "-封面.jpg"):
-        if mg.isfile(p):
-            out.append(p)
-    return out
-
-
-def _mark(ent, profile, *, new_file, new_dir, dry_run, manifest_name=None):
-    """清单回写 versions.<p>.state=archived + 新路径；dry-run 不写。
-
-    磁盘发现的克隆版可能没有自己的清单，此时把版本状态记到基础版清单里，
-    保证「一部剧一份台账」——verify 才能按 versions 对账。
+    磁盘发现的克隆版往往没有自己的清单，版本状态统一记到基础版清单里，
+    保证「一部剧一份台账」，verify 才能按 versions 对账。
     """
     if dry_run:
         return
-    name = ent["draft"]
-    mp = sm._manifest_path(name)
-    if not os.path.exists(mp):
-        name = manifest_name or name
+    new_src = target.replace(os.sep, "/")
+    for name in group:
         mp = sm._manifest_path(name)
-    try:
-        with open(mp, encoding="utf-8") as f:
-            data = json.load(f)
-    except (OSError, ValueError):
-        return
-    old_file = ent.get("export_file") or ""
-    old_dir = ent.get("export_dir") or ""
-
-    def _same(a, b):
-        return a and b and a.replace("\\", "/").lower() == b.replace("\\", "/").lower()
-
-    ver = data.setdefault("versions", {}).setdefault(profile, {})
-    ver.setdefault("draft", name)
-    ver["state"] = "archived"
-    if new_file:
-        ver["export_file"] = new_file.replace(os.sep, "/")
-    if new_dir:
-        ver["export_dir"] = new_dir.replace(os.sep, "/")
-        ver["archived_to"] = new_dir.replace(os.sep, "/")
-    paths = data.setdefault("paths", {})
-    if new_file and _same(paths.get("export_file"), old_file):
-        paths["export_file"] = ver["export_file"]
-    if new_dir and _same(paths.get("export_dir"), old_dir):
-        paths["export_dir"] = ver["export_dir"]
-    try:
-        with open(mp, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-    except OSError as e:
-        print(f"  [warn] 回写清单 state=archived 失败: {e}")
+        try:
+            with open(mp, encoding="utf-8") as f:
+                data = json.load(f)
+        except (OSError, ValueError):
+            continue
+        paths = data.setdefault("paths", {})
+        paths["source_dir"] = new_src
+        paths["archived_series_dir"] = new_src
+        vers = data.setdefault("versions", {})
+        for prof, ent in index.items():
+            if ent["draft"] != name and name != base:
+                continue
+            ver = vers.setdefault(prof, {})
+            ver.setdefault("draft", ent["draft"])
+            ver["state"] = state
+        data["stage"] = "archived"
+        try:
+            with open(mp, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+        except OSError as e:
+            print(f"  [warn] 回写清单失败（{name}）: {e}")
 
 
 def _mirror(mirror, draft, profile, target, source_dir):
@@ -117,15 +109,18 @@ def _mirror(mirror, draft, profile, target, source_dir):
         mirror(os.path.join(source_dir, "cover_job"),
                {"video": {"outputs": {profile: {"draft": draft,
                                                 "archived_to": target}}}},
-               event="archived", detail=f"成品已归档到 {target}")
+               event="archived", detail=f"剧集目录已归档到 {target}")
         print(f"  [镜像] job.json outputs.{profile}.archived_to 已记录（可选镜像）")
     except Exception as e:
         print(f"  [warn] job 镜像回写失败（不影响返回码）: {e}")
 
 
 def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=False,
-            mirror=None, manifest_dir=None):
-    """归档一部剧的成品；返回 0=完成/幂等跳过；1=有版本被跳过/阻断；2=路径错误。"""
+            mirror=None, manifest_dir=None, extra_drafts=None, with_clean=False):
+    """归档一部剧。with_clean=False 纯归档（只迁剧集目录）；True 归档并清理（先删产物）。
+
+    0=完成/幂等；1=冲突或清理未净；2=路径错误。
+    """
     if manifest_dir:
         sm.MANIFEST_DIR = os.path.abspath(manifest_dir)
     profile = str(profile or "").strip().lower()
@@ -136,9 +131,10 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
     group = _group(manifests, draft_name)
     base = min(group, key=len) or draft_name
     index = _index(manifests, group, base)
-    if profile and profile not in index:
-        print(f"  [错误] 该剧没有 profile={profile} 的版本；现有: "
-              + "、".join(f"{p}={index[p]['draft']}" for p in sorted(index)))
+    if profile:
+        # 迁移会把整部剧（含其它版本的源素材）搬走，与「只归档一个版本」冲突。
+        print("  [错误] 手工归档按整部剧执行（剧集目录整体入池），不支持 --profile；"
+              "单版本残留请用 clean --manual --profile")
         return 1
 
     source_dir = ""
@@ -150,88 +146,65 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
         print("  [错误] 未配置归档根（archive_root），无法归档")
         return 2
     root = os.path.abspath(root)
-    if source_dir:
-        src = os.path.abspath(source_dir)
-        if mg.real(root) == mg.real(src) or mg.real(root).startswith(mg.real(src) + os.sep):
-            print(f"  [错误] 归档根不能等于或位于源剧集目录内: {root}")
-            return 2
-    print(f"清理归档 [{manifests[draft_name][1].get('draft_name', draft_name)}]"
-          f"（手工判定层，profile={profile or '全部'}）:")
-    print("  [模式] 只搬成品 bundle；源剧集目录原地不动；不读 job/锁/export_state")
-
-    targets = [profile] if profile else sorted(index)
-    ready, blocked, errors = [], [], []
-    for prof in targets:
-        ent = index[prof]
-        draft = ent["draft"]
-        bundle = _bundle_of(ent)
-        flat = [] if bundle else _flat_files(ent)
-        if not bundle and not flat:
-            if ent.get("state") in ("exported", "archived"):
-                print(f"  [错误] {draft}: 清单 state={ent['state']} 但成品路径缺失")
-                errors.append(draft)
-            else:
-                print(f"  [skip] {draft}: 无成品路径（可能已清理），跳过")
-            continue
-        src_path = bundle or flat[0]
-        if not mg.exists(src_path):
-            if ent.get("state") in ("exported", "archived"):
-                print(f"  [错误] {draft}: state={ent['state']} 但成品不在盘上: {src_path}")
-                errors.append(draft)
-            else:
-                print(f"  [skip] {draft}: 成品不存在，跳过")
-            continue
-        why = mg.protected(src_path, source_dir)
-        if why:
-            print(f"  [受保护] {draft}: {src_path}（{why}）")
-            blocked.append(draft)
-            continue
-        target = os.path.join(root, draft)
-        if os.path.exists(target):
-            if ent.get("state") == "archived":
-                print(f"  [skip] {draft}: 已归档（state=archived，目标存在）")
-                continue
-            probe = audit_bundle(draft, os.path.join(target, draft + ".mp4"), target)
-            if probe["ok"]:
-                print(f"  [skip] {draft}: 目标已存在且三件套完整，按已归档处理（幂等）")
-                _mark(ent, prof, new_file=os.path.join(target, draft + ".mp4"),
-                      new_dir=target, dry_run=dry_run, manifest_name=base)
-                continue
-            print(f"  [冲突] {draft}: 归档目标已存在且状态不一致: {target}")
-            blocked.append(draft)
-            continue
-        probe = audit_bundle(draft, ent.get("export_file") or None, bundle or None)
-        if not probe["ok"]:
-            if not force:
-                print(f"  [冲突] {draft}: 成品三件套不完整，已跳过:")
-                for m in probe["missing"]:
-                    print(f"    - {m}")
-                blocked.append(draft)
-                continue
-            print(f"  [提示] {draft}: --force 跳过三件套校验")
-        ready.append({"profile": prof, "draft": draft, "bundle": bundle,
-                      "files": flat, "target": target,
-                      "size": sm._entry_size("export_bundle", bundle) if bundle else
-                      sum(sm._entry_size("export_file", p) for p in flat)})
-
-    total = sum(it["size"] for it in ready)
-    for it in ready:
-        print(f"  [{'计划' if dry_run else '待搬'}] {it['draft']}: "
-              f"{it['bundle'] or '、'.join(it['files'])} -> {it['target']} "
-              f"({sm._fmt(it['size'])})")
-    print(f"  合计: {sm._fmt(total)}")
-    if errors:
-        print("  [中止] 清单与磁盘不一致，未执行任何移动")
+    action = "归档并清理" if with_clean else "纯归档"
+    print(f"{action} [{manifests[draft_name][1].get('draft_name', draft_name)}]（手工判定层）:")
+    print("  [模式] 剧集目录整体迁入归档池；不读 job/锁/export_state；"
+          + ("先删除本地成品 + 中间产物 + 剪映草稿" if with_clean
+             else "本地成品 / 剪映草稿 / 中间产物一律不动"))
+    if not source_dir:
+        print("  [错误] 清单没有 source_dir，无法定位剧集目录；"
+              "如只需清理产物请用 clean --manual")
         return 2
-    if dry_run:
-        print("  （dry-run：未移动任何文件，记录未改动）")
-        print(f"  （源剧集目录原地不动: {source_dir or '-'}）")
-        return 0 if not blocked else 1
-    if not ready:
-        print("  （无可搬运的成品）")
-        if blocked:
+    src = os.path.abspath(source_dir)
+    if mg.real(root) == mg.real(src) or mg.real(root).startswith(mg.real(src) + os.sep):
+        print(f"  [错误] 归档根不能等于或位于源剧集目录内: {root}")
+        return 2
+    # 已归档过的剧：source_dir 已被回写成池内路径，重跑不再搬迁。
+    in_pool = (os.path.normcase(os.path.dirname(mg.real(src)))
+               == os.path.normcase(mg.real(root).rstrip("\\/")))
+    if in_pool:
+        target = src
+        if not mg.exists(src):
+            print(f"  [错误] 清单记为已归档，但归档池里的剧集目录不存在: {src}")
+            return 2
+    else:
+        target, why = _series_target(root, src)
+        if why:
+            print(f"  [错误] {why}")
+            return 2
+        src_here, dst_here = mg.exists(src), mg.exists(target)
+        if not src_here and not dst_here:
+            print(f"  [错误] 剧集目录与归档目标都不存在: {src} / {target}")
+            return 2
+        if src_here and dst_here:
+            # 不覆盖、也不先删：删完搬不走会留下「成品没了、剧目录还在」的中间态。
+            print(f"  [冲突] 归档目标已存在: {target}")
+            print("  [中止] 未删除任何产物、未迁移；请先人工合并或改名归档目标后重试")
             return 1
-        return 0
+
+    if with_clean:
+        print("  ── 步骤 1/2：清理成品 / 中间产物 / 剪映草稿 ──")
+        rc = mc.run(draft_name, dry_run=dry_run, include_drafts=True,
+                    intermediates_only=False, archive_clean=True,
+                    preserve_artifacts=False, force=force,
+                    extra_drafts=extra_drafts or [])
+    else:
+        rc = 0
+    src_here = mg.exists(src)
+    size = sm._entry_size("source_dir", src) if src_here else 0
+    print("  ── 步骤 2/2：剧集目录迁移到归档池 ──" if with_clean
+          else "  ── 剧集目录迁移到归档池 ──")
+    if in_pool or not src_here:
+        print(f"  [skip] 剧集目录已在归档池: {target}")
+        return rc
+    print(f"  [{'计划' if dry_run else '待搬'}] series_dir: {src} -> {target} "
+          f"({sm._fmt(size)})")
+    if dry_run:
+        print("  （dry-run：未删除、未移动任何文件，记录未改动）")
+        return rc
+    if rc != 0:
+        print("  [中止] 仍有产物未删除成功，剧集目录暂不迁移；处理后可重跑（幂等）")
+        return rc
 
     ok, lock_note = mg.acquire_export_lock(f"manual_archive {draft_name}")
     if not ok:
@@ -240,48 +213,36 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
     if lock_note:
         print(f"  [锁] {lock_note}")
     try:
-        rc = 0
-        for it in ready:
-            target = it["target"]
-            try:
-                os.makedirs(os.path.dirname(target), exist_ok=True)
-                if it["bundle"]:
-                    if os.path.exists(target):
-                        raise OSError("目标已存在")
-                    shutil.move(it["bundle"], target)
-                    new_file = os.path.join(target, it["draft"] + ".mp4")
-                else:
-                    os.makedirs(target, exist_ok=True)
-                    for p in it["files"]:
-                        shutil.move(p, os.path.join(target, os.path.basename(p)))
-                    new_file = os.path.join(target, os.path.basename(it["files"][0]))
-            except OSError as e:
-                print(f"  [失败] {it['draft']}: {e}")
-                rc = 2
-                continue
-            print(f"  [已搬] {it['draft']}: {target}")
-            _mark(index[it["profile"]], it["profile"], new_file=new_file,
-                  new_dir=target, dry_run=False, manifest_name=base)
-            _mirror(mirror, it["draft"], it["profile"], target, source_dir)
-        if blocked:
-            rc = max(rc, 1)
+        os.makedirs(root, exist_ok=True)
+        if mg.exists(target):
+            print(f"  [冲突] 归档目标在清理期间被创建: {target}，未迁移")
+            return 1
+        try:
+            shutil.move(src, target)
+        except OSError as e:
+            print(f"  [失败] 剧集目录迁移失败: {e}")
+            return 2
+        print(f"  [已搬] series_dir: {target}")
+        _mark(group, index, base, target, "cleaned" if with_clean else "series_archived",
+              dry_run=False)
+        for prof in sorted(index):
+            _mirror(mirror, index[prof]["draft"], prof, target, target)
     finally:
         mg.release_export_lock()
-    print(f"  （源剧集目录原地不动: {source_dir or '-'}）")
-    return rc
+    return 0
 
 
 def main(opt, mirror=None):
     """CLI 分流入口：opt 来自 stream_manifest._parse_manual_args。
 
-    --clean-after 表示「归档并清理」：步骤 1 归档成品并校验，只有归档整体成功
-    才进入步骤 2；步骤 2 固定用 intermediates_only 范围，成品已在归档池里，
-    绝不再按默认清理范围动成品。归档有阻断/失败时整单跳过清理。
+    --clean-after 决定动作：不带=纯归档（只迁剧集目录+改状态），带=归档并清理
+    （删成品/中间产物/草稿 + 剧集目录入池）。--include-drafts、--clean-artifacts
+    为兼容写法，不改变语义。
     """
     if opt.get("manifest_dir"):
         sm.MANIFEST_DIR = os.path.abspath(opt["manifest_dir"])
     if not opt.get("all") and not opt.get("job"):
-        print("[用法] clean/archive/verify --manual --job \"<草稿名>\" [--dry-run]")
+        print("[用法] archive --manual [--clean-after] --job \"<草稿名>\" [--dry-run]")
         return 1
     if opt.get("all") and opt.get("profile"):
         print("[错误] --all 与 --profile 不能同时使用")
@@ -290,27 +251,13 @@ def main(opt, mirror=None):
     if not names:
         print("（无任何记录）")
         return 0
-    clean_after = bool(opt.get("clean_after"))
-    include_drafts = bool(opt.get("include_drafts"))
     rc_all = 0
     for n in names:
-        print(f"  ── 步骤 1/{2 if clean_after else 1}：归档成品 ──")
         rc = archive(n, archive_root=opt.get("archive_root"),
                      dry_run=opt.get("dry_run", False), profile=opt.get("profile"),
-                     force=opt.get("force", False), mirror=mirror)
+                     force=opt.get("force", False), mirror=mirror,
+                     extra_drafts=opt.get("extra_drafts") or [],
+                     with_clean=opt.get("clean_after", False))
         rc_all = max(rc_all, rc)
-        if clean_after:
-            scope = "中间产物 + 草稿" if include_drafts else "仅中间产物"
-            print(f"  ── 步骤 2/2：清理（{scope}，成品不动）──")
-            if rc != 0:
-                print("  [跳过] 归档未全部成功，按失败边界不清理；"
-                      "成品 / 草稿 / 中间文件保持原位")
-            else:
-                crc = mc.run(n, dry_run=opt.get("dry_run", False),
-                             include_drafts=include_drafts,
-                             intermediates_only=True, archive_clean=True,
-                             profile=opt.get("profile"),
-                             extra_drafts=opt.get("extra_drafts") or [])
-                rc_all = max(rc_all, crc)
         print()
     return rc_all

@@ -372,6 +372,8 @@ class Runner:
             "export_resolution": resolution if mode == "ui" else None,
             "vocal_mode": vocal if mode == "ui" else "none",
             "normalize": bool(payload.get("normalize")) if mode == "ui" else False,
+            # 英文字幕位置对齐串流：默认开启，仅 UI 剪辑模式生效
+            "subtitle_align": bool(payload.get("subtitle_align", True)) if mode == "ui" else True,
             # 封面兜底：默认关闭（只认 cover_job 契约图 / 封面.*，无则抽帧）；UI 与串流均支持
             "cover_any_image": bool(payload.get("cover_any_image")),
         }
@@ -450,6 +452,9 @@ class Runner:
             job["series_dir"] = series
             first = versions[0]
             cover = first["cover_image"]
+            # UI 剪辑任务留空 = 走 presets.json 的 export_dir（与「仅导出」同一约定），
+            # 否则成品会落在批次 workdir 里，和导出根不一致。
+            ui_export_dir = export_dir or (Runner._presets_export_dir() if mode == "ui" else None)
             params = {
                 "mode": mode, "series_dir": series, "selection": job["selection"],
                 "cut": job["cut"], "cover_image": cover,
@@ -462,7 +467,7 @@ class Runner:
                 "cover_fallback": clones[0]["cover_fallback"] if clones else first["cover_fallback"],
                 "export": job["export"]["enabled"],
                 "export_verify": job["export"]["verify"],
-                "export_dir": export_dir or None,
+                "export_dir": ui_export_dir or None,
                 "draft_prefix": job["draft_prefix"],
                 "retries": job["export"]["retries"],
                 "export_timeout": job["export"]["timeout_min"],
@@ -470,6 +475,7 @@ class Runner:
                 "export_resolution": job["export"]["resolution"] if mode == "ui" else None,
                 "vocal_mode": (job["ui"] or {}).get("vocal_mode", "none") if mode == "ui" else "none",
                 "normalize": bool((job["ui"] or {}).get("normalize")) if mode == "ui" else False,
+                "subtitle_align": bool((job["ui"] or {}).get("subtitle_align", True)) if mode == "ui" else True,
                 "cover_any_image": False,
                 "v2": True,
             }
@@ -540,6 +546,8 @@ class Runner:
             cmd += ["--export-resolution", params["export_resolution"]]
         if params["normalize"]:
             cmd += ["--normalize"]
+        if not params.get("subtitle_align", True):
+            cmd += ["--no-subtitle-align"]
         if params["cut"] is not None:
             cmd += ["--cut", str(params["cut"])]
         if params["cover_image"]:
@@ -769,15 +777,34 @@ class Runner:
         return self._enqueue(run)
 
     @staticmethod
+    def _presets_export_dir():
+        """presets.json 的 export_dir（成品导出根）。只读配置，不做存在性兜底：
+        目录允许尚不存在（首次导出时创建）；配置缺失返回 None，由下层落 workdir。"""
+        presets_path = os.path.join(paths.REPO, "pipeline", "presets.json")
+        try:
+            if os.path.isfile(presets_path):
+                with open(presets_path, encoding="utf-8") as f:
+                    ed = json.load(f).get("export_dir")
+                if ed:
+                    return ed
+        except Exception:
+            pass
+        return None
+
+    @staticmethod
     def _default_export_dir():
-        """从 pipeline/presets.json 读 export_dir，兜底 pipeline/_artifacts。"""
+        """读 presets.json 的 export_dir 作为成品根；缺失才兜底 pipeline/_artifacts。
+
+        配置了就用配置，允许目录尚不存在（导出时自动创建）—— 原先要求 isdir，
+        换盘/新根时会静默导进仓库内 _artifacts，和「留空 = presets export_dir」不符。
+        """
         presets_path = os.path.join(paths.REPO, "pipeline", "presets.json")
         try:
             if os.path.isfile(presets_path):
                 with open(presets_path, encoding="utf-8") as f:
                     cfg = json.load(f)
                 ed = cfg.get("export_dir")
-                if ed and os.path.isdir(ed):
+                if ed:
                     return ed
         except Exception:
             pass
@@ -1377,7 +1404,7 @@ class Runner:
                         from export_config import get_projects_root
                         pr = get_projects_root()
                         ddir = os.path.join(pr, rec) if pr else ""
-                        self._record_manifest(rec, out_mp4, ddir)
+                        self._record_manifest(rec, out_mp4, ddir, run=run)
                     except Exception as _me:
                         log.write(f"[warn] 仅导出台账写入失败（{rec}）: {_me}\n")
                         log.flush()
@@ -1628,10 +1655,30 @@ class Runner:
                 recorded = False
         return recorded
 
-    def _record_manifest(self, draft, export_file, draft_dir=""):
-        """仅导出成功后补写串流台账（D6）。抽成方法便于单测 Mock，避免写真实文件。"""
+    def _record_manifest(self, draft, export_file, draft_dir="", run=None):
+        """仅导出成功后补写串流台账（D6）。抽成方法便于单测 Mock，避免写真实文件。
+
+        必须补全 workdir / source_dir / jycache_dir：手工归档/清理只靠台账定位
+        产物，缺 workdir 会让中间目录与草稿永远进不了清理计划（历史上 UI 批次
+        台账只写 export_file，导致失败任务清不干净）。
+        """
         import stream_manifest
-        stream_manifest.record(draft, export_file=export_file, draft_dir=draft_dir)
+        extra = {}
+        ef = os.path.abspath(export_file) if export_file else ""
+        if ef:
+            parent = os.path.dirname(ef)
+            # 只把「pipeline 工作目录」记成 workdir：以断点/清理台账文件为证，
+            # 正式导出目录（如 D:\油管打猎\L\...）不会被误当成中间产物。
+            if (os.path.isfile(os.path.join(parent, "_state.json"))
+                    or os.path.isfile(os.path.join(parent, "cleanup_manifest.json"))):
+                extra["workdir"] = parent
+        r = run or {}
+        series_dir = r.get("series_dir") or (r.get("params") or {}).get("series_dir") or ""
+        if series_dir:
+            extra["source_dir"] = series_dir
+            extra["jycache_dir"] = os.path.join(series_dir, "__jycache__")
+        stream_manifest.record(draft, export_file=export_file,
+                               draft_dir=draft_dir, **extra)
 
     # ── Console 重启对撞：孤儿记录 / 续跑 ────────────────────────────
     def _reconcile(self):
@@ -2257,13 +2304,41 @@ class Runner:
         return refs
 
     @staticmethod
-    def clean_run(run_id, include_drafts=False):
-        """清理 v1 单剧或 v2 父批次；父清理只汇总各子账本，不重复拥有子产物。"""
+    def clean_run(run_id, include_drafts=False, job_id=None):
+        """清理 v1 单剧、v2 父批次，或 v2 的单个子任务（job_id）。
+
+        父清理只汇总各子账本，不重复拥有子产物；子任务清理只动该子账本，
+        并把 cleaned_* 标记写回父记录里对应的 job，供历史页子行展示。
+        """
         if not re.match(r"^[A-Za-z0-9_-]+$", run_id or ""):
             return False
         rec = Runner.get_run(run_id)
         if not rec:
             return False
+        if job_id:
+            if rec.get("schema_version") != 2:
+                return False
+            child = next((j for j in rec.get("jobs") or []
+                          if j.get("id") == job_id), None)
+            if not child:
+                return False
+            if child.get("status") in ("running", "queued"):
+                return "active"
+            # 父批次仍在跑时不碰子产物，避免与调度器写盘交叉
+            if rec.get("status") in ("running", "queued"):
+                return "active"
+            out = Runner._clean_record(child, include_drafts, write_back=False)
+            latest = Runner.get_run(run_id) or rec
+            snap = dict(latest)
+            jobs = []
+            for j in latest.get("jobs") or []:
+                jj = dict(j)
+                if jj.get("id") == job_id:
+                    jj.update(out.get("cleaned") or {})
+                jobs.append(jj)
+            snap["jobs"] = jobs
+            Runner._append_run_record(snap)
+            return out
         if rec.get("status") in ("running", "queued"):
             return "active"
         if rec.get("schema_version") != 2:
@@ -2291,8 +2366,43 @@ class Runner:
         }
 
     @staticmethod
-    def _clean_record(rec, include_drafts=False):
-        """清理一条已物化记录；始终保留 state 与 artifact。"""
+    def _draft_version_dirs(projects_root, base_name):
+        """基础草稿名 → 草稿根下实际存在的所有版本目录名（基础版 + 各克隆版）。
+
+        命名约定与 stream_manifest.version_profile / cover_watch 一致：克隆草稿叫
+        「<基础名>_<版本>」（基础版 a 不带后缀）。Console 的 cleanup_manifest.draft_names
+        常只登记基础名，克隆版（_b/_c…）被漏登记，导致「连草稿清理」漏删克隆版、
+        还误判成无残留。这里按命名约定把实际存在的版本目录都枚举出来，归属仍由
+        _clean_record 的 owner / 草稿根 / 引用校验把关。只认短英文数字版本后缀，
+        排除「_备份」「_2024」这类人工目录。
+        """
+        out = []
+        if not projects_root or not base_name:
+            return out
+        base = str(base_name)
+        if os.path.isdir(os.path.join(projects_root, base)):
+            out.append(base)
+        prefix = base + "_"
+        try:
+            for entry in os.listdir(projects_root):
+                if not entry.startswith(prefix):
+                    continue
+                suffix = entry[len(prefix):]
+                if not re.fullmatch(r"[A-Za-z0-9]{1,8}", suffix or ""):
+                    continue
+                if os.path.isdir(os.path.join(projects_root, entry)):
+                    out.append(entry)
+        except OSError:
+            pass
+        return out
+
+    @staticmethod
+    def _clean_record(rec, include_drafts=False, write_back=True):
+        """清理一条已物化记录；始终保留 state 与 artifact。
+
+        write_back=False 时不回写顶层记录，只把 cleaned_* 字段随返回值交给
+        调用方（v2 子任务清理要把标记写进父记录的对应 job 里）。
+        """
         run_id = rec["id"]
         log_path = os.path.abspath(rec.get("log_path")
                                    or os.path.join(paths.LOG_DIR, run_id + ".log"))
@@ -2320,13 +2430,14 @@ class Runner:
             except Exception:
                 names = []
             for nm in names:
-                dp = os.path.join(projects_root, nm) if projects_root else ""
-                if dp and os.path.isdir(dp) \
-                        and os.path.basename(os.path.abspath(dp)) == nm:
+                for cand in Runner._draft_version_dirs(projects_root, nm):
+                    dp = os.path.join(projects_root, cand)
+                    if os.path.basename(os.path.abspath(dp)) != cand:
+                        continue
                     raw_drafts.append(_cleanup_engine.Artifact(
                         os.path.abspath(dp), "draft",
                         reason="manifest draft_names", source="ledger",
-                        run_id=run_id, draft=nm,
+                        run_id=run_id, draft=cand,
                         owner={"kind": "draft", "ref": run_id}))
         if os.path.isfile(log_path) and paths.within(log_path, paths.LOG_DIR):
             arts.append(_cleanup_engine.Artifact(
@@ -2434,34 +2545,36 @@ class Runner:
                 except Exception:
                     _names = []
                 for nm in _names:
-                    dp = os.path.join(projects_root, nm) if projects_root else ""
-                    if dp and os.path.isdir(dp):
+                    for cand in Runner._draft_version_dirs(projects_root, nm):
                         residual += 1
-                        residual_drafts.append(nm)
+                        residual_drafts.append(cand)
         except Exception:
             residual = -1  # 复查失败：未知，前端保留清理入口
 
         # 清理结果写回 run 记录（只追加最新行），前端据此展示「已清理」徽标与审计明细。
         # 即便无可删项（已无残留）或存在阻断，也记录本次动作，让用户能追溯是否清理过。
-        latest = Runner.get_run(run_id)
-        if latest:
-            snap = dict(latest)
-            snap.update({
-                "cleaned_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
-                "cleaned_count": len(removed),
-                "cleaned_freed": result["freed"],
-                "cleaned_blocked": len(result.get("blocked") or []),
-                "cleaned_failed": len(result.get("failed") or []),
-                "cleaned_include_drafts": bool(include_drafts),
-                "cleaned_audit_path": result.get("audit_path") or "",
-                "cleaned_residual": residual,
-                "cleaned_residual_drafts": residual_drafts,
-            })
-            Runner._append_run_record(snap)
+        cleaned = {
+            "cleaned_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "cleaned_count": len(removed),
+            "cleaned_freed": result["freed"],
+            "cleaned_blocked": len(result.get("blocked") or []),
+            "cleaned_failed": len(result.get("failed") or []),
+            "cleaned_include_drafts": bool(include_drafts),
+            "cleaned_audit_path": result.get("audit_path") or "",
+            "cleaned_residual": residual,
+            "cleaned_residual_drafts": residual_drafts,
+        }
+        if write_back:
+            latest = Runner.get_run(run_id)
+            if latest:
+                snap = dict(latest)
+                snap.update(cleaned)
+                Runner._append_run_record(snap)
 
         return {"removed": removed, "freed": result["freed"],
                 "planned": preview["deleted"], "blocked": result["blocked"],
                 "failed": result["failed"], "warnings": warnings, "notes": notes,
                 "include_drafts": bool(include_drafts),
                 "residual": residual, "residual_drafts": residual_drafts,
-                "audit_path": result.get("audit_path") or ""}
+                "audit_path": result.get("audit_path") or "",
+                "cleaned": cleaned}

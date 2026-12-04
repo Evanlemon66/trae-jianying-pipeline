@@ -75,8 +75,9 @@ def _entry_size(path):
 
 
 def _three_piece(draft, ef, ed):
+    """只判成品是否真的导出成功（mp4 + progress.done）；封面不再算残留。"""
     res = audit_bundle(draft, ef or None, ed or None)
-    return [] if res["ok"] else list(res["missing"])
+    return list(res.get("product_missing") or [])
 
 
 def check_one(draft_name, data, *, drafts_root, owners):
@@ -110,6 +111,14 @@ def check_one(draft_name, data, *, drafts_root, owners):
             ef = v.get("export_file") or paths.get("export_file") or ""
             ed = v.get("export_dir") or ""
             label = f"versions.{prof}"
+            if state == "series_archived":
+                # 纯归档：只迁了剧集目录，成品/草稿/中间产物按设计保留在本地。
+                # 成品仍在不是残留（不计 rc），只提示尚未收尾。
+                if ef and mg.exists(ef):
+                    notes.append((label, ef,
+                                  f"{prof} 纯归档（剧集目录已入池）：本地成品仍在，"
+                                  f"待「归档并清理」收尾"))
+                continue
             if state == "archived":
                 target = v.get("archived_to") or ed
                 if not target or not mg.exists(target):
@@ -120,7 +129,7 @@ def check_one(draft_name, data, *, drafts_root, owners):
                                     target)
                 if miss:
                     residuals.append((label, target,
-                                      "归档成品三件套不完整：" + "；".join(miss)))
+                                      "归档成品不完整（导出未成功）：" + "；".join(miss)))
                 continue
             if state == "cleaned":
                 if ef and mg.exists(ef):
@@ -134,7 +143,7 @@ def check_one(draft_name, data, *, drafts_root, owners):
                 continue
             miss = _three_piece(draft_name, ef, ed)
             if miss:
-                residuals.append((label, ef or ed, "成品三件套不完整：" + "；".join(miss)))
+                residuals.append((label, ef or ed, "成品不完整（导出未成功）：" + "；".join(miss)))
         return notes, residuals
 
     # 旧清单没有 versions：退化为顶层 paths 对账

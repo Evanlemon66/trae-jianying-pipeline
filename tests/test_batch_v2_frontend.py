@@ -48,6 +48,28 @@ def test_each_version_has_scoped_cover_controls_and_error_paths():
     assert "c.job_index" in VIEW and "c.field" in VIEW
 
 
+def test_preset_multi_select_is_derived_from_versions():
+    assert "function presetPickList(" in VIEW
+    assert "预设组多选" in VIEW
+    assert 'data-preset-toggle="${esc(p)}"' in VIEW
+    toggle = APP[APP.index("  function togglePresetPick("):APP.index("  function changeMode(")]
+    assert "job.versions.findIndex((v) => versionPreset(v) === profile)" in toggle
+    # 默认组也可取消：取消到空时回落到一个默认组版本，并标记 presets_empty
+    assert 'job.versions.push(newVersion(profile === def ? "" : profile));' in toggle
+    assert "job.presets_empty = true;" in toggle
+    assert "job.presets_empty = false;" in toggle
+    assert "const on = !job.presets_empty && vi >= 0;" in VIEW
+    assert "job.versions[vi].cover_image" in toggle
+    assert "e.target.dataset.presetToggle" in APP
+
+
+def test_single_job_view_hides_batch_only_controls():
+    batch = VIEW[VIEW.index("  function batchEditor(state) {"):VIEW.index("  // ── 任务页")]
+    assert "const multi = jobs.length > 1;" in batch
+    assert '${multi ? jobEditor(state.form.defaults, -1, state, true, multi) : ""}' in batch
+    assert "${multi ?" in VIEW and '"开始批次" : "开始任务"' in VIEW
+
+
 def test_failed_rerun_scope_and_child_log_api_are_wired():
     assert 'data-rerun-scope="failed"' in VIEW
     assert "data-rerun-detail" in VIEW
@@ -88,7 +110,8 @@ def test_view_renders_ordered_cards_and_v2_parent_children_in_real_browser():
         state = {
             "series": [{"path": r"D:\短剧\剧B", "name": "剧B", "episodes": 2},
                        {"path": r"D:\短剧\剧A", "name": "剧A", "episodes": 3}],
-            "config": {"presets": {"profiles": ["presets_a", "presets_b"]}},
+            "config": {"presets": {"profiles": ["presets_a", "presets_b"],
+                                   "default": "presets_a"}},
             "runTab": "edit", "run": None, "guide": None,
             "form": {"mode": "batch", "defaultsOpen": True, "defaults": defaults,
                      "jobs": [first, second], "series_manual": "", "error": None},
@@ -120,6 +143,136 @@ def test_view_renders_ordered_cards_and_v2_parent_children_in_real_browser():
                   child: html.includes('data-status-fold="b1-j01"')};
         }""", parent)
         assert status == {"failedScope": True, "child": True}
+        batch_html = page.evaluate("""(run) => ({
+          list: View.batchHistoryList(run),
+          detail: View.batchDetailJobs(run),
+        })""", parent)
+        assert "batch-history-child" in batch_html["list"]
+        assert 'data-batch-child="b1-j01"' in batch_html["detail"]
         legacy = {"id": "old-v1", "mode": "batch", "status": "succeeded", "params": {}}
         assert "old-v1" in page.evaluate("(run) => View.historyDetail({run, log_tail: ''})", legacy)
+
+        single_state = dict(state, form=dict(state["form"], jobs=[first]))
+        views = page.evaluate("""([multiState, singleState]) => {
+          function read(s) {
+            document.body.innerHTML = View.runForm(s);
+            const boxes = Array.from(document.querySelectorAll('[data-preset-toggle]'));
+            return {
+              presets: boxes.length,
+              checked: boxes.filter(x => x.checked).map(x => x.dataset.presetToggle),
+              orders: boxes.map(x => (x.closest('.pick').querySelector('.pick-order') || {}).textContent || ""),
+              hasDefaults: document.querySelector('#batch-defaults') !== null,
+              titles: Array.from(document.querySelectorAll('[data-job-card] > summary h2')).map(x => x.textContent),
+              start: (document.querySelector('#btn-start span') || {}).textContent,
+              preview: (document.querySelector('#btn-preview span') || {}).textContent,
+            };
+          }
+          return {multi: read(multiState), single: read(singleState)};
+        }""", [state, single_state])
+        assert views["multi"] == {
+            "presets": 6, "checked": ["presets_a", "presets_a", "presets_a"],
+            "orders": ["1", "", "1", "", "1", ""],
+            "hasDefaults": True, "titles": ["01 · 剧B", "02 · 剧A"],
+            "start": "开始批次", "preview": "检查批次（dry-run）",
+        }
+        assert views["single"] == {
+            "presets": 2, "checked": ["presets_a"], "orders": ["1", ""],
+            "hasDefaults": False, "titles": ["剧B"],
+            "start": "开始任务", "preview": "检查任务（dry-run）",
+        }
+
+        two_ver = deepcopy(state)
+        two_ver["form"]["jobs"][0]["versions"].append(
+            {"profile": "presets_b", "cover_image": "",
+             "cover_fallback": "abort", "coverInfo": None})
+        export_ui = page.evaluate("""(base) => {
+          function read(enabled) {
+            const s = JSON.parse(JSON.stringify(base));
+            s.form.jobs[0].export.enabled = enabled;
+            document.body.innerHTML = View.runForm(s);
+            const card = document.querySelector('[data-job-card="0"]');
+            return {
+              params: card.querySelectorAll('.export-params').length,
+              fallback: card.querySelectorAll('[data-path$="cover_fallback"]').length,
+              text: card.textContent,
+            };
+          }
+          return {off: read(false), on: read(true)};
+        }""", two_ver)
+        assert export_ui["off"]["params"] == 0
+        assert "未开启自动导出" in export_ui["off"]["text"]
+        assert export_ui["on"]["params"] == 1
+        # 首版不使用兜底策略，只有克隆版渲染 cover_fallback
+        assert export_ui["on"]["fallback"] == 1
+        assert export_ui["off"]["fallback"] == 1
+        browser.close()
+
+
+def test_history_child_rows_show_both_ids_and_cleanup_for_finished_jobs():
+    """子任务行显示「主任务 ID + 子任务 job id」，且成功任务也有清理入口。"""
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"Chromium 不可用：{exc}")
+        page = browser.new_page()
+        page.set_content("<html><body></body></html>")
+        page.add_script_tag(path=str(STATIC / "view.js"))
+
+        state = {
+            "history": [
+                {"id": "b1", "schema_version": 2, "kind": "batch", "mode": "batch",
+                 "status": "succeeded", "params": {}, "jobs": [
+                     {"id": "b1-j01", "sequence": 1, "status": "succeeded",
+                      "series_dir": r"D:\短剧\剧A", "draft_name": "d1",
+                      "params": {"profiles": ["presets_a"]}},
+                     {"id": "b1-j02", "sequence": 2, "status": "failed",
+                      "series_dir": r"D:\短剧\剧B", "draft_name": "d2",
+                      "params": {"profiles": ["presets_b"]}},
+                 ]},
+                {"id": "v1-ok", "mode": "batch", "status": "succeeded",
+                 "series_dir": r"D:\短剧\剧C", "draft_name": "d0", "params": {}},
+                # 普通清理（不含草稿）：中间文件虽零残留，但草稿仍在 → 入口必须保留
+                {"id": "v1-partial", "mode": "batch", "status": "succeeded",
+                 "series_dir": r"D:\短剧\剧D", "draft_name": "d3", "params": {},
+                 "cleaned_at": "2026-12-01T00:00:00", "cleaned_count": 0,
+                 "cleaned_include_drafts": False, "cleaned_residual": 0},
+                # 连草稿清理且零残留 → 彻底清理，入口收起
+                {"id": "v1-full", "mode": "batch", "status": "succeeded",
+                 "series_dir": r"D:\短剧\剧E", "draft_name": "d4", "params": {},
+                 "cleaned_at": "2026-12-01T00:00:00", "cleaned_count": 5,
+                 "cleaned_include_drafts": True, "cleaned_residual": 0},
+            ],
+            "historyQuery": "", "historyStatus": "all", "historyPage": 1,
+        }
+        out = page.evaluate("""(state) => {
+          document.body.innerHTML = View.history(state);
+          const rows = Array.from(document.querySelectorAll('tr.batch-child-row'));
+          const rowOf = (id) => document.querySelector(`tr[data-run="${id}"]`);
+          return {
+            parents: Array.from(document.querySelectorAll('.batch-id-parent')).map(x => x.textContent),
+            children: Array.from(document.querySelectorAll('.batch-id-child')).map(x => x.textContent),
+            oldChip: document.querySelectorAll('.batch-id .batch-seq').length,
+            j01Clean: document.querySelectorAll('[data-clean-run][data-job="b1-j01"]').length,
+            j02Clean: document.querySelectorAll('[data-clean-run][data-job="b1-j02"]').length,
+            v1Clean: document.querySelectorAll('[data-clean-run="v1-ok"]').length,
+            partialClean: document.querySelectorAll('[data-clean-run="v1-partial"]').length,
+            fullClean: document.querySelectorAll('[data-clean-run="v1-full"]').length,
+            fullDone: rowOf('v1-full') ? rowOf('v1-full').textContent.includes('已清理') : false,
+            partialChip: rowOf('v1-partial') ? rowOf('v1-partial').textContent.includes('中间文件已清理') : false,
+            rowCount: rows.length,
+          };
+        }""", state)
+        assert out["parents"] == ["b1", "b1"]
+        assert out["children"] == ["b1-j01", "b1-j02"]
+        assert out["oldChip"] == 0
+        assert out["j01Clean"] == 1, "成功的子任务也应有清理入口"
+        assert out["j02Clean"] == 1
+        assert out["v1Clean"] == 1, "成功的单剧任务也应有清理入口"
+        assert out["partialClean"] == 1, "普通清理后草稿仍在，必须保留清理入口"
+        assert out["partialChip"] is True, "普通清理应标注『中间文件已清理』而非笼统已清理"
+        assert out["fullClean"] == 0, "连草稿清理且零残留才收起入口"
+        assert out["fullDone"] is True
+        assert out["rowCount"] == 2
         browser.close()

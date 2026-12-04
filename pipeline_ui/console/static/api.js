@@ -54,12 +54,18 @@
     start: (payload) => post("/api/run/start", payload),
     stop: () => post("/api/run/stop", {}),
     runs: () => get("/api/runs"),
+    uiAdmission: () => get("/api/ui/admission"),
+    runUiAdmission: () => post("/api/ui/admission/run", {}),
     runDetail: (id, childId) => get("/api/runs/" + encodeURIComponent(id)
       + (childId ? "?child=" + encodeURIComponent(childId) : "")),
     rerun: (id, scope) => post("/api/runs/" + encodeURIComponent(id) + "/rerun", { scope: scope || "all" }),
     deleteRun: (id) => post("/api/runs/" + encodeURIComponent(id) + "/delete", {}),
-    cleanRun: (id, includeDrafts) => post("/api/runs/" + encodeURIComponent(id) + "/clean", {
-      include_drafts: !!includeDrafts
+    deleteManualOps: (ids, all) => post("/api/manual-ops/delete", {
+      ids: ids || [], all: !!all
+    }),
+    cleanRun: (id, includeDrafts, jobId) => post("/api/runs/" + encodeURIComponent(id) + "/clean", {
+      include_drafts: !!includeDrafts,
+      job_id: jobId || ""
     }),
     deleteExternal: (id) => post("/api/external/delete", { id: id }),
     runExportOnly: (payload) => post("/api/run/export-only", payload),

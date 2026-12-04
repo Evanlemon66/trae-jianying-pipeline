@@ -1,4 +1,4 @@
-# 交接契约（Handoff Contract v1.1）
+# 交接契约（Handoff Contract v1.2）
 
 阶段之间只通过**目录 + `job.json`** 交接，不依赖对话上下文。同一部剧可以在豆包做 Stage 1/2、在 Trae 跑 pipeline、由第三方只调用发布，三方读同一份文件即可对齐。
 
@@ -70,11 +70,11 @@
 | `sizes` | object | `horizontal` / `vertical` 精确像素 |
 | `titles.file` | string | `02_titles/titles.json` |
 | `titles.count` | number | 12 的整数倍，且只有两种合法值：`12`（仅 T 策划层）/ `24`（T + N 投放层，默认）；其它数量非法。N 层条目必须带 `group="N"`，T 层可省略（缺省 `A`） |
-| `titles.spec_version` | string \| null | 元信息：本批候选按哪套规范生成（如 `title-spec-v4.4`），供以后统计；**不参与校验**，缺失按 `legacy` 理解，不迁移、不回写 |
+| `titles.spec_version` | string \| null | 元信息：本批候选按哪套规范生成（如 `title-spec-v4.7`），供以后统计；**不参与校验**，缺失按 `legacy` 理解，不迁移、不回写 |
 | `titles.gate` | string | 枚举只有 `pending` / `done` 两值；禁止自造（如 `selected`），违规用 `validate --fix` 修复 |
 | `titles.prompt_file` | string \| null | `02_titles/prompt.txt`，实际发出的提示词 |
 | `titles.prompt_sha256` | string \| null | 提示词快照校验 |
-| `titles.prompt_version` | string | 默认 `title-spec-v4.4` |
+| `titles.prompt_version` | string | 默认 `title-spec-v4.7` |
 | `titles.selected` | array | 门禁后三条：`{slot, title_id, title}` 对象数组；禁止字符串/数字数组，违规用 `validate --fix` 修复。三条 `title_id` 必须各自存在于 `titles.json` 候选集合（`T1–T12` / `N1–N12`，不限定前缀）且互不重复。**只承载第一组（A）的 3 个封面位**；多组结果见 `titles.selected_groups`（§4.1） |
 | `titles.selected_groups` | array | 多账号分组选择结果：`[{group, picks:[{slot,title_id,title}×3]}, …]`，组序即版本序（A→`presets_a`）；跨组允许重复、组内不可重复。`select --groups` 写入、`ingest` 从 `selection.json` 读入，`validate` 校验结构/3 项/组内不重复/编号存在/首组与 `selected` 一致 |
 | `titles.selected_at` | string \| null | 门禁时间 |
@@ -85,7 +85,7 @@
 | `prompts.file` | string | `03_prompts/prompts.json` |
 | `prompts.channel` | string \| null | `doubao-jimeng` / `volcano-ark` / `trae-host` |
 | `prompts.count` | number | `4 × 组数`：单账号 `4`，A+B 两账号 `8`；必须等于 `items` 实际条数 |
-| `prompts.items` | array | 每组 4 条（`group` 缺省 `A`），每条带 `slot` ∈ `1/2/3/vertical`；每组四槽必须齐全，Stage 2 兜底用 |
+| `prompts.items` | array | 每组 4 条（`group` 缺省 `A`），每条带 `slot` ∈ `1/2/3/vertical`；每组四槽必须齐全。`prompt-spec-v3` 每条另带完整标题、赛道、钩子、视觉主张、独有元素、12 轴风格卡、唯一风格签名与差异说明，见 §4.1；旧数据缺少新增字段不阻断 |
 | `video.path` | string \| null | 唯一 mp4 时写入（任务目录内相对路径） |
 | `video.source` | string \| null | 原文件名 |
 | `video.candidates_count` | number | 发现多个 mp4 时的数量 |
@@ -179,7 +179,7 @@
     "gate": "pending",
     "prompt_file": "02_titles/prompt.txt",
     "prompt_sha256": "...",
-    "prompt_version": "title-spec-v4.4",
+    "prompt_version": "title-spec-v4.7",
     "selected": [],
     "selected_at": null
   },
@@ -237,6 +237,8 @@
 | 3 | 守护挡身 | `T3` | `cover_03_guard.png` |
 | vertical | 胸像逆光 | 不参与默认映射 | `cover_04_vertical.png` |
 
+以上 `composition` 是历史兼容标签，不代表固定摄影模板：`爆点仰拍` 只表示爆点定格，`胸像逆光` 只表示竖版情绪主视觉。真实视角、景别、机位、几何、焦距、配色和光线以 `prompts.items[].style_card` 为准；同组差异门禁见 `visual-style-spec.md`。
+
 - `create_job` 按 **1-1 / 2-2 / 3-3** 预填 `title_id`，`title` 为 `null`。
 - 门禁完成后写 `titles.selected`（3 项 `{slot,title_id}`），并回填 `cover_map[].title_id` / `title`，`gate=done`。
 - **硬约束**：`titles.gate` 只能是 `pending` / `done`，禁止自造枚举（把「已选定」写成 `gate="selected"` 是常见错误）；`titles.selected` 必须是 3 个对象 `{slot,title_id,title}`，禁止字符串/数字数组。已落盘的违规形态用 `validate --job <cover_job> --fix` 修复（规范化 gate/selected、记一条 `validate_fix` history），不要手改文件。
@@ -251,34 +253,44 @@
 - **组数由选择决定**：门禁用**分组选择表达式**（语法唯一标准见 `title-spec.md` §9.6）：`t1 t2 n1，t5 t9 n12` = 2 组，组内 3 个编号按封面 1/2/3 顺序，组间用 `，` 或 `；`；T/N 可混选、大小写不敏感；**跨组允许重复**（两组选同样 3 条 = 同标题视觉 A/B 测试），组内不可重复；只选一段 = 单组。
 - **组名与预设按序对应**：组按顺序自动命名 A/B/C…，组序即版本序（第一组 → `presets_a`，第二组 → `presets_b`）；版本判定 job 优先、prompts 兜底（job 的 `titles.selected_groups` / `prompts.items` / `workflow.preset_profile`，缺失才回落 prompts.json）。
 - **落盘字段**：`titles.selected` 保持第一组（A）的 3 项 `{slot,title_id,title}`（向后兼容，`cover_map` 同步回填）；多组结果写 **`titles.selected_groups`**：`[{group, picks:[{slot,title_id,title}×3]}, …]`，竖版每组独立绑定。`select --groups` 直接写入、`ingest` 从 `02_titles/selection.json`（`{"groups":[{"group":"A","picks":["T1","T2","N1"]}, …]}`）读入，`validate` 校验结构、每组 3 项、组内不重复、编号存在于候选池、首组与 `selected` 一致。
-- **封面与提示词按组展开**：每组独立出 4 条提示词（3 横 + 1 竖，`group` + `slot`），`prompts.count = 4 × 组数`、每组四槽齐全；**第二组封面必须使用第二组选中的标题**（不再默认与 A 组同标题）；两组选中相同标题时才走「同标题 + 视觉加码」（`cover-spec.md` §二.5）。账号封面文件命名与门禁见 §4 末条。
+- **封面与提示词按组展开**：每组独立出 4 条提示词（3 横 + 1 竖，`group` + `slot`），`prompts.count = 4 × 组数`、每组四槽齐全；**第二组封面必须使用第二组选中的标题**；同标题跨组走「同事实 + 不同视觉路线」A/B，不再同构图加码（`cover-spec.md` §二.5）。账号封面文件命名与门禁见 §4 末条。
+- **逐标题独立风格与提示词（prompt-spec-v3 新写必填）**：每条除 `group/slot/file/composition/size/prompt` 外，还必须写 `title_id/title/track/hook/source/visual_thesis/title_elements/style_card/style_signature/differentiation_note`。`style_card` 按 `visual-style-spec.md` 写全 12 项；任意两张至少 4 轴不同，其中至少 2 个是视角／景别／机位／几何，风格签名全批唯一。禁止共用元素或风格段，只换滤镜／姿势／物件数量不合格；同标题竖版与 A/B 也换真实镜头路线。`composition` 仅保留旧槽位标签，实际镜头以风格卡为准。旧 prompt-spec-v1/v2 仅读取兼容，不自动补齐。
 
-- **候选条目字段表（硬约束）**：每条候选是一个对象，只有 `id`、`text` 必填，其余字段可选、仅审计、不参与校验。
+- **候选条目字段表（硬约束）**：每条候选是一个对象。本地解析的硬门槛只有 `id`、`text`，其余字段不参与旧数据校验；当前写入侧则必须按「必填」列交付现行版本字段，不能把解析兼容当成新写省略理由。
 
 | 字段 | 类型 | 必填 | 语义 | 说明 |
 | --- | --- | --- | --- | --- |
 | `id` | string | **是** | 唯一编号 | 形态 `字母前缀+序号`（如 `T1` / `N12`），大写、同批唯一、不限前缀。**唯一规范编号字段**；`title_id` 仅旧数据读取兼容，写入方禁止产出 |
 | `text` | string | **是** | 标题全文 | **唯一规范正文字段**；`title` 仅旧数据读取兼容，写入方禁止产出；两字段并存时以 `text` 为准 |
 | `group` | string | 否 | **候选层标识**（`A` / `N`） | 缺省按 `A`（T 策划层）；N 投放层条目（`N1—N12`）写 `"group":"N"`。仅审计、不参与校验；发布账号组由 `selection.json` / `selected_groups` / `prompts.items[].group` 表达，不能从本字段推导 |
+| `track` | string | v4.6 新写必填 | 主赛道 ID | 六值之一：`family_ethics` / `beachcombing` / `hunting_mountain` / `apocalypse_storage` / `fantasy_system` / `hidden_identity`；必须与顶层 `track_decision.primary` 一致，旧数据缺失不阻断解析 |
 | `chars` | number | 否 | 字数（版1/2 60—80，版3 55—70） | 仅审计，不校验 |
 | `plan` | string \| number | 否 | 方案号（1/2/3） | 仅审计 |
 | `version` | string \| number | 否 | 版本号（1—4，4=机制版） | 仅审计 |
-| `hook` | string | 否 | 钩子手法 / 机制族（M1—M8） | 仅审计 |
-| `face_slap` | string | 否 | 打脸式 | 仅审计 |
-| `source` | string | 否 | 简介出处原句（或摘要） | 仅审计 |
+| `hook` | string | v4.6+ 新写必填 | 赛道主钩子／副钩子／机制族 | 主钩子写 `FAM-H1—H12` / `SEA-H1—H12` / `HUNT-H1—H12` / `END-H1—H12` / `CULT-H1—H12` / `ID-H1—H12`；v4.7 起必须属于 `track-spec.md` §2.1 的 `opening`；T 层可追加一个四类因果组合内的同赛道副钩子，版4再追加 `+M1—M8`；全池主钩子原则上 ≥8 种、同 ID ≤3 次 |
+| `hook_role` | string | v4.7 新写必填 | 主钩子角色 | 固定 `opening`；不得把 `escalation/closing` 伪标成主钩子角色 |
+| `secondary_hook_role` | string | 有副钩子必填 | 副钩子角色 | `opening` / `escalation` / `closing`；无副钩子可省略 |
+| `beat_count` | number | v4.7 新写必填 | 有效事实爆点数 | 按 `title-spec.md` §4.1 的版本区间填写；不含伪爆点、留白、反问或 M 族标签 |
+| `combo_type` | string \| null | v4.7 新写必填 | 主副钩子因果类型 | 仅 `pressure_to_choice` / `mechanism_to_result` / `evidence_to_truth` / `identity_to_relation`；无副钩子写 `null` |
+| `combo_note` | string | 有副钩子必填 | 因果说明 | 用一句「因为……所以……」写清主副钩子如何连接；无法说明就删除副钩子 |
+| `opening_pattern` | string | v4.7 新写必填 | 前 15 字开场模式 | 六值之一：`pressure_action` / `abnormal_result` / `identity_misread` / `evidence_anomaly` / `time_window` / `choice_dilemma` |
+| `opening_15` | string | v4.7 新写必填 | 前 15 字原文 | 供语义签名去重；不能只截取后再让实际标题改头 |
+| `face_slap` | string | 否 | 赛道收束／打脸式 | 历史字段名保留；可写真相、边界、守护、成长、资格等非打脸收束 |
+| `source` | string | v4.6 新写必填 | 简介出处原句 | 供事实核验与 Stage 2 逐标题提示词使用；旧数据缺失不阻断 |
 | `scores` | array[7] | 是（12 / 24 条全给） | 七维分项，每项 0—5，顺序同 `scorecard.md`（第一眼/与我有关/信息缺口/情绪峰值/具体画面/新鲜程度/内容兑现） | **规范形态只有 7 元素数组**；候选池 12 条（仅 T）或 24 条（T+N）必须逐条给出，缺一条按缺评分处理。`scores` 为 dict、或旧别名 `score`（dict）都只是旧数据读取兼容，写入方禁止产出 |
 | `total` | number | 否 | 七维总分（缺省按 `scores` 求和） | 仅审计 / 排序 |
 | `rec` | boolean | 否 | 是否推荐（人工标注） | 仅审计；推荐池以顶层 `summary.recommended` 为准 |
 | `std` | string | 否 | 平台规范标识（N 组条目常用） | 仅审计 |
 | `slot` | number | 否 | 门禁槽位 | **工具写入字段**：`select` / `ingest` 会在 `titles.json` 原位重写（先清空再按选中项回填）；写入方不必产出，也不可依赖它做业务判断 |
 
+- **v4.7 审计字段兼容**：`hook_role/secondary_hook_role/beat_count/combo_type/combo_note/opening_pattern/opening_15` 是新写入侧的内容质检要求，不改变本地解析硬门槛。旧 `titles.json` 缺这些字段仍按原规则读取，不自动补值、不迁移、不因缺字段失效；只有生成新候选时必须按 `title-spec-v4.7` 写全并保证屏上标题与 JSON 一致。
 - **评分用途（竖版自动绑定）**：`scores` 是竖版封面自动选标题的打分依据——从 `titles.selected` 的**三条**里取总分最高的一条绑定 `vertical_cover.title_id`，同分取 `selected` 中靠前的一条。**比较范围严格限定在这三条选中项内，绝不遍历全部 12/24 条候选**（未选中项分数再高也不参与）；`vertical_cover.title_id` 已人工指定时保留原值。`auto` 兜底选分与竖版绑定使用同一套总分口径（条目 `total` 优先，缺省按分项合计），保证同一数据在两处算出的分数一致。
-- **顶层元信息**：`series`、`spec_version`（规范名；`spec` 仅旧数据兼容）、`generated_at`、`gate`、`summary{count_t, count_n, count_b, recommended}`、`selected_at`、`selected_by`。其中 `summary.recommended` 是编号字符串数组，仅作 `auto` 兜底推荐池；`summary.count_t` / `summary.count_n` 仅审计；`summary.count_b` 只对存量旧数据有意义，新写入应为 0 或不写。
+- **顶层元信息**：`series`、`spec_version`（规范名；`spec` 仅旧数据兼容）、`track_decision`、`generated_at`、`gate`、`summary{count_t, count_n, count_b, recommended}`、`selected_at`、`selected_by`。`title-spec-v4.7` 的 `track_decision` 新写必填，结构为 `{primary,secondary,subtrack,confidence,evidence,reason}`；`evidence` 是简介原句数组，主赛道只能一个。旧数据缺失不阻断。`summary.recommended` 是编号字符串数组，仅作 `auto` 兜底推荐池；`summary.count_t` / `summary.count_n` 仅审计；`summary.count_b` 只对存量旧数据有意义，新写入应为 0 或不写。
 - **候选容器唯一（硬约束）**：候选只允许放在三处之一——`{"items":[...]}`（现行）、`{"titles":[...]}`（旧版）、裸数组；同文件同时存在时以 `items` 为准、`titles` 次之。**禁止新增任何其它顶层候选容器**：需要 24 条（T+N）就全部放进**同一个数组**，不允许另起 `placement`、`extra_titles` 之类第二个数组各装 12 条（`placement` 属规范外写法，历史上由写入方自造，契约不承认）。
 - 读取侧兼容（`job_manifest._load_titles_payload`，全仓唯一解析入口）：对规范外顶层数组只做保守兜底——数组内每条都是 `{id: <合法编号>}`、长度为 12 的整数倍、且编号不与主集合重叠时才并入候选并打印 `[warn]`；长度不合规跳过并告警，与主集合重叠按重复副本忽略并告警。兜底只为消化存量数据，**写入侧不得再产出规范外容器**。
 - 文件名容错：`04_covers/` 内可用任意文件名（`cover_01_hit` / `封面图1` / `T2 封面` / `竖版` …），`ingest` 按「竖版宽高比/名称提示优先，横版按文件名编号 1/2/3，否则自然顺序」识别并**改名到契约名**，改名记录写入 `history` 与 `report.renamed`。
 - **多账号封面（可选扩展）**：基础 4 张（契约名）始终保留；某个账号需要自己的封面时，用后缀式 `cover_01_hit_<账号>.png` / `cover_04_vertical_<账号>.png`，或目录式 `04_covers/<账号>/cover_01_hit.png`。目录名带 `_group` / `-group` / `组` 会归一（`b_group` → `b`），目录内文件再带 `_B` 后缀也可识别（线上实际形态 `04_covers/b_group/cover_01_hit_B.png`）。账号图**不参与**基础契约识别与改名（避免 8/12 张互相覆盖）。门禁只要求「基础 4 张齐全」（数量可 >4），且每个出现过的账号 4 张齐全；完全没配的账号继续复用基础封面。
-- **版本封面绑定（硬约束）**：每个版本草稿的封面必须取该账号组的竖版图——A 版 = `job.vertical_cover`（`04_covers/cover_04_vertical.*`），B/C 版 = `04_covers/<账号>/`（或 `cover_04_vertical_<账号>.*`）里的竖版图，由 `job_manifest.resolve_profile_cover(job_dir, 组名)` 统一解析。克隆（`rebase_presets` / watcher 补克隆）、重建（按版本重跑）都必须重写草稿的 `cover` composition + `draft_cover.jpg`；**找不到组封面时绝不复用源草稿封面**：先用本片视频抽帧兜底（台账记 `cover.source=frame`，不冒充生成图），没有可抽帧的视频就硬失败，报出缺的组与张数。`draft_cover.jpg` 是目录级文件，复制草稿天然共用，故只在克隆/重建入口补齐，导出阶段不二次改写。**竖版封面元素完整性（P0 验收项）**：竖版与横版同一套要求，人物/动物/关键道具/场景元素必须齐全完整，不得因竖幅裁切而缺失元素、切边、只露局部或展示不完整；判定基准是竖版扣掉顶部标题占位后的安全画面区，凡"横版有、竖版没有"或"竖版被裁掉一部分"的成图一律不合格，详见 `cover-spec.md` 硬约束第 8 条。
+- **版本封面绑定（硬约束）**：每个版本草稿的封面必须取该账号组的竖版图——A 版 = `job.vertical_cover`（`04_covers/cover_04_vertical.*`），B/C 版 = `04_covers/<账号>/`（或 `cover_04_vertical_<账号>.*`）里的竖版图，由 `job_manifest.resolve_profile_cover(job_dir, 组名)` 统一解析。克隆（`rebase_presets` / watcher 补克隆）、重建（按版本重跑）都必须重写草稿的 `cover` composition + `draft_cover.jpg`；**找不到组封面时绝不复用源草稿封面**：先用本片视频抽帧兜底（台账记 `cover.source=frame`，不冒充生成图），没有可抽帧的视频就硬失败，报出缺的组与张数。`draft_cover.jpg` 是目录级文件，复制草稿天然共用，故只在克隆/重建入口补齐，导出阶段不二次改写。**竖版封面元素完整性（P0 验收项）**：竖版必须完整兑现自己的 `title_id` 与提示词，人物／动物／关键道具／场景／关系元素不得因竖幅裁切缺失或只露局部；判定基准是扣掉顶部标题占位后的安全画面区。与横版同标题时核心元素不得缺失；绑定另一最高分标题时以竖版自己的提示词为准，禁止混入其他标题元素，详见 `cover-spec.md` 硬约束第 8 条。
 - **导出失效标记**：草稿重建/克隆发布后写 `_export_stale.json`，watcher 不再认旧 mp4；导出成功才清除。重建后旧成品不覆盖，按 §2.1 改名为 `.v<n>` 三件套保留。
 - **多版本成品**：基础版成品记顶层 `video.export_file`（基础版聚合），各版本成品记 `video.outputs.<版本>`（`{draft, export_dir, export_file, size_bytes, state, exported_at, history[]}`）；旧 `video.account_outputs[]` 仅作存量读取兼容。命名与反查规则见 §2.1。
 
@@ -290,7 +302,7 @@ Stage 2 单独执行、且调用方没传参数时，按下列顺序回查：
 | --- | --- |
 | 标题 | `titles.gate=done` 用 `selected` → 未过门禁但有 `titles.json`（含评分）时按兜底模式自动选 3 条：**推荐模式**（默认，`summary.recommended` 推荐池按总分取前 3，不足 3 条从全量补足，推荐池缺失退化为全量评分）/ **评分模式**（全量取前 3）；总分相同推荐条目优先，再平按 内容兑现→信息缺口→情绪峰值；写回 `selected_by="auto"` + `auto_mode` 并追加 history → 无评分数据则报错停下 |
 | 参考图 | 显式参数 → `input.reference_image` → `input.reference_original` → 剧集目录探测 → 空并告警。剧集目录探测以 `job_manifest.detect_reference_image` 为准：文件名精确命中（`封面.png/.jpg/.jpeg/.webp` 等）→ 名字含「封面/cover」（排除海报/横版/logo 等 token 后按自然序取第一）→ 自然序第一张；skill 脚本另带自包含兜底 `drama_cover.detect_cover_from_dir`（仅「`封面.*` 精确名 → 目录首图」两级，无排除规则），供无 `lib/` 环境使用，**不参与 job.json 登记** |
-| 提示词 | 显式参数 → `03_prompts/prompts.json` → `job.json.prompts.items` → `cover_map[slot].prompt` → 由选中标题 + 构图反推 |
+| 提示词 | 显式参数 → `03_prompts/prompts.json` → `job.json.prompts.items` → `cover_map[slot].prompt` → 由选中标题 + 封面位叙事功能 + 逐标题风格卡反推 |
 
 自动选分是可审计的兜底，不是静默代选：`selected_by="auto"` 与 `auto_mode`（recommended/score）会留在 `job.json` 里，用户事后可显式改选（revision 递增，旧封面标 `stale`）。需要严格门禁时用 `resolve --no-auto`，门禁未过直接报错。
 
@@ -600,9 +612,9 @@ edit（剪辑）阶段的「失败几次 / 是否退避 / 是否暂停」只读�
 | 阶段 | 写入 | 产物 | 意义 |
 | --- | --- | --- | --- |
 | Stage 0 | `01_input/`、`job.json` | `synopsis.txt`、`reference.png` | 输入固化进任务区，后续不依赖原始素材位置 |
-| Stage 1 | `02_titles/` | `prompt.txt`（含 sha256）、`titles.json`、`titles.md` | 提示词快照可复现审计；json 是机器交接源；md 是可选人读评审稿，删了不影响流程 |
+| Stage 1 | `02_titles/` | `prompt.txt`（含 sha256）、`titles.json`、`titles.md` | 提示词快照可复现审计；json 顶层保存 `track_decision`，v4.7 逐条保存 `track/hook/hook_role/beat_count/combo_type/opening_pattern/opening_15/scores`（有副钩子再加 `secondary_hook_role/combo_note`）；md 是先赛道卡后候选表的人读评审稿 |
 | 门禁 | 只写 `job.json` + 标注 `titles.json` | `titles.selected`、`selected_by`、`cover_map` 回填；`titles.json` 选中条加 `selected/slot`、顶层记 `gate/selected_at/selected_by` | 最终选定结果只此两处（job.json 为事实源，titles.json 原位标注不复制文本） |
-| Stage 1.5 | `03_prompts/` | `prompts.json` / `prompts.md` | 4 条出图提示词，豆包/火山/Trae 三渠道共用 |
+| Stage 1.5 | `03_prompts/` | `prompts.json` / `prompts.md` | 每组 4 条逐标题独立六段提示词；每条含 `title/track/hook/visual_thesis/title_elements/style_card/style_signature/differentiation_note`，豆包／火山／Trae 三渠道共用 |
 | Stage 2 | `04_covers/` | 3 横版 + 1 竖版 + `derived/`（多账号可加 `<账号>/` 或 `<契约名>_<账号>` 组） | 平台用图；derived 放 YouTube 16:9 等派生尺寸 |
 | pipeline | 只写 `job.json` | `video.export_dir/export_file/draft_name/companions/export_state`；`derived.subtitle_missing` | 只记录导出位置（允许绝对路径，但必须在统一配置的 `export_dir` 之下），不复制 mp4；`05_video/` 留作需要副本时的可选目录。`record_video` 置 `export_state=exported`；`stream_manifest.py clean` 真正删除成品后置 `cleaned`（history 记 `export_cleaned`）。pipeline 每集统计漏字幕，整轮结束经 `update_job(event="subtitle_missing")` 一次落盘；该清单非空时不导出 |
 | Stage 3 | `06_publish/` | `<platform>.json` + `receipts/` | 每平台状态与回执，驱动 `cleanup` 判定；`receipts/` 由 `create_job` 预建占位，内容（回执）只在 Stage 3 首次写入时落盘，缺失不阻断前序阶段 |

@@ -99,8 +99,8 @@ check("闸1.2 clean 自带判定+执行入口",
       {"build_plan", "run", "main"} <= mc_funcs and {"_protected", "_guard"} <= mc_assigned,
       sorted(({"build_plan", "run", "main"} - mc_funcs) | ({"_protected", "_guard"} - mc_assigned)))
 check("闸1.3 archive 自带判定+执行入口",
-      {"archive", "main", "_bundle_of", "_mark"} <= ma_funcs,
-      sorted({"archive", "main", "_bundle_of", "_mark"} - ma_funcs))
+      {"archive", "main", "_series_target", "_mark"} <= ma_funcs,
+      sorted({"archive", "main", "_series_target", "_mark"} - ma_funcs))
 check("闸1.4 verify 自带对账入口",
       {"verify", "main", "check_one"} <= mv_funcs,
       sorted({"verify", "main", "check_one"} - mv_funcs))
@@ -189,6 +189,7 @@ RESTORED_FILES = {"lib/export_lock.py", "pipeline/pipeline.py", "pipeline/series
 # watcher 侧与默认路径仍由闸3.1–3.3 硬拦，这里的白名单只放行本批主题文件。
 OTHER_LINE = {"lib/failure_class.py", "lib/jy_page_detect.py", "pipeline/verify_draft.py",
               "pipeline/jianying_ui.py", "pipeline/stream_manifest.py",
+              "lib/export_bundle.py",
               "pipeline/manual_archive.py", "pipeline/manual_clean.py",
               "pipeline/manual_guard.py", "pipeline/manual_verify.py",
               "pipeline_ui/admission_test.py", "pipeline_ui/jianying_ui.py",
@@ -198,6 +199,7 @@ OTHER_LINE = {"lib/failure_class.py", "lib/jy_page_detect.py", "pipeline/verify_
               "specs/ui-admission-launch/spec.md", "specs/ui-admission-launch/tasks.md",
               "tests/conftest.py", "tests/test_ui_pipeline_gates.py",
               "tests/test_manual_clean_gates.py",
+              "tests/test_ui_pipeline_platform.py",
               "pipeline/doctor.py", "pipeline/export_config.py",
               "pipeline/install_deps.ps1", "pipeline_ui/ocr_locate.py",
               "tests/test_doctor.py",
@@ -400,6 +402,10 @@ for _d in (DRAFTS, EXPORT, ARCH):
 export_config.get_projects_root = lambda: DRAFTS
 export_config.get_export_dir = lambda: EXPORT
 export_config.get_archive_root = lambda: ARCH
+# 剧集目录整体迁移要求「扫描根的直接子级」（防把共享父目录搬进归档池），
+# 这里把两个用例的 series 根登记为有效扫描根。
+export_config.get_watch_roots = lambda: [os.path.join(TMP, "case_archive", "series"),
+                                         os.path.join(TMP, "case_archive_clean", "series")]
 export_lock._LOCK_PATH = os.path.join(TMP, "manual", ".export.lock")
 
 opened = []
@@ -552,8 +558,8 @@ rc_again, out_again = capture(lambda: mc.run("剧C"))
 check("F10 幂等重跑返回 0 且无删除动作",
       rc_again == 0 and "[已删]" not in out_again, (rc_again, out_again))
 
-# ── 功能用例：archive（只搬成品、源目录不动、幂等）────────────────────
-print("\n== 功能用例 archive：只搬成品 bundle / 源目录原地不动 / 幂等 ==")
+# ── 功能用例：archive（删成品/草稿/中间产物 + 剧集目录整体入池 + 幂等）──────
+print("\n== 功能用例 archive：删本地产物 + 剧集目录整体入池 / 幂等 ==")
 aroot = os.path.join(TMP, "case_archive")
 asrc = os.path.join(aroot, "series", "剧D")
 os.makedirs(asrc)
@@ -579,59 +585,66 @@ sys.argv = ["stream_manifest.py", "archive", "--manual", "--job", "剧D", "--dry
 rc_dry, out_dry = capture(sm.main)
 sys.argv = old_argv
 check("A1 CLI archive --manual --dry-run 返回 0", rc_dry == 0, (rc_dry, out_dry))
-check("A2 dry-run 计划搬 A/B 且未动文件",
-      os.path.join(ARCH, "剧D") in out_dry and os.path.isdir(aba) and os.path.isdir(abb), out_dry)
-check("A3 dry-run 明示源剧集目录原地不动", "源剧集目录原地不动" in out_dry, out_dry)
+check("A2 dry-run 列出剧集目录迁移计划，且未动任何文件",
+      os.path.join(ARCH, "剧D") in out_dry and asrc in out_dry
+      and os.path.isdir(aba) and os.path.isdir(abb) and os.path.isdir(dda)
+      and os.path.isfile(os.path.join(asrc, "s1.mp4")), out_dry)
+check("A3 纯归档明示不碰成品/草稿/中间产物", "一律不动" in out_dry, out_dry)
 
 active["on"] = True
 rc_arc, out_arc = capture(lambda: ma.archive("剧D"))
 active["on"] = False
 check("A4 归档返回 0", rc_arc == 0, (rc_arc, out_arc))
-check("A5 成品已搬到归档池", os.path.isdir(os.path.join(ARCH, "剧D"))
-      and os.path.isdir(os.path.join(ARCH, "剧D_b")))
-check("A6 导出根下成品已消失", not os.path.exists(aba) and not os.path.exists(abb))
-check("A7 源剧集目录与源视频原地不动",
-      os.path.isfile(os.path.join(asrc, "s1.mp4"))
-      and not os.path.exists(os.path.join(asrc, "cover_job")))
-check("A8 别处未新建 cover_job / job.json",
-      not os.path.exists(os.path.join(asrc, "cover_job")))
+check("A5 纯归档不删成品：本地成品 A/B 原地保留",
+      os.path.isdir(aba) and os.path.isdir(abb))
+check("A6 纯归档不删草稿：剪映草稿 A/B 原地保留",
+      os.path.isdir(dda) and os.path.isdir(ddb))
+check("A7 剧集目录整体入池、源视频随之迁移、原位置已清空",
+      os.path.isfile(os.path.join(ARCH, "剧D", "s1.mp4")) and not os.path.exists(asrc))
+check("A8 成品未进归档池（剧目录里没有导出 mp4，也没有克隆成品目录）",
+      not os.path.exists(os.path.join(ARCH, "剧D", "剧D.mp4"))
+      and not os.path.exists(os.path.join(ARCH, "剧D_b")))
 with open(sm._manifest_path("剧D"), encoding="utf-8") as f:
     man_d = json.load(f)
-check("A9 清单 versions.a/b=archived 且记了归档目标",
-      all(((man_d.get("versions") or {}).get(p) or {}).get("state") == "archived"
-          and ((man_d["versions"][p].get("archived_to") or "").replace("\\", "/")
-               .startswith(ARCH.replace("\\", "/"))) for p in ("a", "b")),
-      man_d.get("versions"))
-check("A10 顶层 paths.export_file 已指向归档池",
-      (man_d["paths"]["export_file"].replace("\\", "/")
-       .startswith(ARCH.replace("\\", "/"))), man_d["paths"])
+check("A9 清单 paths.source_dir 指向归档池且 versions.a/b=series_archived",
+      (man_d["paths"]["source_dir"].replace("\\", "/")
+       == os.path.join(ARCH, "剧D").replace("\\", "/"))
+      and all(((man_d.get("versions") or {}).get(p) or {}).get("state") == "series_archived"
+              for p in ("a", "b")),
+      man_d)
+check("A10 清单记录归档后的剧集目录位置",
+      (man_d["paths"].get("archived_series_dir") or "").replace("\\", "/")
+      .startswith(ARCH.replace("\\", "/")), man_d["paths"])
 
 rc_arc2, out_arc2 = capture(lambda: ma.archive("剧D"))
-check("A11 幂等重跑返回 0 且全部 skip",
-      rc_arc2 == 0 and "[已搬]" not in out_arc2 and "已归档" in out_arc2, (rc_arc2, out_arc2))
-check("A12 重复归档未破坏归档池", os.path.isdir(os.path.join(ARCH, "剧D")))
+check("A11 幂等重跑返回 0 且未重复搬迁",
+      rc_arc2 == 0 and "[已搬]" not in out_arc2, (rc_arc2, out_arc2))
+check("A12 重复归档未破坏归档池里的剧集目录",
+      os.path.isfile(os.path.join(ARCH, "剧D", "s1.mp4")))
 
 out_buf = io.StringIO()
 with contextlib.redirect_stdout(out_buf):
     ma._mirror(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
-               "剧D", "a", os.path.join(ARCH, "剧D"), asrc)
+               "剧D", "a", os.path.join(ARCH, "剧D"), os.path.join(ARCH, "剧D"))
 check("A13 可选 job 镜像失败只告警", "[warn] job 镜像回写失败" in out_buf.getvalue(),
       out_buf.getvalue())
 
-# 半成品：三件套不全 → 冲突
+# 归档目标已存在 → 冲突中止：不覆盖、不删除、不迁移
 bad = os.path.join(TMP, "case_archive", "series", "剧E")
 os.makedirs(bad)
+with open(os.path.join(bad, "s1.mp4"), "wb") as f:
+    f.write(b"e" * 64)
 bba = os.path.join(EXPORT, "剧E")
-os.makedirs(bba)
-with open(os.path.join(bba, "剧E.mp4"), "wb") as f:
-    f.write(b"x")
+make_bundle(bba, "剧E")
 sm.record("剧E", source_dir=bad, export_file=os.path.join(bba, "剧E.mp4"))
+os.makedirs(os.path.join(ARCH, "剧E"), exist_ok=True)
 rc_bad, out_bad = capture(lambda: ma.archive("剧E"))
-check("A14 三件套不全 → 阻断且不搬", rc_bad == 1 and os.path.isdir(bba) and "三件套不完整" in out_bad,
+check("A14 归档目标冲突 → 中止：成品未删、剧集目录未搬",
+      rc_bad == 1 and "冲突" in out_bad and os.path.isdir(bba) and os.path.isdir(bad),
       (rc_bad, out_bad))
 
-# ── 功能用例：归档并清理（步骤 1 成功才进步骤 2）─────────────────────
-print("\n== 功能用例 archive --clean-after：归档成功才清理 ==")
+# ── 功能用例：归档并清理（清干净才迁剧集目录；冲突则整体中止）─────────────
+print("\n== 功能用例 archive --clean-after：删产物 + 剧集目录入池 ==")
 groot = os.path.join(TMP, "case_archive_clean")
 gsrc = os.path.join(groot, "series", "剧G")
 os.makedirs(gsrc)
@@ -667,21 +680,20 @@ active["on"] = True
 rc_g, out_g = capture(sm.main)
 active["on"] = False
 sys.argv = old_argv
-check("G1 组合流程返回 0 并打印两个步骤",
+check("G1 组合流程返回 0 并打印清理/迁移两个步骤",
       rc_g == 0 and "步骤 1/2" in out_g and "步骤 2/2" in out_g, (rc_g, out_g))
-check("G2 成品已归档且导出根下消失",
-      os.path.isdir(os.path.join(ARCH, "剧G"))
-      and not os.path.exists(gba) and not os.path.exists(gbb))
-check("G3 归档后的成品未被步骤 2 再删",
-      os.path.isfile(os.path.join(ARCH, "剧G", "剧G.mp4"))
-      and os.path.isfile(os.path.join(ARCH, "剧G_b", "剧G_b.mp4")))
+check("G2 本地成品 A/B 均已删除且未进归档池",
+      not os.path.exists(gba) and not os.path.exists(gbb)
+      and not os.path.exists(os.path.join(ARCH, "剧G", "剧G.mp4"))
+      and not os.path.exists(os.path.join(ARCH, "剧G_b")))
+check("G3 剧集目录整体入池，源视频随之迁移",
+      os.path.isfile(os.path.join(ARCH, "剧G", "s1.mp4")))
 check("G4 中间产物与同计划草稿均已清掉",
       not os.path.exists(gjy) and not os.path.exists(gwork)
       and not os.path.exists(gda) and not os.path.exists(gdb))
-check("G5 源剧集目录与源视频原地不动",
-      os.path.isdir(gsrc) and os.path.isfile(os.path.join(gsrc, "s1.mp4")))
+check("G5 原剧集目录位置已清空（整体迁走，不留副本）", not os.path.exists(gsrc))
 
-# 归档失败边界：成品三件套不全 → 步骤 1 阻断 → 步骤 2 整体不执行
+# 封面不卡归档（需求 a）：剧H 缺封面但 mp4 + progress.done 完好 → 应正常归档并清理
 hsrc = os.path.join(groot, "series", "剧H")
 os.makedirs(hsrc)
 with open(os.path.join(hsrc, "s1.mp4"), "wb") as f:
@@ -694,9 +706,8 @@ with open(hmedia, "wb") as f:
 hwork = os.path.join(groot, "pipeline", "_work_h")
 os.makedirs(hwork)
 hba = os.path.join(EXPORT, "剧H")
-os.makedirs(hba)
-with open(os.path.join(hba, "剧H.mp4"), "wb") as f:
-    f.write(b"x")
+# 真·cover-only：mp4 + progress.done 都在，只缺封面 → 应被保留（防误删根因场景）
+make_bundle(hba, "剧H", skip={"cover"})
 hda = os.path.join(DRAFTS, "剧H")
 os.makedirs(hda)
 with open(os.path.join(hda, "draft_content.json"), "w", encoding="utf-8") as f:
@@ -712,18 +723,105 @@ active["on"] = True
 rc_h, out_h = capture(sm.main)
 active["on"] = False
 sys.argv = old_argv
-check("G6 归档阻断时返回非 0 且明示跳过清理",
-      rc_h != 0 and "归档未全部成功" in out_h, (rc_h, out_h))
-check("G7 失败边界：成品 / 中间产物 / 草稿全部原位保留",
-      os.path.isdir(hba) and os.path.isdir(hjy) and os.path.isdir(hwork)
-      and os.path.isdir(hda), out_h)
+check("G6 封面缺失但成品完整 → 归档成功（封面不卡归档）",
+      rc_h == 0 and "步骤 1/2" in out_h and "步骤 2/2" in out_h, (rc_h, out_h))
+check("G7 剧H 成品删除 + 草稿/中间产物清掉 + 剧集目录入池",
+      not os.path.exists(hba)          # 本地成品已删
+      and not os.path.exists(os.path.join(ARCH, "剧H", "剧H.mp4"))  # 成品未入池
+      and not os.path.exists(hda)      # 草稿清掉
+      and not os.path.exists(hjy)      # 中间产物清掉
+      and not os.path.exists(hwork)    # workdir 清掉
+      and not os.path.exists(hsrc)     # 原位置已清空
+      and os.path.isfile(os.path.join(ARCH, "剧H", "s1.mp4")),  # 剧集目录已入池
+      out_h)
+
+# 失败/不完整任务（缺 mp4 + progress，即使有合格封面也不算 cover-only）
+# → 不是「卡在封面的好活」，按用户选的 --clean-artifacts/--include-drafts 照常清理。
+isrc = os.path.join(groot, "series", "剧I")
+os.makedirs(isrc)
+with open(os.path.join(isrc, "s1.mp4"), "wb") as f:
+    f.write(b"i" * 128)
+ijy = os.path.join(isrc, "__jycache__")
+os.makedirs(ijy)
+imedia = os.path.join(ijy, "cache1.mp4")
+with open(imedia, "wb") as f:
+    f.write(b"c" * 128)
+iwork = os.path.join(groot, "pipeline", "_work_i")
+os.makedirs(iwork)
+iba = os.path.join(EXPORT, "剧I")
+# 导出中途死掉：缺 mp4 / progress（有合格封面也救不了，判据在 mp4/progress）
+make_bundle(iba, "剧I", skip={"mp4", "progress"})
+ida = os.path.join(DRAFTS, "剧I")
+os.makedirs(ida)
+with open(os.path.join(ida, "draft_content.json"), "w", encoding="utf-8") as f:
+    json.dump({"materials": {"videos": [{"path": imedia}]}}, f)
+sm.record("剧I", source_dir=isrc, jycache_dir=ijy, workdir=iwork,
+          export_file=os.path.join(iba, "剧I.mp4"), draft_dir=ida)
+
+old_argv = sys.argv
+sys.argv = ["stream_manifest.py", "archive", "--manual", "--job", "剧I",
+            "--clean-after", "--clean-artifacts", "--include-drafts",
+            "--manifest-dir", sm.MANIFEST_DIR, "--archive-root", ARCH]
+active["on"] = True
+rc_i, out_i = capture(sm.main)
+active["on"] = False
+sys.argv = old_argv
+check("G8 失败任务（缺 mp4/progress）同样收尾：残留全删 + 剧集目录入池",
+      rc_i == 0
+      and not os.path.isdir(iba)   # 不完整成品 bundle 清掉
+      and not os.path.isdir(ida)   # 草稿清掉
+      and not os.path.isdir(ijy)   # 中间产物清掉（原位置）
+      and not os.path.isdir(iwork) # workdir 清掉
+      and not os.path.exists(isrc) # 原剧集目录位置已清空
+      and os.path.isfile(os.path.join(ARCH, "剧I", "s1.mp4")),  # 剧集目录已入池
+      (rc_i, out_i))
+
+# 归档异常（目标冲突）但本地成品完整 → preserve 保护，成品与草稿都不得删（防误删）
+jsrc = os.path.join(groot, "series", "剧J")
+os.makedirs(jsrc)
+with open(os.path.join(jsrc, "s1.mp4"), "wb") as f:
+    f.write(b"j" * 128)
+jjy = os.path.join(jsrc, "__jycache__")
+os.makedirs(jjy)
+jmedia = os.path.join(jjy, "cache1.mp4")
+with open(jmedia, "wb") as f:
+    f.write(b"c" * 128)
+jwork = os.path.join(groot, "pipeline", "_work_j")
+os.makedirs(jwork)
+jba = os.path.join(EXPORT, "剧J")
+make_bundle(jba, "剧J")  # 完整三件套：product_ok=True
+jda = os.path.join(DRAFTS, "剧J")
+os.makedirs(jda)
+with open(os.path.join(jda, "draft_content.json"), "w", encoding="utf-8") as f:
+    json.dump({"materials": {"videos": [{"path": jmedia}]}}, f)
+sm.record("剧J", source_dir=jsrc, jycache_dir=jjy, workdir=jwork,
+          export_file=os.path.join(jba, "剧J.mp4"), draft_dir=jda)
+# 制造归档目标冲突：ARCH/剧J 已存在但为空目录（product_ok=False → 状态不一致）
+os.makedirs(os.path.join(ARCH, "剧J"), exist_ok=True)
+
+old_argv = sys.argv
+sys.argv = ["stream_manifest.py", "archive", "--manual", "--job", "剧J",
+            "--clean-after", "--include-drafts", "--manifest-dir", sm.MANIFEST_DIR,
+            "--archive-root", ARCH]
+active["on"] = True
+rc_j, out_j = capture(sm.main)
+active["on"] = False
+sys.argv = old_argv
+check("G9 归档目标冲突 → 整体中止：成品/草稿/中间产物/剧集目录全部原地不动",
+      rc_j != 0 and "冲突" in out_j
+      and os.path.isfile(os.path.join(jba, "剧J.mp4"))  # 成品未删
+      and os.path.isdir(jda)      # 草稿未删
+      and os.path.exists(jwork)   # 中间产物未动
+      and os.path.isfile(os.path.join(jsrc, "s1.mp4")),  # 剧集目录原地保留
+      (rc_j, out_j))
 
 # ── 功能用例：verify（对账 0 残留 → 造残留 → 非 0）───────────────────
 print("\n== 功能用例 verify：对账 / staging / 中间产物引用 ==")
 sm.MANIFEST_DIR = os.path.join(aroot, "manifests")
 rc_v0, out_v0 = capture(lambda: mv.verify("剧D"))
 check("V1 归档后对账 0 残留且返回 0", rc_v0 == 0 and "[残留]" not in out_v0, (rc_v0, out_v0))
-check("V2 对账打印版本状态", "state: a=archived" in out_v0, out_v0)
+check("V2 对账打印版本状态（纯归档 → series_archived）",
+      "state: a=series_archived" in out_v0, out_v0)
 
 os.makedirs(STAGING, exist_ok=True)
 tmpd = os.path.join(STAGING, "剧D_tmp123")
@@ -759,7 +857,10 @@ check("V4 中间产物无引用 → 残留并说明可清理",
       rc_v2 != 0 and vwork in out_v2 and "无任何草稿引用" in out_v2, (rc_v2, out_v2))
 shutil.rmtree(vwork)
 
-# state=cleaned 但成品仍在 → 残留
+# state=cleaned 但成品仍在盘上 → 残留。纯归档本来就把成品留在本地，
+# 直接把 a 版状态改成 cleaned 即构成「状态与磁盘事实不符」的硬证据。
+leftover = os.path.join(EXPORT, "剧D", "剧D.mp4")
+check("V5-pre 纯归档后本地成品仍在盘上", os.path.isfile(leftover))
 with open(sm._manifest_path("剧D"), encoding="utf-8") as f:
     raw = json.load(f)
 raw["versions"]["a"]["state"] = "cleaned"
@@ -768,18 +869,8 @@ with open(sm._manifest_path("剧D"), "w", encoding="utf-8") as f:
 rc_v3, out_v3 = capture(lambda: mv.verify("剧D"))
 check("V5 state=cleaned 但成品仍在 → 残留",
       rc_v3 != 0 and "state=cleaned 但成品仍在盘上" in out_v3, (rc_v3, out_v3))
-
-# 三件套不全 → 残留（把 a 版还原成 archived，删掉封面）
-with open(sm._manifest_path("剧D"), encoding="utf-8") as f:
-    raw = json.load(f)
-raw["versions"]["a"]["state"] = "archived"
-with open(sm._manifest_path("剧D"), "w", encoding="utf-8") as f:
-    json.dump(raw, f, ensure_ascii=False, indent=2)
-cover = os.path.join(ARCH, "剧D", "剧D-封面.jpg")
-if os.path.exists(cover):
-    os.remove(cover)
-rc_v4, out_v4 = capture(lambda: mv.verify("剧D"))
-check("V6 三件套不完整 → 残留", rc_v4 != 0 and "三件套不完整" in out_v4, (rc_v4, out_v4))
+check("V6 cleaned 版本只看成品在不在，封面/三件套不参与对账",
+      "三件套不完整" not in out_v3 and "归档成品不完整" not in out_v3, out_v3)
 
 old_argv = sys.argv
 sys.argv = ["stream_manifest.py", "verify", "--manual", "--job", "剧D",
@@ -798,6 +889,12 @@ check("V8 CLI 无 --manual 时明确拒绝", rc_v8 == 1 and "请加 --manual" in
 check("V9 CLI --scope staging 无需 --job", rc_v9 == 0 and "scope=staging" in out_v9,
       (rc_v9, out_v9))
 check("V10 CLI 非法 --scope 明确拒绝", rc_v10 == 1 and "只支持" in out_v10, (rc_v10, out_v10))
+
+# 残留成品删掉后，「成品已删 + 剧集目录在归档池」应与 cleaned 台账一致
+os.remove(leftover)
+rc_v6b, out_v6b = capture(lambda: mv.verify("剧D"))
+check("V6b 成品删除后对账恢复 0 残留（剧集目录在池内不算缺失）",
+      rc_v6b == 0 and "[残留]" not in out_v6b, (rc_v6b, out_v6b))
 
 bad_open = [p for p in opened
             if "cover_job" in p.replace("/", "\\").split("\\")

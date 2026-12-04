@@ -474,6 +474,66 @@ def test_parent_clean_uses_child_ledgers_not_parent_draft_ownership(console, tmp
     assert "2 个子账本" in result["notes"][0]
 
 
+def test_child_clean_targets_single_job_and_writes_back_marker(
+        console, tmp_path, monkeypatch):
+    """子任务清理只清目标子账本，并把 cleaned_* 标记写回父记录里的对应 job。"""
+    run = _capture_batch(console, console.normalize(_payload(tmp_path)), monkeypatch)
+    run["status"] = "succeeded"
+    run["jobs"][0]["status"] = "failed"
+    run["jobs"][1]["status"] = "succeeded"
+    child_id = run["jobs"][0]["id"]
+    monkeypatch.setattr(runner.Runner, "get_run", staticmethod(lambda rid: run))
+    calls = []
+
+    def fake_clean(rec, include_drafts=False, write_back=True):
+        calls.append((rec["id"], include_drafts, write_back))
+        return {"removed": ["x"], "freed": 10, "planned": [], "blocked": [],
+                "failed": [], "warnings": [], "notes": [], "residual": 0,
+                "residual_drafts": [], "audit_path": "",
+                "cleaned": {"cleaned_at": "2026-11-30T00:00:00", "cleaned_count": 1,
+                            "cleaned_residual": 0}}
+
+    appended = []
+    monkeypatch.setattr(runner.Runner, "_clean_record", staticmethod(fake_clean))
+    monkeypatch.setattr(runner.Runner, "_append_run_record",
+                        staticmethod(lambda rec: appended.append(rec) or True))
+
+    out = console.clean_run(run["id"], include_drafts=False, job_id=child_id)
+
+    assert calls == [(child_id, False, False)]
+    assert appended and appended[0]["jobs"][0]["cleaned_count"] == 1
+    assert "cleaned_count" not in appended[0]["jobs"][1]
+    assert out["removed"] == ["x"]
+
+
+def test_child_clean_rejects_active_or_unknown_job(console, tmp_path, monkeypatch):
+    run = _capture_batch(console, console.normalize(_payload(tmp_path)), monkeypatch)
+    run["status"] = "succeeded"
+    child_id = run["jobs"][0]["id"]
+    monkeypatch.setattr(runner.Runner, "get_run", staticmethod(lambda rid: run))
+    monkeypatch.setattr(runner.Runner, "_clean_record",
+                        staticmethod(lambda *a, **k: (_ for _ in ()).throw(
+                            AssertionError("不该清理"))))
+
+    assert console.clean_run(run["id"], job_id="不存在的子任务") is False
+    run["jobs"][0]["status"] = "running"
+    assert console.clean_run(run["id"], job_id=child_id) == "active"
+    run["jobs"][0]["status"] = "failed"
+    run["status"] = "running"
+    assert console.clean_run(run["id"], job_id=child_id) == "active"
+
+
+def test_draft_version_dirs_enumerates_clones_and_excludes_manual_dirs(tmp_path):
+    """按命名约定枚举「基础版 + 克隆版」，排除中文备份目录和非目录项。"""
+    for name in ("base", "base_b", "base_c", "base_备份", "base_2024备份", "other"):
+        (tmp_path / name).mkdir()
+    (tmp_path / "base_file.txt").write_text("x", encoding="utf-8")
+    got = runner.Runner._draft_version_dirs(str(tmp_path), "base")
+    assert set(got) == {"base", "base_b", "base_c"}
+    # 基础目录不存在、只剩克隆版时也要能枚举到克隆（j01 的实际场景）
+    assert runner.Runner._draft_version_dirs(str(tmp_path), "不存在的基础名") == []
+
+
 def test_real_parent_clean_never_enters_jobs_tree(console, tmp_path, monkeypatch):
     run = _capture_batch(console, console.normalize(_payload(tmp_path)), monkeypatch)
     child = run["jobs"][0]

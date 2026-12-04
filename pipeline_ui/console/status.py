@@ -388,7 +388,30 @@ def _iter_watcher_locks():
 
 
 def _find_watcher_pids():
-    """无心跳时的进程兜底：从命令行里找正在跑 cover_watch.py 的 python 进程。"""
+    """无心跳时的进程兜底：从命令行里找正在跑 cover_watch.py 的 python 进程。
+
+    优先 psutil（纯 Python，约 0.1s）；无 psutil 回退 PowerShell WMI（冷启动 + WMI
+    约 2s+，是历史页加载慢的主因）。判定口径不变：进程名含 python 且命令行含
+    cover_watch.py。安全路径（清理门禁）仍每次实时检测，只是更快。
+    """
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        pids = []
+        try:
+            for p in psutil.process_iter(["pid", "name", "cmdline"]):
+                try:
+                    if "python" not in (p.info.get("name") or "").lower():
+                        continue
+                    if any("cover_watch.py" in str(a) for a in (p.info.get("cmdline") or [])):
+                        pids.append(p.info["pid"])
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return pids
     script = (
         "Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
         "Where-Object { $_.CommandLine -like '*cover_watch.py*' } | "

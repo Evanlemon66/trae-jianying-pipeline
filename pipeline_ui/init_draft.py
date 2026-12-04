@@ -24,6 +24,9 @@ import os, sys, glob, time, unicodedata, re
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(0, os.path.normpath(os.path.join(_HERE, '..', 'pipeline')))
+sys.path.insert(0, os.path.normpath(os.path.join(_HERE, '..', 'lib')))
+
+import job_manifest as jm  # noqa: E402
 
 from pipeline import (
     create_empty_draft,
@@ -33,6 +36,7 @@ from pipeline import (
     find_preset_by_name,
     resolve_presets,
     save_draft,
+    set_cover_composition,
     set_draft_cover,
     write_preset_manifest,
     DRAFT_ROOT,
@@ -169,11 +173,11 @@ def parse_video_range(spec, total):
 COVER_IMAGE_EXTS = ('.png', '.jpg', '.jpeg', '.webp')
 
 
-def find_series_cover(video_dir, allow_any_image=False):
+def find_series_cover(video_dir, allow_any_image=False, profile=None):
     """在剧目录里找现成封面图，返回路径或 None。
 
-    前两级与 `pipeline/batch_runner.py` 的封面自动探测一致；第三级「目录里任意图片」
-    在 UI 链路里是开关（默认关闭），开启时才兜底，避免随便拿一张图当封面。
+    首组是 b/c 时先取该组自己的竖版封面（与克隆版口径一致），再走通用顺序；
+    默认组/A 组行为不变。其余级别与 `pipeline/batch_runner.py` 的封面自动探测一致：
       1) `cover_job/04_covers/cover_04_vertical.<ext>`  —— 封面契约图（drama-cover-builder 产物）
       2) `封面.<ext>`
       3) 目录下任意图片按文件名排序取第一张（仅 allow_any_image=True 时）
@@ -181,6 +185,18 @@ def find_series_cover(video_dir, allow_any_image=False):
     """
     if not video_dir or not os.path.isdir(video_dir):
         return None
+
+    key = str(profile or "").strip().lower()
+    if key.startswith("presets_"):
+        key = key[len("presets_"):]
+    for suf in ("_group", "-group", "组"):
+        if key.endswith(suf):
+            key = key[: -len(suf)].strip("_-")
+            break
+    if key and key not in ("a", "base"):
+        p = jm.resolve_profile_cover(os.path.join(video_dir, "cover_job"), profile)
+        if p:
+            return p
 
     # 1) 封面契约竖版图
     for ext in COVER_IMAGE_EXTS:
@@ -353,12 +369,24 @@ def init_draft(draft_name: str = None,
         _phase('发布前时间线裁剪')
 
     # ── Step 3.6: 封面（① 上传 > ② 剧目录契约图/封面.* > ③ 任意图（开关）> ④ 抽帧）──
-    cover_src = cover_image or find_series_cover(video_dir, allow_any_image=cover_any_image)
+    cover_src = cover_image or find_series_cover(
+        video_dir, allow_any_image=cover_any_image, profile=preset_profile)
     if cover_src:
         if cover_image:
             print(f"  🖼️ 封面来源：上传图 {os.path.basename(cover_src)}")
         else:
             print(f"  🖼️ 封面来源：剧目录现成图 {os.path.basename(cover_src)}（未上传封面）")
+        # 只写 draft_cover.jpg 不够：剪映 5.9 打开草稿时若顶层 cover 字段为 None，
+        # 会用首帧覆盖 draft_cover.jpg（实测 cover_job 设计图 1080x1920 被换成
+        # 405x720 首帧）。必须同时建 composition 材质 + 顶层 cover 字段，并随
+        # 下方 save_draft 一起落盘，设计封面才能活到导出成品上（与串流侧同口径）。
+        try:
+            comp_ok = set_cover_composition(draft, stage_dir, cover_src)
+        except Exception as e:
+            comp_ok = False
+            print(f"  ⚠️ 封面 composition 异常（已忽略，继续发布）: {e}")
+        if not comp_ok:
+            print("  ⚠️ 封面 composition 未写入：剪映打开草稿时可能用首帧覆盖封面")
         try:
             cover_ok = set_draft_cover(stage_dir, cover_image=cover_src)
         except Exception as e:
@@ -380,6 +408,13 @@ def init_draft(draft_name: str = None,
         if cover_ok:
             print(f"  🖼️ 封面来源：首集抽帧 {os.path.basename(episodes[0])}"
                   "（未上传封面、剧目录无现成图）")
+            # 抽帧结果同样要建 composition：否则剪映打开草稿会用第 0 帧覆盖掉
+            # 智能选帧挑出来的封面。
+            try:
+                set_cover_composition(draft, stage_dir,
+                                      os.path.join(stage_dir, 'draft_cover.jpg'))
+            except Exception as e:
+                print(f"  ⚠️ 抽帧封面 composition 异常（已忽略，继续发布）: {e}")
         else:
             print("  ⚠️ 抽帧封面失败，继续（导出将用剪映默认首帧封面）")
     _phase('写入封面')

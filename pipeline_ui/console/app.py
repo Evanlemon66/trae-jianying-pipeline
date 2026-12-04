@@ -128,6 +128,13 @@ def _audit(entry):
         pass
 
 
+def _manual_op_key(rec):
+    """单条归档/清理记录的稳定标识：时间 + 动作 + 草稿集合。"""
+    ds = rec.get("drafts") or ([rec.get("draft")] if rec.get("draft") else [])
+    return "|".join([str(rec.get("ts") or ""), str(rec.get("action") or ""),
+                     ",".join(sorted(str(d) for d in ds))])
+
+
 def _read_manual_ops(limit=100):
     """从 audit.jsonl 读取手工归档/清理执行记录（event==execute），倒序。"""
     if not os.path.isfile(AUDIT_FILE):
@@ -145,11 +152,48 @@ def _read_manual_ops(limit=100):
                     continue
                 if rec.get("event") != "execute":
                     continue
+                rec["id"] = _manual_op_key(rec)
                 out.append(rec)
     except OSError:
         return []
     out.sort(key=lambda r: str(r.get("ts") or ""), reverse=True)
     return out[:limit]
+
+
+def _delete_manual_ops(ids, all_=False):
+    """删除 audit.jsonl 中指定的 execute 记录（all_=True 清空全部），返回删除条数。
+
+    只删 event=="execute" 的行，plan 等其他审计行原样保留，保证可回溯。
+    """
+    want = {str(x) for x in (ids or []) if str(x).strip()}
+    if (not all_ and not want) or not os.path.isfile(AUDIT_FILE):
+        return 0
+    kept, removed = [], 0
+    try:
+        with open(AUDIT_FILE, encoding="utf-8") as f:
+            for line in f:
+                s = line.rstrip("\r\n")
+                if not s.strip():
+                    continue
+                try:
+                    rec = json.loads(s)
+                except ValueError:
+                    kept.append(s)
+                    continue
+                if rec.get("event") == "execute" and (
+                        all_ or _manual_op_key(rec) in want):
+                    removed += 1
+                    continue
+                kept.append(s)
+        if removed:
+            tmp = AUDIT_FILE + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                for s in kept:
+                    f.write(s + "\n")
+            os.replace(tmp, AUDIT_FILE)
+    except OSError:
+        return 0
+    return removed
 
 
 def _plan_args(action, draft, *, intermediates_only=False, include_drafts=False,
@@ -159,7 +203,10 @@ def _plan_args(action, draft, *, intermediates_only=False, include_drafts=False,
     args = [cmd, "--manual", "--job", draft]
     if action == "archive_clean":
         args.append("--clean-after")
-    if intermediates_only:
+        # archive_clean 默认只清中间产物（成品已归档进池）；连成品才是显式开关。
+        if not intermediates_only:
+            args.append("--clean-artifacts")
+    elif intermediates_only:
         args.append("--intermediates-only")
     if include_drafts:
         args.append("--include-drafts")
@@ -171,13 +218,19 @@ def _plan_args(action, draft, *, intermediates_only=False, include_drafts=False,
 
 
 def _steps_result(action, rc, text):
-    """把一次 CLI 的返回码拆成步骤结论；归档阻断时清理步骤不执行。"""
+    """把一次 CLI 的返回码拆成步骤结论（archive_clean 不再硬绑：archive 失败也跑 clean）。
+
+    2026-12-01 改动前：archive 失败会「跳过清理」，clean_rc=None。
+    改动后：clean 永远独立执行（有独立校验，不会误删），所以：
+      - archive_rc = rc（archive 会把 rc 拉高）；
+      - clean_rc = rc if text 显示 clean 失败，否则 0（clean 本身退出码不会拉高整体）。
+    """
     if action != "archive_clean":
         return [{"step": action, "exit_code": rc}]
-    skipped = "归档未全部成功" in text
-    ran = "步骤 2/2" in text
-    archive_rc = rc if (skipped or not ran) else 0
-    clean_rc = None if (skipped or not ran) else rc
+    # archive 子命令把整体 rc 拉高；clean 失败才会有显式「失败」标记
+    clean_failed = ("清理失败" in text) or ("[FAIL]" in text and "清理" in text)
+    archive_rc = rc
+    clean_rc = rc if clean_failed else 0
     return [{"step": "archive", "exit_code": archive_rc},
             {"step": "clean", "exit_code": clean_rc}]
 
@@ -354,6 +407,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/drafts":
                 return self._json({"drafts": _list_drafts(),
                                    "project_root": paths.known_roots().get("projects") or ""})
+            if path == "/api/ui/admission":
+                import ui_admission
+                return self._json(ui_admission.collect())
             if path == "/api/doctor":
                 return self._json(doctor.run_all(self.server.server_address[0],
                                                  self.server.server_address[1]))
@@ -454,6 +510,14 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(RUNNER.start(body))
             if path == "/api/run/stop":
                 return self._json(RUNNER.stop())
+            if path == "/api/ui/admission/run":
+                import ui_admission
+                ok, msg = ui_admission.start()
+                return self._json({"ok": ok, "message": msg})
+            if path == "/api/manual-ops/delete":
+                n = _delete_manual_ops(body.get("ids") or [],
+                                       all_=bool(body.get("all")))
+                return self._json({"ok": True, "deleted": n})
             if path.startswith("/api/runs/") and path.endswith("/delete"):
                 rid = path[len("/api/runs/"):-len("/delete")].strip("/")
                 out = RUNNER.delete_run(rid)
@@ -464,16 +528,20 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json({"ok": True, "id": rid})
             if path.startswith("/api/runs/") and path.endswith("/clean"):
                 rid = path[len("/api/runs/"):-len("/clean")].strip("/")
-                out = RUNNER.clean_run(rid, include_drafts=bool(body.get("include_drafts")))
+                out = RUNNER.clean_run(
+                    rid, include_drafts=bool(body.get("include_drafts")),
+                    job_id=(body.get("job_id") or "").strip() or None)
                 if out == "active":
                     return self._err("运行中或排队中的任务不能清理", 409)
                 if not out:
                     return self._err("记录不存在", 404)
                 return self._json({"ok": not (out["blocked"] or out["failed"]), "id": rid,
+                                   "job_id": (body.get("job_id") or "").strip(),
                                    "removed": out["removed"], "freed": out["freed"],
                                    "planned": out["planned"], "blocked": out["blocked"],
                                    "failed": out["failed"], "warnings": out["warnings"],
                                    "notes": out["notes"], "include_drafts": out["include_drafts"],
+                                   "residual": out.get("residual"),
                                    "audit_path": out["audit_path"]})
             if path == "/api/external/delete":
                 rid = str((body or {}).get("id") or "").strip()
@@ -574,9 +642,16 @@ class Handler(BaseHTTPRequestHandler):
         drafts = [d for d in drafts if not (d in seen or seen.add(d))]
         if not drafts:
             raise ValueError("缺少草稿名")
-        intermediates_only = action == "clean" and bool(body.get("intermediates_only"))
-        include_drafts = (action in ("clean", "archive_clean") and not intermediates_only
-                          and bool(body.get("include_drafts")))
+        # 清理强度三档（由前端「清理范围」单选映射而来，彼此不再互斥）：
+        #   连成品清理 = intermediates_only False + include_drafts True
+        #   连草稿清理 = intermediates_only True  + include_drafts True
+        #   普通清理   = intermediates_only True  + include_drafts False
+        if action == "archive":
+            intermediates_only = False
+            include_drafts = False
+        else:
+            intermediates_only = bool(body.get("intermediates_only"))
+            include_drafts = bool(body.get("include_drafts"))
         extra = [str(x).strip() for x in (body.get("extra_drafts") or [])
                  if str(x).strip()]
         if extra and not include_drafts:
@@ -596,7 +671,9 @@ class Handler(BaseHTTPRequestHandler):
             plan = _parse_plan(action, text)
             entry = {"draft": d, "exit_code": rc, "plan": plan,
                      "cmd": subprocess.list2cmdline(cmd), "log": text}
-            if include_drafts:
+            # 归档固定连草稿全量清理，但「草稿已不存在」是正常状态（幂等收尾），
+            # 不能像彻底清理那样强制要求可核验草稿路径，否则这类剧永远无法归档。
+            if include_drafts and action == "clean":
                 draft_items = [
                     item for group in ("delete", "move", "keep", "blocked", "skip")
                     for item in plan[group] if item.get("label") == "draft_dir"
@@ -782,6 +859,12 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8765)
     args = ap.parse_args()
+    # pythonw 启动时 sys.stdout/stderr 为 None：下游模块（batch_runner 等）在导入或
+    # print 时会 AttributeError，这里统一兜成 devnull，保证「仅导出」在无控制台下可用。
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, "w", encoding="utf-8")
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")
     log, log_path = _open_log()
     if args.host not in ("127.0.0.1", "localhost", "::1"):
         log("✗ 只允许监听 127.0.0.1")

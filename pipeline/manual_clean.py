@@ -49,6 +49,32 @@ def _drafts_root():
         return ""
 
 
+def _archive_root():
+    try:
+        return export_config.get_archive_root() or ""
+    except Exception:
+        return ""
+
+
+def _in_archive(p):
+    """成品路径是否位于归档池内。池里的成品不是本地残留，任何清理都不得删。
+
+    这是不依赖清单 state 的硬守卫：磁盘发现的克隆版 state 读不到，但只要
+    路径落在归档根内就一律跳过，杜绝「归档后又被当残留清掉」的二次丢失。
+    """
+    if not p:
+        return False
+    ar = _archive_root()
+    if not ar:
+        return False
+    try:
+        rp = os.path.normcase(os.path.realpath(p))
+        ra = os.path.normcase(os.path.realpath(ar))
+    except OSError:
+        return False
+    return rp == ra or rp.startswith(ra + os.sep)
+
+
 def _profile_of(name, base):
     """`<base>_<suffix>` → suffix；base 本身 → a；不符合版本命名 → None。"""
     if name == base:
@@ -142,19 +168,36 @@ def _index(manifests, group, base):
             ent["export_dir"] = os.path.dirname(os.path.abspath(ef))
         else:
             ent["export_dir"] = ""
+        # 旧台账兜底：UI 批次历史上只记 export_file，缺 draft_dir / workdir，
+        # 会让草稿与中间产物永远进不了清理计划。只按可核验的磁盘事实回填。
+        if not ent.get("draft_dir") and drafts_root:
+            cand = os.path.join(drafts_root, ent["draft"])
+            if _isdir(cand) and _isfile(os.path.join(cand, "draft_content.json")):
+                ent["draft_dir"] = cand
+        if not ent.get("workdir") and ef:
+            parent = os.path.dirname(os.path.abspath(ef))
+            if (_isfile(os.path.join(parent, "_state.json"))
+                    or _isfile(os.path.join(parent, "cleanup_manifest.json"))):
+                ent["workdir"] = parent
     return idx
 
 
-def _missing(ent):
+def _audit(ent):
+    """跑三件套校验，返回完整结果（mp4/progress/cover/missing）。"""
     try:
         _guard(ent.get("export_file"))
         _guard(ent.get("export_dir"))
-        res = audit_bundle(ent["draft"], ent.get("export_file") or None,
-                           ent.get("export_dir") or None)
+        return audit_bundle(ent["draft"], ent.get("export_file") or None,
+                            ent.get("export_dir") or None)
     except WatcherReadError:
         raise
     except Exception as e:
-        return [f"校验失败: {e}"]
+        return {"ok": False, "mp4": None, "progress": None, "cover": None,
+                "missing": [f"校验失败: {e}"]}
+
+
+def _missing(ent):
+    res = _audit(ent)
     return [] if res["ok"] else list(res["missing"])
 
 
@@ -217,8 +260,71 @@ def _orphan_export_residue(index, manifests, group, profile=None):
     return out
 
 
+def _console_workdir_root():
+    """Console 批次工作目录根（pipeline_ui/_console/workdir）；不存在返回空。"""
+    cand = os.path.join(_REPO, "pipeline_ui", "_console", "workdir")
+    return cand if os.path.isdir(cand) else ""
+
+
+def _workdir_candidates(bdir):
+    """批次根 + 其下 jobs/*（batch 模式每部剧一个工作目录）。"""
+    out = [bdir]
+    jobs = os.path.join(bdir, "jobs")
+    if _isdir(jobs):
+        try:
+            for jn in sorted(os.listdir(jobs)):
+                p = os.path.join(jobs, jn)
+                if _isdir(p):
+                    out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def _workdir_residue(index, group, manifests, profile=None):
+    """跨批次遗留工作目录：同一部剧在历史批次里可能留下多个 workdir。
+
+    清单通常只记最近一批（失败的批次更不会有成品记录），但每个工作目录下的
+    `_state.json` 都写着它属于哪部剧——这是可核验的硬证据。只清 draft_name
+    命中本剧、且确实含 `_state.json` 的目录，其余一律不碰。
+    """
+    root = _console_workdir_root()
+    if not root or not index:
+        return []
+    base = manifests.get(group[0], (None, {}))[1].get("draft_name") or group[0]
+    wanted = set(_known_drafts(index, manifests, base))
+    out = []
+    try:
+        batches = sorted(os.listdir(root))
+    except OSError:
+        return []
+    for bn in batches:
+        bdir = os.path.join(root, bn)
+        if not _isdir(bdir):
+            continue
+        for cand in _workdir_candidates(bdir):
+            st = os.path.join(cand, "_state.json")
+            if not _isfile(st):
+                continue
+            try:
+                with open(st, encoding="utf-8") as f:
+                    rec = json.load(f)
+            except (OSError, ValueError):
+                continue
+            dn = str(rec.get("draft_name") or "")
+            if dn not in wanted:
+                continue
+            prof = _profile_of(dn, base) or "a"
+            if profile and prof != profile:
+                continue
+            out.append(("delete", "workdir", "workdir", cand,
+                        "历史批次遗留工作目录（_state.json 记为本剧）", prof))
+    return out
+
+
 def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
-               intermediates_only=False, archive_clean=False, extra_drafts=None):
+               intermediates_only=False, archive_clean=False, extra_drafts=None,
+               preserve_artifacts=False):
     """纯判定：只读清单字段 + 磁盘事实，返回 (items, conflicts, errors)。
 
     items: {action, label, kind, path, reason, version, size}
@@ -245,13 +351,36 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
     allow_drafts = bool(include_drafts and not profile
                         and (not intermediates_only or archive_clean))
 
+    # 预跑成品校验：product_ok = 导出是否成功（mp4 非空 + progress.done），不看封面。
+    # 归档未通过保护只保留「本地仍有完整成品」的版本（多是归档目标冲突等异常），
+    # 防止误删好活；缺 mp4 / progress 未完成的失败任务不在保留范围，照常清残留。
+    audits = {}
+    for prof in (sorted(index) if not profile else [profile]):
+        ent = index[prof]
+        if ent.get("state") == "cleaned":
+            continue
+        if not (ent.get("export_file") or ent.get("export_dir")):
+            continue
+        audits[prof] = _audit(ent)
+    preserved = {prof for prof, res in audits.items()
+                 if preserve_artifacts and res.get("product_ok")}
+
     # 先收集共享中间目录和全部真实引用者，用它约束“添加引用者”白名单。
     shared, seen_shared = [], set()
     if not profile:
+        # 旧台账缺 paths.workdir 时，用 _index 按磁盘事实回填的 workdir 兜底，
+        # 否则含成品的工作目录不会进计划（UI 批次的历史坑）。
+        fallback_wd = {}
+        for ent in index.values():
+            wd = ent.get("workdir")
+            if wd and ent.get("draft"):
+                fallback_wd[ent["draft"]] = wd
         for name in group:
             paths = manifests[name][1].get("paths") or {}
             for kind in ("jycache_dir", "workdir"):
                 p = paths.get(kind)
+                if not p and kind == "workdir":
+                    p = fallback_wd.get(name, "")
                 if not p or _real(p) in seen_shared:
                     continue
                 seen_shared.add(_real(p))
@@ -283,6 +412,8 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
     if allow_drafts:
         for prof in sorted(index):
             ent = index[prof]
+            if preserve_artifacts and prof in preserved:
+                continue  # 卡在封面的好活：草稿保留，由下方 keep 块显式标注
             p = ent.get("draft_dir") or ""
             if not p or _real(p) in seen_drafts:
                 continue
@@ -362,10 +493,24 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
             continue
         add("delete", kind, kind, p)
 
+    # 成品缺件清单：只把「导出没成功」（缺 mp4 / progress 未完成）的版本列为失败
+    # 任务残留，封面缺件不再算冲突。audits 已预跑，这里复用，不重复扫盘。
+    if (not intermediates_only) or preserve_artifacts:
+        for prof, res in audits.items():
+            if not res.get("product_ok"):
+                conflicts.append((index[prof]["draft"], prof,
+                                  res.get("product_missing") or []))
+
     if not intermediates_only:
         targets = [profile] if profile else sorted(index)
         for prof in targets:
             ent = index[prof]
+            if ent.get("state") == "archived":
+                continue  # 已归档：成品在归档池，绝不把池里的成品当本地残留删
+            if _in_archive(ent.get("export_dir")) or _in_archive(ent.get("export_file")):
+                continue  # 路径落在归档池：硬守卫，不看 state 也一律不删
+            if preserve_artifacts and prof in preserved:
+                continue  # 归档异常但本地仍有完整成品：保留防误删（keep 块显式标注）
             draft = ent["draft"]
             ef, ed = ent.get("export_file") or "", ent.get("export_dir") or ""
             if not ef and not ed:
@@ -378,10 +523,6 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
                     add("warn", draft, "export_bundle", "",
                         "找不到成品路径，本次只清中间产物", prof)
                 continue
-            if ent.get("state") != "cleaned":
-                missing = _missing(ent)
-                if missing:
-                    conflicts.append((draft, prof, missing))
             parent = os.path.dirname(os.path.abspath(ef)) if ef else ""
             bundle = ""
             if ed and os.path.basename(os.path.abspath(ed)) == draft:
@@ -422,6 +563,46 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
                 continue
             add(*t)
 
+    if preserve_artifacts:
+        # 只把「本地仍有完整成品」的版本（preserved）显式标为保留：好活不动，
+        # 防归档冲突误删；失败/不完整任务已在上方正常纳入清理。
+        keep_reason = "归档未通过但本地有完整成品：已保留防误删（请检查归档冲突后重归档）"
+        seen_keep = set()
+        for prof in sorted(preserved):
+            ent = index[prof]
+            draft = ent["draft"]
+            ef, ed = ent.get("export_file") or "", ent.get("export_dir") or ""
+            parent = os.path.dirname(os.path.abspath(ef)) if ef else ""
+            bundle = ""
+            if ed and os.path.basename(os.path.abspath(ed)) == draft:
+                bundle = os.path.abspath(ed)
+            elif ef and os.path.basename(parent) == draft:
+                bundle = parent
+            if bundle and _isdir(bundle) and _real(bundle) not in seen_keep:
+                add("keep", "export_bundle", "export_bundle", bundle, keep_reason, prof)
+                seen_keep.add(_real(bundle))
+            elif ef and _isfile(ef) and _real(ef) not in seen_keep:
+                add("keep", "export_file", "export_file", os.path.abspath(ef),
+                    keep_reason, prof)
+                seen_keep.add(_real(ef))
+            dd = ent.get("draft_dir") or ""
+            if dd and _isdir(dd) and _real(dd) not in seen_keep:
+                add("keep", "draft_dir", "draft_dir", dd, keep_reason, prof)
+                seen_keep.add(_real(dd))
+
+    # 跨批次遗留工作目录：清单只记了某一批（失败批次更无成品记录），靠每个
+    # 目录 _state.json 里的 draft_name 认领；已进计划的路径不重复添加。
+    planned_wd = {_real(it["path"]) for it in items if it.get("path")}
+    for t in _workdir_residue(index, group, manifests, profile):
+        cand = t[3]
+        if _real(cand) in planned_wd:
+            continue
+        if intermediates_only and _has_mp4(cand):
+            add("keep", "workdir", "workdir", cand,
+                "含成品，只清中间产物时保留", t[5])
+            continue
+        add(*t)
+
     return items, conflicts, errors
 
 
@@ -450,7 +631,7 @@ def _mark_cleaned(ent, profile):
 
 def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
         intermediates_only=False, profile=None, force=False, manifest_dir=None,
-        archive_clean=False, extra_drafts=None):
+        archive_clean=False, extra_drafts=None, preserve_artifacts=False):
     """手工清理单部剧；返回 0/1/2（与默认 clean 的 rc 语义一致）。"""
     if manifest_dir:
         sm.MANIFEST_DIR = os.path.abspath(manifest_dir)
@@ -479,7 +660,9 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
     title = manifests[draft_name][1].get("draft_name", draft_name)
     print(f"清理 [{title}]（手工判定层，profile={profile or '全部'}）:")
     print("  [模式] 只读清单 + 磁盘事实；不读 job.json / cover_job / 锁状态文件")
-    if intermediates_only:
+    if preserve_artifacts:
+        print("  [模式] 归档未通过保护：只保留本地仍有完整成品的版本；失败任务照常清理")
+    elif intermediates_only:
         print("  [模式] intermediates-only：只清 __jycache__ / _work_*，成品不动"
               + ("；归档后流程可显式连草稿删除" if archive_clean and include_drafts else ""))
     elif profile:
@@ -488,7 +671,7 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
     items, conflicts, errors = build_plan(
         index, group, manifests, include_drafts=include_drafts, profile=profile,
         intermediates_only=intermediates_only, archive_clean=archive_clean,
-        extra_drafts=extra_drafts)
+        extra_drafts=extra_drafts, preserve_artifacts=preserve_artifacts)
 
     total = 0
     ready = []
@@ -537,22 +720,25 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
     if conflicts:
         if force:
             print("  [提示] --force：跳过成品三件套校验（手工层不写强制留痕）")
-        elif dry_run:
-            print("  [告警] 成品产物校验未通过（dry-run 仅提示）：")
-            for n, _p, missing in conflicts:
-                for m in missing:
-                    print(f"    - {n}: {m}")
         else:
-            print("  [冲突] 成品产物校验未通过（mp4 / progress.done / 封面），已中止:")
+            tag = "（dry-run 仅提示）" if dry_run else ""
+            print(f"  [告警] 导出未完成（缺 mp4 / progress.done），按失败任务残留处理{tag}：")
             for n, _p, missing in conflicts:
                 for m in missing:
                     print(f"    - {n}: {m}")
-            print("  补齐缺件后重跑，或加 --force")
-            return 1
+            if preserve_artifacts:
+                # 归档未通过保护：缺件如实列出；本地仍有完整成品的版本保留，失败任务照常清理。
+                print("  本地仍有完整成品的版本已保留（防归档冲突误删）；失败任务本次照常清理")
+            elif not dry_run:
+                # 「清空重跑」场景（独立 clean，非归档联动）：成品不全本身就是
+                # 待清理的残留（典型是任务在分离音频/收尾阶段失败，只留下半成品）。
+                # 只把缺件如实列出，其余产物照常清理；真删不掉的由 had_failures 汇总。
+                print("  仍按清理执行：不完整成品视作残留，与中间产物一并清理")
     if dry_run:
         print("  （dry-run：未执行任何删除，记录未改动）")
         if source_dir:
-            print(f"  （源视频目录保留不动: {source_dir}）")
+            print(f"  （{'剧集目录将由归档步骤整体迁移' if archive_clean else '源视频目录保留不动'}"
+                  f": {source_dir}）")
         return 0
 
     ok, lock_note = mg.acquire_export_lock(f"manual_clean {draft_name}")
@@ -566,8 +752,11 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
         deleted_drafts = set()
         had_failures = False
         # 无依赖的中间产物/成品仍先删；草稿其次；依赖这些草稿的目录最后。
+        # 同层内按路径深度倒序：先删子项再删父目录，避免「workdir 已删掉
+        # 里面的 mp4，再删 mp4 时报不存在」被误判为失败。
         ready.sort(key=lambda it: (2 if it.get("depends_on") else
-                                   1 if it.get("kind") == "draft_dir" else 0))
+                                   1 if it.get("kind") == "draft_dir" else 0,
+                                   -len(it["path"] or "")))
         for it in ready:
             label, p = it["label"], it["path"]
             deps = it.get("depends_on") or []
@@ -577,6 +766,12 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
                 names = it.get("draft_dependencies") or missing_deps
                 print(f"  [跳过] {label}: {p}（引用草稿未成功删除: "
                       + "、".join(names) + "）")
+                continue
+            if not os.path.exists(p):
+                # 已随上级目录（如 workdir）一起删掉，不算失败。
+                print(f"  [跳过] {label}: {p}（已随上级目录删除）")
+                if it.get("kind") == "draft_dir":
+                    deleted_drafts.add(_real(p))
                 continue
             if label == "progress_side":
                 print(f"  [心跳] {p}（残留，随成品目录一并清理）")
@@ -605,7 +800,8 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
     finally:
         mg.release_export_lock()
     if source_dir:
-        print(f"  （源视频目录保留不动: {source_dir}）")
+        print(f"  （{'剧集目录将由归档步骤整体迁移' if archive_clean else '源视频目录保留不动'}"
+              f": {source_dir}）")
     return 1 if had_failures else 0
 
 

@@ -54,10 +54,15 @@ def test_recognize_selection_uses_actual_single_segment_count(monkeypatch, tmp_p
     assert captured == {'win': win, 'expect_segments': 1}
 
 
-@pytest.mark.parametrize(('observed_segments', 'expected_ok'), [(4, True), (0, False)])
+@pytest.mark.parametrize(('observed_segments', 'line_xs', 'expected_ok'), [
+    # 单段 + 描边端点贴内容两端 → 通过
+    (4, [240, 254], True),
+    # 单段 + 无描边 → 失败
+    (0, [], False),
+])
 def test_single_track_selection_rejects_only_missing_segments(
-        monkeypatch, observed_segments, expected_ok):
-    """白色缩略图可增加描边，但只有少于真实段数才说明未完整选中。"""
+        monkeypatch, observed_segments, line_xs, expected_ok):
+    """exp=1 时不数段数（缩略图白内容会虚增），用端点对齐判。"""
     win = object()
     rect = (0, 0, 200, 200)
     monkeypatch.setattr(ui_core, 'get_window_rect', lambda _win: rect)
@@ -67,7 +72,14 @@ def test_single_track_selection_rejects_only_missing_segments(
     monkeypatch.setattr(ui_core, '_read_playhead_timecode',
                         lambda _win: ('00:00:00:00', '00000000', ''))
     monkeypatch.setattr(ui_core, '_main_outline_segments',
-                        lambda _win, _ymid: (observed_segments, [], ''))
+                        lambda _win, _ymid: (observed_segments, line_xs, ''))
+    # exp=1 用端点对齐：内容端点贴白线两端
+    if line_xs:
+        cx0, cx1 = min(line_xs), max(line_xs)
+    else:
+        cx0, cx1 = 240, 254
+    monkeypatch.setattr(ui_core, '_main_track_content_bounds',
+                        lambda _win, _ymid: (cx0, cx1, f'ok [{cx0},{cx1}]'))
     monkeypatch.setattr(ui_core, 'op_mark', lambda *_args: None)
     monkeypatch.setattr(ui_core, 'dprint', lambda *_args: None)
     monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
@@ -76,6 +88,122 @@ def test_single_track_selection_rejects_only_missing_segments(
 
     assert ui_core.select_main_track(
         settle=0, win=win, main_row={'ymid': 100}, expect_segments=1) is expected_ok
+
+
+@pytest.mark.parametrize(
+    ('observed_segments', 'line_xs', 'bounds', 'draft_n', 'expected_ok'),
+    [
+        # 缩放漏数：segs=32<61 但端点对齐 + draft 61 段 + 合并比 1.9 → 通过
+        (32, [246, 304, 354, 1967], (246, 1967, 'ok'), 61, True),
+        # 只选左端：白线聚在 [246,280]，内容在 [246,1967] → 右端不对齐 → 失败
+        (3, [246, 260, 280], (246, 1967, 'ok'), 61, False),
+        # 内容右端就是白线右端但 draft 段数错 → 仍通过（draft 只作日志，非硬性门禁）
+        (32, [246, 304, 354, 1967], (246, 1967, 'ok'), 60, True),
+        # 只选 1 段（白线只有两条，segs=1<2）→ 失败
+        (1, [246, 260], (246, 1967, 'ok'), 61, False),
+        # bounds=None 降级：segs≥2 + draft 段数对得上 → 通过
+        (32, [246, 304, 1967], None, 61, True),
+        # bounds=None 降级：segs≥2 但 draft 段数不对 → 失败
+        (32, [246, 304, 1967], None, 60, False),
+        # bounds=None 降级 + draft=None → 失败
+        (32, [246, 304, 1967], None, None, False),
+        # 合并比 >3.0 防伪通过：exp=61, segs=10, 端点对齐, ratio=6.1 > 3.0 → 失败
+        (10, [246, 320, 400, 520, 650, 800, 1000, 1200, 1500, 1800, 1967],
+         (246, 1967, 'ok'), 61, False),
+    ])
+def test_select_main_track_zoom_leak_fallback(
+        monkeypatch, observed_segments, line_xs, bounds, draft_n, expected_ok):
+    """exp>=2 时主判据是端点对齐 + segs>=2；bounds=None 降级到 segs + draft。"""
+    win = object()
+    rect = (0, 0, 200, 200)
+    monkeypatch.setattr(ui_core, 'get_window_rect', lambda _win: rect)
+    monkeypatch.setattr(ui_core, 'require_maximized',
+                        lambda _win, expect_rect=None: (True, expect_rect, False))
+    monkeypatch.setattr(ui_core, 'ensure_keyboard_focus', lambda _win: True)
+    monkeypatch.setattr(ui_core, '_read_playhead_timecode',
+                        lambda _win: ('00:00:00:00', '00000000', ''))
+    monkeypatch.setattr(ui_core, '_main_outline_segments',
+                        lambda _win, _ymid: (observed_segments, line_xs, ''))
+    monkeypatch.setattr(ui_core, '_main_track_content_bounds',
+                        lambda _win, _ymid: bounds)
+    monkeypatch.setattr(ui_core, '_read_draft_main_segments', lambda: draft_n)
+    monkeypatch.setattr(ui_core, 'op_mark', lambda *_args: None)
+    monkeypatch.setattr(ui_core, 'dprint', lambda *_args: None)
+    monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'press', lambda *_args: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'hotkey', lambda *_args: None)
+
+    assert ui_core.select_main_track(
+        settle=0, win=win, main_row={'ymid': 100}, expect_segments=61) is expected_ok
+
+
+@pytest.mark.parametrize(
+    ('line_xs', 'bounds', 'right_tol', 'expected_ok'),
+    [
+        # 2026-12-01 真实 60 集实测：内容右端 1965，白线右端 1967
+        ([254, 280, 1967], (205, 1965, 'ok'), 16, True),
+        # 右差 5 在容差内
+        ([254, 310, 1820, 1960], (205, 1965, 'ok'), 16, True),
+        # 右差 21 > tol=16 → 失败
+        ([254, 310, 1820, 1944], (205, 1965, 'ok'), 16, False),
+        # 只选左端（白线右端 310，内容右端 1965）→ 失败
+        ([254, 280, 310], (205, 1965, 'ok'), 16, False),
+        # 轨道头图标列导致左端偏左 49px，不影响判定（只看右端）
+        ([254, 280, 1967], (205, 1965, 'ok'), 16, True),
+        # 无白线 → 失败
+        ([], (205, 1965, 'ok'), 16, False),
+        # bounds=None → 失败（不降级给这个函数）
+        ([254, 1967], None, 16, False),
+        # 白线右端超出内容右端（选中描边比素材略外扩）→ 通过
+        ([254, 310, 1820, 2000], (205, 1965, 'ok'), 16, True),
+    ])
+def test_borders_hug_content(line_xs, bounds, right_tol, expected_ok):
+    """_borders_hug_content 只看右端对齐（左端被轨道头图标列污染，不可用）。"""
+    ok, detail = ui_core._borders_hug_content(line_xs, bounds, right_tol)
+    assert ok is expected_ok, detail
+
+
+def test_grade_borders_single_segment(monkeypatch):
+    """exp=1：右端对齐通过 / bounds=None 不放行 / 右端不对齐失败。"""
+    ok, _ = ui_core._grade_borders(
+        segs=4, line_xs=[240, 254], exp=1,
+        bounds=(205, 250, 'ok'), draft_n=1, win=None)
+    assert ok is True
+    # 右端不对齐（白线只到 260，内容右端 800）
+    ok, _ = ui_core._grade_borders(
+        segs=4, line_xs=[240, 260], exp=1,
+        bounds=(205, 800, 'ok'), draft_n=1, win=None)
+    assert ok is False
+    # bounds=None
+    ok, _ = ui_core._grade_borders(
+        segs=4, line_xs=[240, 254], exp=1,
+        bounds=None, draft_n=1, win=None)
+    assert ok is False
+
+
+def test_select_main_track_none_exp_degrades_to_draft(monkeypatch):
+    """expect_segments=None 时再读 draft，读不到 → 不放行。"""
+    win = object()
+    rect = (0, 0, 200, 200)
+    monkeypatch.setattr(ui_core, 'get_window_rect', lambda _win: rect)
+    monkeypatch.setattr(ui_core, 'require_maximized',
+                        lambda _win, expect_rect=None: (True, expect_rect, False))
+    monkeypatch.setattr(ui_core, 'ensure_keyboard_focus', lambda _win: True)
+    monkeypatch.setattr(ui_core, '_read_playhead_timecode',
+                        lambda _win: ('00:00:00:00', '00000000', ''))
+    monkeypatch.setattr(ui_core, '_main_outline_segments',
+                        lambda _win, _ymid: (4, [246, 310, 1820, 1979], ''))
+    monkeypatch.setattr(ui_core, '_main_track_content_bounds',
+                        lambda _win, _ymid: (246, 1979, 'ok'))
+    monkeypatch.setattr(ui_core, '_read_draft_main_segments', lambda: None)
+    monkeypatch.setattr(ui_core, 'op_mark', lambda *_args: None)
+    monkeypatch.setattr(ui_core, 'dprint', lambda *_args: None)
+    monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'press', lambda *_args: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'hotkey', lambda *_args: None)
+
+    assert ui_core.select_main_track(
+        settle=0, win=win, main_row={'ymid': 100}, expect_segments=None) is False
 
 
 def test_layout_uses_workdir_draft_name_without_mtime_guess(monkeypatch, tmp_path):

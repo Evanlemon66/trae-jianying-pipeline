@@ -176,3 +176,18 @@ def test_ui_pipeline_forwards_version_covers_to_run():
     src = _read(os.path.join("pipeline_ui", "ui_pipeline.py"))
     assert "version_covers=version_covers" in src
     assert "do_export=not _export_skipped" in src
+
+
+def test_batch_runner_first_group_cover_prefers_own_group():
+    """首组是 b/c 时，首版封面探测必须先取该组自己的竖版图，再回落通用顺序。"""
+    src = _read(os.path.join("pipeline", "batch_runner.py"))
+    assert '_first and _first not in ("a", "base")' in src
+    assert 'os.path.join(series_dir, "cover_job")' in src
+
+
+def test_ui_init_draft_first_group_cover_prefers_own_group():
+    """UI 链路首版同样按首组取图，避免只跑 B 组时误用 A 的通用封面。"""
+    src = _read(os.path.join("pipeline_ui", "init_draft.py"))
+    assert "def find_series_cover(video_dir, allow_any_image=False, profile=None)" in src
+    assert 'os.path.join(video_dir, "cover_job")' in src
+    assert "profile=preset_profile" in src

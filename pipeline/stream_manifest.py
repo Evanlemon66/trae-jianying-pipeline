@@ -797,7 +797,7 @@ def _parse_manual_args(args):
            "force": False, "manifest_dir": None, "archive_root": None,
            "staging_root": None, "scope": "drama", "mirror_job": False,
            "manual": False, "clean_after": False, "include_drafts": False,
-           "extra_drafts": []}
+           "clean_artifacts": False, "extra_drafts": []}
     i = 0
     while i < len(args):
         a = args[i]
@@ -815,6 +815,8 @@ def _parse_manual_args(args):
             opt["clean_after"] = True
         elif a == "--include-drafts":
             opt["include_drafts"] = True
+        elif a == "--clean-artifacts":
+            opt["clean_artifacts"] = True
         elif a == "--extra-draft" and i + 1 < len(args):
             i += 1
             opt["extra_drafts"].append(args[i])

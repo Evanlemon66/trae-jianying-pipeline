@@ -252,6 +252,17 @@ def step_precheck(workdir):
         return {'ok': False, 'duration_s': round(time.time() - t0, 1),
                 'error': f'calibration 未命中: {info}'}
 
+    # 窗口几何严格自检：calibration 坐标是绝对像素，窗口客户区尺寸不符会
+    # 导致 OCR 区域/点击坐标/描边检测全链路错位，必须在这里明确阻断。
+    if win:
+        from ui_core import ensure_window_geometry
+        geo_ok, geo_msg = ensure_window_geometry(win, strict=True)
+        if not geo_ok:
+            dprint(f"  ❌ {geo_msg}")
+            return {'ok': False, 'duration_s': round(time.time() - t0, 1),
+                    'error': geo_msg, 'inputs': {'window_geometry': geo_msg}}
+        dprint(f"  ✅ 窗口几何 {geo_msg}")
+
     # validate_calibration 内部会 load_calibration() —— 现在多文件优先，自动命中
     r = validate_calibration(calib=calib)
     for item in r['info']:
@@ -325,9 +336,22 @@ def step_recognize_translate(workdir):
     return run_recognize_translate(workdir=workdir, timeout_sec=timeout)
 
 
-def step_finalize(workdir):
-    """[5] 分离音频（含字幕轨锁定/隐藏、收尾恢复、只隐藏中文轨、布局落盘）→ UI 终检。"""
+def step_finalize(workdir, subtitle_align=True):
+    """[5] 分离音频（含字幕轨锁定/隐藏、收尾恢复、只隐藏中文轨、布局落盘）
+    → UI 终检 → 回首页关闭草稿并等 autosave 写回静默 → 英文字幕位置对齐串流。
+
+    subtitle_align=False（console「英文字幕位置对齐串流」开关关闭）时，跳过回首页+对齐，
+    保留 UI 原生英文轨位置。
+
+    顺序是关键修复：apply 改的是磁盘 draft_content.json，而剪映对「打开中」的草稿有
+    autosave 异步写回，会用内存里的旧值(-0.64)覆盖 apply 写入的串流标准(-0.752)——
+    与 init_draft 发布前必须回首页等静默是同一风险。因此先在草稿打开时跑 UI 终检
+    （只测 UI 控件锚点，与字幕 transform.y 无关），再回首页关闭草稿、释放内存副本并
+    等写回静默，最后才改文件。此后 step_export 的 open_draft 重新从磁盘打开草稿，
+    读到的就是对齐后的串流标准位置，导出成品与草稿文件一致。
+    """
     from ui_extract_audio import run_extract_audio
+    from ui_subtitle_layout import apply_stream_subtitle_layout, _draft_path
     from ui_verify import run_verify
 
     t0 = time.time()
@@ -337,7 +361,46 @@ def step_finalize(workdir):
         return {'ok': False, 'duration_s': round(time.time() - t0, 1),
                 'error': f"extract_audio: {r1.get('error')}"}
 
+    # UI 终检：需草稿保持打开（测量 UI 控件锚点），与字幕 transform.y 无关，可在对齐前跑。
     r3 = run_verify(workdir=workdir)
+
+    if not subtitle_align:
+        dprint("  英文字幕位置对齐：开关关闭，保留 UI 原生英文轨位置")
+        ok = bool(r3.get('ok'))
+        return {'ok': ok, 'duration_s': round(time.time() - t0, 1),
+                'error': None if ok else 'verify failed'}
+
+    # 回首页关闭草稿 + 等 autosave 写回静默，再改磁盘文件，避免被剪映写回覆盖。
+    _content_path, _dn = _draft_path(workdir, None)
+    try:
+        import ui_nav
+        from ui_core import connect_jianying as _cj
+        _w, _pt = _cj(retry=False)
+        if _w is not None and _pt == 'edit':
+            ui_nav.switch_to_home(max_wait=15)
+            time.sleep(1)
+    except Exception as e:
+        dprint(f"  [warn] 对齐前回首页失败（若草稿未打开可忽略）: {e}")
+    if _content_path:
+        try:
+            from init_draft import _wait_target_quiesce
+            _wait_target_quiesce(_content_path)
+        except Exception as e:
+            dprint(f"  [warn] 等待草稿写回静默失败: {e}")
+
+    # UI 原生识别/翻译的英文轨在 -0.64，串流是 -0.7523595505617979，
+    # 这里按串流标准改写草稿里的英文轨坐标，保证两条链路导出字幕高低一致。
+    r2 = apply_stream_subtitle_layout(workdir=workdir)
+    if not r2.get('ok'):
+        return {'ok': False, 'duration_s': round(time.time() - t0, 1),
+                'error': f"subtitle_layout: {r2.get('error')}"}
+    if r2.get('changed'):
+        dprint(f"  英文字幕位置已对齐串流任务：改写 {r2['changed']} 条，"
+               f"轨道 {[t.get('track') for t in r2.get('tracks') or []]}")
+    else:
+        dprint(f"  英文字幕位置无需改写（已在目标位置 {r2.get('already', 0)} 条，"
+               f"英文轨 {len(r2.get('tracks') or [])} 条）")
+
     ok = bool(r3.get('ok'))
     return {'ok': ok, 'duration_s': round(time.time() - t0, 1),
             'error': None if ok else 'verify failed'}
@@ -700,7 +763,8 @@ def _parse_version_covers(values, known_profiles, flag="--version-cover"):
 def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None,
                 video_limit=None, video_range=None, normalize=False, export_resolution=None,
                 preset_profile=None, cover_image=None, cover_any_image=False,
-                export_dir=None, export_timeout_min=None, export_retries=None):
+                export_dir=None, export_timeout_min=None, export_retries=None,
+                subtitle_align=True):
     """每个步骤的实参（调度统一 impl(**kw)）。"""
     if step_key == 'init_draft':
         return {'workdir': workdir, 'draft_name': draft_name, 'video_dir': video_dir,
@@ -715,7 +779,25 @@ def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None
         return {'workdir': workdir, 'draft_name': draft_name, 'resolution': export_resolution,
                 'cover_image': cover_image, 'export_dir': export_dir,
                 'export_timeout_min': export_timeout_min, 'export_retries': export_retries}
+    if step_key == 'finalize':
+        return {'workdir': workdir, 'subtitle_align': subtitle_align}
     return {'workdir': workdir}
+
+
+def resolve_export_dir(export_dir=None):
+    """成品落点：显式传入优先，留空回落到 presets.json 的 export_dir。
+
+    与「仅导出」同一约定（<export_dir>/<草稿名>/<草稿名>.mp4）。配置读不到时
+    返回 None，由 step_export 落 workdir 并打警告，不静默改到别的盘。
+    """
+    if export_dir:
+        return export_dir
+    try:
+        from export_config import get_export_dir
+        return get_export_dir()
+    except Exception as e:
+        dprint(f"  [warn] 未读到 presets.json export_dir，成品落 workdir: {e}")
+        return None
 
 
 # ================= 主流程 =================
@@ -760,7 +842,8 @@ def run_pipeline_ui(workdir: str,
                     version_covers: dict = None,
                     export_dir: str = None,
                     export_timeout_min: float = None,
-                    export_retries: int = None):
+                    export_retries: int = None,
+                    subtitle_align: bool = True):
     """
     执行纯 UI 自动化 pipeline。
 
@@ -773,6 +856,7 @@ def run_pipeline_ui(workdir: str,
     """
     os.makedirs(workdir, exist_ok=True)
     skip = set(skip or [])
+    export_dir = resolve_export_dir(export_dir)
 
     # 本次任务的明确草稿名随状态落盘；断点续跑未重复传参时沿用原值。
     prior_state = load_state(workdir)
@@ -905,7 +989,8 @@ def run_pipeline_ui(workdir: str,
                          video_limit, video_range, normalize, export_resolution,
                          preset_profile=preset_profile, cover_image=cover_image,
                          cover_any_image=cover_any_image, export_dir=export_dir,
-                         export_timeout_min=export_timeout_min, export_retries=export_retries)
+                         export_timeout_min=export_timeout_min, export_retries=export_retries,
+                         subtitle_align=subtitle_align)
         ui_calibration.take_trace()          # 清掉轨迹；UI 入参由准入测试记录落盘
         try:
             # step 子预算：用动态超时（准入基线×草稿时长×130%）；
@@ -1044,6 +1129,9 @@ def main():
     parser.add_argument('--normalize', dest='normalize', action='store_true',
                         help="[0] 强制逐集 HEVC→H.264 重编码（默认关闭：直接引用原始视频，"
                              "剪映 5.9 原生支持 HEVC，首次建稿从 ~85 分钟降到秒级）")
+    parser.add_argument('--no-subtitle-align', dest='subtitle_align', action='store_false',
+                        default=True,
+                        help="[5] 关闭英文字幕位置对齐串流（默认开启：导出前把英文轨位置统一为串流标准）")
     parser.add_argument('--cover-fallback', dest='cover_fallback',
                         choices=['abort', 'source'], default='abort',
                         help='多账号换预设时组封面缺失的兜底：abort=抽帧/中止（默认），'
@@ -1081,6 +1169,7 @@ def main():
             video_limit=args.video_limit,
             video_range=args.video_range,
             normalize=args.normalize,
+            subtitle_align=args.subtitle_align,
             screen_policy=args.screen_policy,
             preset_profile=args.preset_profile,
             extra_profiles=extra_profiles,

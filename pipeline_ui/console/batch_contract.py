@@ -211,7 +211,8 @@ def _validate_ui(ui, mode, job_index):
     _check(vocal in VOCAL_MODES, "bad_vocal",
            f"ui.vocal_mode 必须是 {VOCAL_MODES}", job_index, "ui.vocal_mode")
     normalize = bool(ui.get("normalize", False))
-    return {"vocal_mode": vocal, "normalize": normalize}
+    subtitle_align = bool(ui.get("subtitle_align", True))
+    return {"vocal_mode": vocal, "normalize": normalize, "subtitle_align": subtitle_align}
 
 
 def _validate_job(job, job_index, require_series, mode):
