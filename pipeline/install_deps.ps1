@@ -1,4 +1,4 @@
-﻿﻿#Requires -Version 5.1
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   剪映 pipeline 一键依赖安装（Windows / PowerShell 5.1+）
