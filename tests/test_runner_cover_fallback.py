@@ -57,3 +57,11 @@ def test_multi_profile_default_abort():
 def test_single_profile_ignores_cover_fallback():
     params, cmd = _cmd(_payload(profiles=["presets_a"], cover_fallback="source"))
     assert "--cover-fallback" not in cmd
+
+
+def test_ui_mode_accepts_multi_profiles():
+    """UI 链路也允许多预设：首组建稿，其余走 --extra-profiles 复制草稿换预设。"""
+    params = runner.Runner.normalize(_payload(mode="ui", profiles=["presets_a", "presets_b"]))
+    assert params["profiles"] == ["a", "b"]
+    assert params["profile"] == "a"
+

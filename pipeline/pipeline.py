@@ -19,6 +19,7 @@ from jy_cover import set_draft_cover, set_cover_composition
 
 from export_config import (get_deps_root, get_font_path, get_presets_root,
                            get_projects_root, preset_profile_name)
+from subtitle_layout import SUBTITLE_Y_CN, SUBTITLE_Y_EN
 import job_manifest as jm
 import step_cache as sc  # noqa: E402  产物级内容缓存（断点续跑）
 from no_window import NO_WINDOW, install_default_hidden, hidden_child_env
@@ -1521,7 +1522,7 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
     is_cn = (sub_type == 0)
     track_attribute = 2 if is_cn else 0
     render_index = 14000 if is_cn else 14052
-    transform_y = -0.56 if is_cn else -0.7523595505617979
+    transform_y = SUBTITLE_Y_CN if is_cn else SUBTITLE_Y_EN
 
     MIN_DUR_US = 1_500_000
 

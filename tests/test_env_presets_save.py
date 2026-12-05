@@ -71,3 +71,50 @@ def test_prune_keeps_latest_ten(tmp_path, monkeypatch):
     assert len(left) == 10
     assert names[-1] in {p.name for p in left}
     assert names[0] not in {p.name for p in left}
+
+
+def test_legacy_presets_root_is_exposed_and_migrated_without_losing_groups(
+        tmp_path, monkeypatch):
+    path = tmp_path / "presets.json"
+    legacy = tmp_path / "legacy-presets"
+    legacy.mkdir()
+    groups = {
+        "presets_a": [{"name": "A"}],
+        "presets_b": [{"name": "B", "alpha": 0.02}],
+        "presets_c": [{"name": "C"}],
+    }
+    cfg = _cfg(tmp_path)
+    cfg.update(groups)
+    cfg["presets_root"] = str(legacy)
+    path.write_text(json.dumps(cfg), encoding="utf-8")
+    monkeypatch.setattr(envinit, "PRESETS_PATH", str(path))
+
+    before = path.read_text(encoding="utf-8")
+    exposed = envinit.read_presets()["config"]
+    assert exposed["jy_presets_root"] == str(legacy)
+    assert "presets_root" not in exposed
+    assert path.read_text(encoding="utf-8") == before  # 读取本身不落盘
+
+    envinit.save_presets(cfg)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["jy_presets_root"] == str(legacy)
+    assert "presets_root" not in saved
+    for key, value in groups.items():
+        assert saved[key] == value
+
+
+def test_new_jy_presets_root_wins_over_legacy_on_save(tmp_path, monkeypatch):
+    path = tmp_path / "presets.json"
+    path.write_text(json.dumps(_cfg(tmp_path)), encoding="utf-8")
+    monkeypatch.setattr(envinit, "PRESETS_PATH", str(path))
+    current = tmp_path / "current"
+    legacy = tmp_path / "legacy"
+    current.mkdir()
+    legacy.mkdir()
+    cfg = _cfg(tmp_path)
+    cfg.update({"jy_presets_root": str(current), "presets_root": str(legacy)})
+
+    envinit.save_presets(cfg)
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert saved["jy_presets_root"] == str(current)
+    assert "presets_root" not in saved

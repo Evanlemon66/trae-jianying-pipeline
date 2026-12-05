@@ -2,10 +2,18 @@
 (function () {
   "use strict";
 
+  function responseError(res, data) {
+    const err = new Error(data.error || ("HTTP " + res.status));
+    err.status = res.status;
+    err.contract = data.contract || null;
+    err.data = data;
+    return err;
+  }
+
   async function get(path) {
     const res = await fetch(path, { headers: { "Accept": "application/json" } });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    if (!res.ok) throw responseError(res, data);
     return data;
   }
 
@@ -16,7 +24,7 @@
       body: JSON.stringify(body || {})
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    if (!res.ok) throw responseError(res, data);
     return data;
   }
 
@@ -31,7 +39,7 @@
       body: file
     });
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+    if (!res.ok) throw responseError(res, data);
     return data;
   }
 
@@ -46,8 +54,20 @@
     start: (payload) => post("/api/run/start", payload),
     stop: () => post("/api/run/stop", {}),
     runs: () => get("/api/runs"),
-    runDetail: (id) => get("/api/runs/" + encodeURIComponent(id)),
-    rerun: (id) => post("/api/runs/" + encodeURIComponent(id) + "/rerun", {}),
+    uiAdmission: () => get("/api/ui/admission"),
+    runUiAdmission: () => post("/api/ui/admission/run", {}),
+    runDetail: (id, childId) => get("/api/runs/" + encodeURIComponent(id)
+      + (childId ? "?child=" + encodeURIComponent(childId) : "")),
+    rerun: (id, scope) => post("/api/runs/" + encodeURIComponent(id) + "/rerun", { scope: scope || "all" }),
+    deleteRun: (id) => post("/api/runs/" + encodeURIComponent(id) + "/delete", {}),
+    deleteManualOps: (ids, all) => post("/api/manual-ops/delete", {
+      ids: ids || [], all: !!all
+    }),
+    cleanRun: (id, includeDrafts, jobId) => post("/api/runs/" + encodeURIComponent(id) + "/clean", {
+      include_drafts: !!includeDrafts,
+      job_id: jobId || ""
+    }),
+    deleteExternal: (id) => post("/api/external/delete", { id: id }),
     runExportOnly: (payload) => post("/api/run/export-only", payload),
     manifests: () => get("/api/manifests"),
     plan: (payload) => post("/api/plan", payload),

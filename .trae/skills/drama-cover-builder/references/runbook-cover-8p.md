@@ -1,7 +1,7 @@
-# 多组封面执行手册（按发布账号组 · 即梦精修链）v1.1 · 2026-11-12
+# 多组封面执行手册（按发布账号组 · 即梦精修链）v1.3 · 2026-12-03
 
 > 用途：每部剧开图前按本手册逐步对照执行，不再靠记忆拼流程。
-> 与 `cover-spec.md`（构图与硬约束）、`prompt-spec.md`（提示词结构）、`title-spec.md`（标题矩阵）、`scorecard.md`（评分）冲突时，以那四份为准；本手册只管**执行顺序、参数与检查点**。
+> 与 `track-spec.md`（72 钩子角色与四类因果组合）、`visual-style-spec.md`（风格卡与去同质化）、`cover-spec.md`（画面门禁）、`prompt-spec.md`（逐标题提示词）、`title-spec.md`（标题矩阵与分层爆点）、`scorecard.md`（评分）冲突时，以那六份为准；本手册只管**执行顺序、参数与检查点**。
 
 ---
 
@@ -31,16 +31,16 @@
 | # | 步骤 | 关键动作 | 落盘 |
 | --- | --- | --- | --- |
 | 1 | Stage 0 建任务区 | 建 `cover_job/` 七子目录 + `b_group`、`_dl`；复制参考图；写 job.json rev1 | `job.json`（`stage=prepared`）、`01_input/synopsis.txt`、`01_input/reference.jpg` |
-| 2 | 素材卡片 | 从简介抽：主角身份 / 关键道具或异能 / 核心冲突 / 地位财富反转 / 禁区 | 对话内呈现 |
-| 3 | Stage 1 标题 | T1—T12（3 方案 × 4 版本）+ N1—N12（投放层四标准 × 3，心理学三维度＝标准 2/3/4），共 24 条；不再另出 B1—B12 | `02_titles/titles.json`、`titles.md`、`prompt.txt` |
+| 2 | 赛道卡 + 素材卡片 | 先按简介证据判主／辅赛道与置信度，再抽主角身份／关系、关键机制、核心冲突、已有结果和禁区；未判赛道不得写标题 | 对话内呈现；`titles.json.track_decision` |
+| 3 | Stage 1 标题 | 主钩子只从本赛道 8 个 `opening` 选；T 层副钩子只走四种因果组合；按版本控制有效爆点，剔除伪爆点并做前 15 字语义去重；24 条至少覆盖 8 种主钩子、同 ID ≤3 次；素材不足减条不编造 | `02_titles/titles.json`、`titles.md`、`prompt.txt` |
 | 4 | 七维评分 | 每条算 7 项 0—5，合计 0—35，出均值；标推荐（每版本最高、全表 4 个；投放层同规则） | 写进 `titles.json` 的 `scores`（7 元素数组）/ `total` |
 | 5 | 门禁 | **分组选择表达式**（`title-spec.md` §9.6）：`t1 t2 n1，t5 t9 n12` = 2 组；写 `selected_groups`（首组同步 `selected`）、`gate=done`、回填 `cover_map`、竖版绑最高分 | `job.json` rev+1 |
-| 6 | Stage 1.5 提示词 | 每组 4 条五段结构（身份锚点→构图→画面元素+≥2 冲突点→硬约束→尺寸），用本组选中的标题；同标题跨组时，后续组每条追加「爆点加码」段 | `03_prompts/prompts.json`、`prompts.md` |
+| 6 | Stage 1.5 风格与提示词 | 每组 4 条先各写视觉拆解与 12 轴 `style_card`，并排过差异矩阵，再写六段；落 `style_signature/differentiation_note`，任意两张 ≥4 轴不同，至少 2 个高影响轴；同标题竖版／A/B 换真实镜头路线 | `03_prompts/prompts.json`、`prompts.md` |
 | 7 | A 组出图 | `image_edit` 每批 **2 个请求**；出方图 | 源图落 `_dl/src/a1..a4.png` |
-| 8 | 其余组出图 | 从第二组起逐组使用本组选中的标题；同标题特例时同构图、加大光效/规模/压迫/姿态/天地比例 | `_dl/src/<组>1..4.png` |
+| 8 | 其余组出图 | 从第二组起使用本组标题；同标题 A/B 改变视觉路线或叙事视角，并至少改 4 轴，禁止同构图只加光效／数量 | `_dl/src/<组>1..4.png` |
 | 9 | 即梦精修 | `canvas create` → 逐组 `resource upload` 与 `node create image` → 批量 `node upscale image --mode normal --credit-ceiling 0 --wait` → 逐张 `resource download` | `_dl/up/<组>1..4.png`、`_dl/im_res.json`、`_dl/im_up.json` |
 | 10 | 裁切与精确尺寸 | 横版裁 `(0,744,3072,2472)`、竖版裁 `(672,0,2400,3072)`；LANCZOS → 2848×1600 / 1080×1920 | `04_covers/` 每组 4 张（B 组在 `b_group/`） |
-| 11 | 质检与登记 | 分组接触表看图 + 右下角 700×260 放大 2 倍水印图；生成 `covers_manifest.json`；job 推 `covers_ready`。各组竖版图即该版本草稿封面（A=`cover_04_vertical`，B=`b_group/cover_04_vertical_B`） | `_dl/final_report.json`、`covers_manifest.json`、`job.json` |
+| 11 | 质检与登记 | 分组接触表打乱做风格盲检 + 右下角 700×260 放大 2 倍水印图；只换姿势／滤镜／物件数量要重出；生成 `covers_manifest.json`；job 推 `covers_ready`。各组竖版图即该版本草稿封面（A=`cover_04_vertical`，B=`b_group/cover_04_vertical_B`） | `_dl/final_report.json`、`covers_manifest.json`、`job.json` |
 | 12 | 画布 + 交付 | `FileBatchUpload` 取全部成品短链 → `+create` 每组 4 item → `+get` 回读 → RichMediaCard 分组交付 | 画布 item、按组卡片 |
 
 ---
@@ -54,25 +54,34 @@
 - [ ] 未指定裁剪秒数时 `video.cut_s=null`、`workflow.cut_s=null`；指定则只改该字段
 
 ### 3.2 Stage 1 / 评分
-- [ ] T1—T12 齐，3 方案 × 4 版本，跨方案差异可辨
-- [ ] N1—N12 齐，四标准 × 3 条，字数 32—40
-- [ ] 策划层 60—80 字（版3 反问 55—70），全繁体、第三人称、无主角本名
+- [ ] 已先呈现赛道判定卡，`track_decision` 含主赛道／辅赛道／置信度／简介原句证据
+- [ ] T1—T12 齐，3 方案 × 4 版本；N1—N12 齐，四标准 × 3 条；没有六赛道平均分配或跨赛道硬套
+- [ ] 每条主钩子属于本赛道 `opening`，`hook_role=opening`；全池主钩子去重 ≥8 种、同 ID ≤3 次，素材不足有缺口说明
+- [ ] 策划层 60—80 字（版3 反问 55—70），投放层 32—40 字；全繁体、第三人称、无主角本名
+- [ ] T 版1／2＝4—5 爆点，版3＝2—3 事实支撑＋反问，版4＝3—4 爆点；N＝强开场＋可见结果＋信息缺口
+- [ ] `beat_count` 不含「震驚／後悔／很強／發財」等伪爆点，也不把反问、留白或 M 族标签计数
+- [ ] 有副钩子只使用四种 `combo_type`，`secondary_hook_role/combo_note` 完整；无副钩子 `combo_type=null`
+- [ ] 每条 `opening_15/opening_pattern` 完整；同版本／同标准 3 条模式不同，全池语义签名无重复
 - [ ] 每条**当场给出七维分项 + 合计 + 均值**（只给推荐不给分＝不合格）
-- [ ] 硬门槛：内容兑现 < 4 或具体画面 < 3 的已重写
+- [ ] 硬门槛：内容兑现 < 4 或具体画面 < 3 的已重写；角色、密度、组合或开场重复先重写再评分
 - [ ] 无编造：角色新增行为、死因、下场、简介外数额时间地点一律没写
-- [ ] 推荐标注：每版本 3 条中总分最高，全表 4 个
+- [ ] 推荐标注：T 每版本 3 条中最高分、N 每标准 3 条中最高分，各 4 个
 
 ### 3.3 Stage 1.5 提示词
-- [ ] 每组 4 条都是五段结构，顺序未打乱
-- [ ] 每条 ≥2 个可拍冲突点，且没有违规物件
-- [ ] 每组构图都由封面位锁定（1 仰拍 / 2 冷暖 / 3 守护 / 竖版胸像）
-- [ ] 同标题跨组时，后续组各条都有至少一项「爆点加码」的可观测描述
-- [ ] 硬约束四句写全（无文字 / 无武器 / 无血腥 / 无儿童）
+- [ ] 每组 4 条都是六段结构；`title_id/title/track/hook/visual_thesis/title_elements/style_card/style_signature/differentiation_note/prompt` 齐全
+- [ ] 每条 ≥2 个属于当前标题的可视线索，没有与其他槽共用元素段或混入其他标题结果
+- [ ] 封面位只锁叙事功能；每条真实视角／景别／机位／几何／焦距／配色／光线／材质由风格卡决定
+- [ ] 任意两张 ≥4 轴不同且 ≥2 个高影响轴不同，三横版不全为正面居中、同景别焦距、蓝金／黑金或逆光
+- [ ] `style_signature` 全批唯一，`differentiation_note` 点名与其他槽的具体差异
+- [ ] 竖版绑定本组最高分标题并重新构图，不是复制横版提示词改尺寸
+- [ ] 同标题竖版／跨组 A/B 改换视觉路线，至少 4 轴不同，不是同构图只加光效或数量
+- [ ] 硬约束写全（无文字 / 无武器 / 无血腥 / 无儿童），动物与系统约束按实际内容追加
 
 ### 3.4 出图
 - [ ] 每张方图里人物头顶 ≥ 10%、脚 ≤ 80%（横版要裁 16:9，可用带高只有 56%）
 - [ ] 无文字、无武器、无儿童、无血腥、无生硬竖线分屏
-- [ ] 三张横版构图肉眼可分，不是同一张换个角度
+- [ ] 每张兑现本槽 `title_id/visual_thesis`，没有跨赛道误套或标题错配
+- [ ] 同组缩略图已打乱盲检：不是同一张换角度／滤镜／背景／姿势／物件数量，且每张仍兑现本槽标题
 - [ ] 眼瞳颜色正常（发光金瞳、异色瞳需重出）
 
 ### 3.5 即梦精修
@@ -127,8 +136,8 @@
 
 1. 剧集目录名与 `job_id`；
 2. `01_input/synopsis.txt` 与参考图；
-3. `02_titles` 的候选池（T+N=24 条）+ 七维分 + 分组选择结果；
-4. `03_prompts` 的每组 4 条（人物身份锚点、构图元素；同标题跨组时后续组加码）；
+3. `02_titles` 的 `track_decision`、候选池（T+N=24 条）、逐条 `track/hook/hook_role/beat_count/combo_type/opening_pattern/opening_15`（有副钩子加 `secondary_hook_role/combo_note`）+ 七维分 + 分组选择结果；
+4. `03_prompts` 的每组 4 条视觉拆解、12 轴风格卡与六段提示词（全组差异矩阵、唯一签名、竖版与同标题 A/B 换真实镜头路线）；
 5. `video.cut_s`（只在用户指定裁剪时填，其余照常）；
 6. 画布名与 `projectId`。
 

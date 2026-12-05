@@ -728,7 +728,7 @@ def _parse_clean_args(args):
     opt = {"job": None, "all": False, "dry_run": False,
            "require_receipts": False, "include_drafts": False,
            "intermediates_only": False, "profile": None, "force": False,
-           "manual": False, "manifest_dir": None}
+           "manual": False, "manifest_dir": None, "extra_drafts": []}
     i = 0
     while i < len(args):
         a = args[i]
@@ -745,6 +745,9 @@ def _parse_clean_args(args):
             opt["require_receipts"] = True
         elif a == "--include-drafts":
             opt["include_drafts"] = True
+        elif a == "--extra-draft" and i + 1 < len(args):
+            i += 1
+            opt["extra_drafts"].append(args[i])
         elif a == "--intermediates-only":
             opt["intermediates_only"] = True
         elif a == "--force":
@@ -793,7 +796,8 @@ def _parse_manual_args(args):
     opt = {"job": None, "all": False, "dry_run": False, "profile": None,
            "force": False, "manifest_dir": None, "archive_root": None,
            "staging_root": None, "scope": "drama", "mirror_job": False,
-           "manual": False}
+           "manual": False, "clean_after": False, "include_drafts": False,
+           "clean_artifacts": False, "extra_drafts": []}
     i = 0
     while i < len(args):
         a = args[i]
@@ -807,6 +811,15 @@ def _parse_manual_args(args):
             opt["force"] = True
         elif a == "--mirror-job":
             opt["mirror_job"] = True
+        elif a == "--clean-after":
+            opt["clean_after"] = True
+        elif a == "--include-drafts":
+            opt["include_drafts"] = True
+        elif a == "--clean-artifacts":
+            opt["clean_artifacts"] = True
+        elif a == "--extra-draft" and i + 1 < len(args):
+            i += 1
+            opt["extra_drafts"].append(args[i])
         elif a in ("--job", "-j") and i + 1 < len(args):
             i += 1
             opt["job"] = args[i]

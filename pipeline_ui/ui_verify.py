@@ -339,15 +339,37 @@ def _layout_skip(workdir, reason, page, t0):
             'elapsed_s': round(elapsed, 2)}
 
 
-def check_layout(workdir: str = '.', win=None, page=None) -> dict:
-    """命中即自检：进入编辑页后、动任何 UI 之前，实测时间线 vs calibration initial_layout.rows。
+def _draft_display_types(workdir):
+    """读本次任务明确打开的草稿轨道，返回显示顺序（上→下）。
 
-    判定口径（严格）：行数一致 + 每行 type 一致 + 每行 |dy|<=3 + hidden 一致
-    + x 锚点（eye_x/lock_x/icon_l_offset/icon_r_offset）|dx|<=3 → 放行。
-    actual type=unknown：期望该行 hidden=true 时允许（隐藏行本不可验）；否则 WARN 点名不阻断。
-    dy=1~3 放行但记账（摘要标出偏差）。不符 → 抛 CalibLayoutMismatchError(CALIB_LAYOUT_MISMATCH)，
-    消息带逐行差异（期望 type/ymid/hidden vs 实测 + x_anchor_drift）。
-    判不出 edit 页 / 无 initial_layout / 扫不到行 → WARN 跳过（不硬失败）。
+    草稿名只取 ui_pipeline 写入 workdir/_state.json 的 draft_name，不再按
+    draft_content.json 的 mtime 猜当前草稿，避免克隆/并发任务读错基线。
+    """
+    try:
+        from ui_recognize_translate import DRAFT_ROOT
+        with open(os.path.join(workdir, '_state.json'), encoding='utf-8-sig') as f:
+            name = (json.load(f).get('draft_name') or '').strip()
+        if not name:
+            return None, None
+        p = os.path.join(DRAFT_ROOT, name, 'draft_content.json')
+        with open(p, encoding='utf-8-sig') as f:
+            d = json.load(f)
+        types = [t.get('type') for t in (d.get('tracks') or []) if t.get('type')]
+        return (list(reversed(types)) or None), name
+    except Exception:
+        return None, None
+
+
+def check_layout(workdir: str = '.', win=None, page=None) -> dict:
+    """命中即自检：进入编辑页后、动任何 UI 之前，实测时间线 vs 草稿轨道组成。
+
+    期望 = 当前草稿 draft_content.json 的轨道（显示顺序反序），解决「换预设组 /
+    有无字幕轨」导致的快照行数不符；calibration initial_layout 只提供 x 锚点与
+    行几何（组成一致时用于 Y 对账，先估全局纵向偏移再比残差）。
+    actual type=unknown：允许（隐藏行/分离 audio 本不可验），WARN 点名不阻断。
+    x 锚点（eye_x/lock_x/icon_l_offset/icon_r_offset）|dx|<=3。
+    不符 → 抛 CalibLayoutMismatchError(CALIB_LAYOUT_MISMATCH)，消息带逐行差异。
+    判不出 edit 页 / 扫不到行 / 既无草稿轨道也无 initial_layout → WARN 跳过。
     """
     t0 = time.time()
     workdir = os.path.abspath(workdir)
@@ -363,10 +385,11 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
         return _layout_skip(workdir, f'not_edit_page(page={page})，无法对账', page, t0)
 
     expected = get_param('initial_layout', 'rows', []) or []
-    if not expected:
+    live_types, live_draft = _draft_display_types(workdir)
+    if not expected and live_types is None:
         return _layout_skip(
             workdir,
-            '无 initial_layout（本 calibration 无 initial_layout，跳过布局校验，请重跑准入补字段）',
+            '无 initial_layout 且读不到草稿轨道（跳过布局校验，请重跑准入补字段）',
             page, t0)
 
     scan_t0 = time.time()
@@ -391,45 +414,98 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
                           'expected': int(v), 'actual': int(live_x[k]), 'dx': int(dx)})
 
     used = set()
-    for exp in expected:
-        ey = exp.get('ymid')
-        cand = [(i, rr) for i, rr in enumerate(row_reports)
-                if i not in used and abs(rr['ymid'] - ey) <= Y_MATCH]
-        if not cand:
-            fails.append(f"缺失 {exp.get('type')}@{ey}")
-            recon.append({'expected': exp, 'actual': None, 'dy': None,
-                          'verdict': 'fail', 'reasons': ['row_missing'], 'notes': []})
-            continue
-        idx, act = min(cand, key=lambda t: abs(t[1]['ymid'] - ey))
-        used.add(idx)
-        dy = act['ymid'] - ey
-        reasons, row_notes, row_fail = [], [], False
-        exp_t, act_t = exp.get('type'), act['type']
-        if act_t != exp_t:
-            if act_t == 'unknown' and exp.get('hidden'):
-                row_notes.append('type_unknown_allowed(hidden)')
+    dy_shift = 0
+    snap_expected = expected
+    if live_types is not None:
+        # ── 组成驱动：草稿轨道数/顺序为准，行按自上而下顺序配对 ──────────
+        expected = [{'idx': i, 'type': t, 'ymid': None, 'hidden': None}
+                    for i, t in enumerate(live_types)]
+        if len(row_reports) != len(live_types):
+            fails.append(f"行数 {len(live_types)}→{len(row_reports)}"
+                         f"（草稿轨道 {len(live_types)} 条）")
+        # 快照行数与实测一致时才做 Y 对账：先估全局纵向偏移（窗口位移），再比残差
+        y_ref = []
+        if len(snap_expected) == len(row_reports) and all(
+                e.get('ymid') is not None for e in snap_expected):
+            y_ref = snap_expected
+            raw = sorted(rr['ymid'] - e['ymid'] for rr, e in zip(row_reports, y_ref))
+            dy_shift = int(raw[len(raw) // 2])
+            if dy_shift:
+                notes.append(f'窗口纵向偏移 {dy_shift:+d}px（已按全局偏移对账）')
+        else:
+            notes.append(f'轨道组成与快照不同（快照 {len(snap_expected)} 行），跳过 Y 对账')
+
+        for i, exp_t in enumerate(live_types):
+            exp = expected[i]
+            if i >= len(row_reports):
+                fails.append(f"缺失 {exp_t}@第{i}行")
+                recon.append({'expected': exp, 'actual': None, 'dy': None,
+                              'verdict': 'fail', 'reasons': ['row_missing'],
+                              'notes': []})
+                continue
+            act = row_reports[i]
+            used.add(i)
+            dy = (act['ymid'] - y_ref[i]['ymid'] - dy_shift) if y_ref else None
+            reasons, row_notes, row_fail = [], [], False
+            act_t = act['type']
+            if exp_t in ('video', 'text') and act_t not in (exp_t, 'unknown'):
+                reasons.append(f'type_mismatch(exp={exp_t},act={act_t})')
+                fails.append(f"type 不符 {exp_t}@第{i}行→{act_t}@{act['ymid']}")
+                row_fail = True
             elif act_t == 'unknown':
                 reasons.append(f'type_unknown(exp={exp_t})')
                 warns.append(f"unknown@{act['ymid']}(exp={exp_t})")
-            else:
-                reasons.append(f'type_mismatch(exp={exp_t},act={act_t})')
-                fails.append(f"type 不符 {exp_t}@{ey}→{act_t}@{act['ymid']}")
+            if dy is not None:
+                if abs(dy) > Y_PASS:
+                    reasons.append(f'y_drift(dy={dy})')
+                    fails.append(f"dy 超差 {exp_t}@第{i}行: {dy}")
+                    row_fail = True
+                elif dy:
+                    row_notes.append(f'dy={dy}')
+            recon.append({'expected': exp, 'actual': act, 'dy': dy,
+                          'verdict': ('fail' if row_fail
+                                      else ('warn' if reasons else 'pass')),
+                          'reasons': reasons, 'notes': row_notes})
+    else:
+        for exp in expected:
+            ey = exp.get('ymid')
+            cand = [(i, rr) for i, rr in enumerate(row_reports)
+                    if i not in used and abs(rr['ymid'] - ey) <= Y_MATCH]
+            if not cand:
+                fails.append(f"缺失 {exp.get('type')}@{ey}")
+                recon.append({'expected': exp, 'actual': None, 'dy': None,
+                              'verdict': 'fail', 'reasons': ['row_missing'], 'notes': []})
+                continue
+            idx, act = min(cand, key=lambda t: abs(t[1]['ymid'] - ey))
+            used.add(idx)
+            dy = act['ymid'] - ey
+            reasons, row_notes, row_fail = [], [], False
+            exp_t, act_t = exp.get('type'), act['type']
+            if act_t != exp_t:
+                if act_t == 'unknown' and exp.get('hidden'):
+                    row_notes.append('type_unknown_allowed(hidden)')
+                elif act_t == 'unknown':
+                    reasons.append(f'type_unknown(exp={exp_t})')
+                    warns.append(f"unknown@{act['ymid']}(exp={exp_t})")
+                else:
+                    reasons.append(f'type_mismatch(exp={exp_t},act={act_t})')
+                    fails.append(f"type 不符 {exp_t}@{ey}→{act_t}@{act['ymid']}")
+                    row_fail = True
+            if bool(act['hidden']) != bool(exp.get('hidden')):
+                reasons.append(f"hidden_mismatch(exp={exp.get('hidden')},act={act['hidden']})")
+                fails.append(f"hidden 不符 {exp_t}@{ey}: 期望 {exp.get('hidden')} "
+                             f"实测 {act['hidden']}")
                 row_fail = True
-        if bool(act['hidden']) != bool(exp.get('hidden')):
-            reasons.append(f"hidden_mismatch(exp={exp.get('hidden')},act={act['hidden']})")
-            fails.append(f"hidden 不符 {exp_t}@{ey}: 期望 {exp.get('hidden')} "
-                         f"实测 {act['hidden']}")
-            row_fail = True
-        if abs(dy) > Y_PASS:
-            reasons.append(f'y_drift(dy={dy})')
-            fails.append(f"dy 超差 {exp_t}@{ey}: {dy}")
-            row_fail = True
-        elif dy != 0:
-            row_notes.append(f'dy={dy}')
-            notes.append(f"@{act['ymid']} dy={dy}")
-        recon.append({'expected': exp, 'actual': act, 'dy': dy,
-                      'verdict': ('fail' if row_fail else ('warn' if reasons else 'pass')),
-                      'reasons': reasons, 'notes': row_notes})
+            if abs(dy) > Y_PASS:
+                reasons.append(f'y_drift(dy={dy})')
+                fails.append(f"dy 超差 {exp_t}@{ey}: {dy}")
+                row_fail = True
+            elif dy != 0:
+                row_notes.append(f'dy={dy}')
+                notes.append(f"@{act['ymid']} dy={dy}")
+            recon.append({'expected': exp, 'actual': act, 'dy': dy,
+                          'verdict': ('fail' if row_fail else ('warn' if reasons else 'pass')),
+                          'reasons': reasons, 'notes': row_notes})
 
     extra = [rr for i, rr in enumerate(row_reports) if i not in used]
     if extra:
@@ -456,13 +532,16 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
                           'dy': rc['dy'], 'verdict': rc['verdict'],
                           'reasons': rc['reasons'], 'notes': rc['notes']})
 
-    max_dy = max((abs(rc['dy']) for rc in recon if rc['actual'] is not None), default=0)
+    max_dy = max((abs(rc['dy']) for rc in recon if rc['dy'] is not None), default=0)
     elapsed = time.time() - t0
     drift = ('，偏差 ' + '、'.join(notes[:3])) if notes else ''
     payload = {
         'ts': time.strftime('%Y-%m-%dT%H:%M:%S'),
         'state': None, 'page': page,
-        'expected_source': 'calibration:initial_layout.rows',
+        'expected_source': (f'draft:{live_draft}' if live_types is not None
+                            else 'calibration:initial_layout.rows'),
+        'draft': live_draft,
+        'dy_shift': dy_shift,
         'expected_recorded_at': get_param('initial_layout', 'recorded_at', None),
         'tolerance': {'y_pass': Y_PASS, 'y_match': Y_MATCH, 'x_pass': X_PASS},
         'rows_expected': len(expected),

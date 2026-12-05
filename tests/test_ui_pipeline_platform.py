@@ -242,7 +242,8 @@ def test_empty_cut_track_is_blocked_before_save_or_publish(monkeypatch):
     for name in ('create_empty_draft', 'inject_videos_into_draft',
                  'merge_preset_into_draft', 'publish_staged_draft',
                  'find_preset_by_name', 'save_draft',
-                 'resolve_presets', 'set_draft_cover', 'write_preset_manifest'):
+                 'resolve_presets', 'set_draft_cover', 'set_cover_composition',
+                 'write_preset_manifest'):
         setattr(pipeline, name, lambda *args, **kwargs: None)
     pipeline.DRAFT_ROOT = 'unused'
     monkeypatch.setitem(sys.modules, 'pipeline', pipeline)
@@ -323,7 +324,8 @@ def _load_init_draft(monkeypatch):
     for name in ('create_empty_draft', 'inject_videos_into_draft',
                  'merge_preset_into_draft', 'publish_staged_draft',
                  'find_preset_by_name', 'save_draft',
-                 'resolve_presets', 'set_draft_cover', 'write_preset_manifest'):
+                 'resolve_presets', 'set_draft_cover', 'set_cover_composition',
+                 'write_preset_manifest'):
         setattr(pipeline, name, lambda *args, **kwargs: None)
     pipeline.DRAFT_ROOT = 'unused'
     monkeypatch.setitem(sys.modules, 'pipeline', pipeline)
@@ -368,4 +370,55 @@ def test_init_draft_missing_config_fails_explicitly(monkeypatch):
     result = module.init_draft(open_after=False)
     assert result['ok'] is False
     assert 'admission' in result['error']
+
+
+def test_init_draft_cover_composition_saved_with_draft(monkeypatch, tmp_path):
+    """封面回归：composition 必须先于 save_draft 写进内存 draft。
+
+    只写 draft_cover.jpg 时，剪映 5.9 打开草稿发现顶层 cover 为 None，会用首帧
+    覆盖掉设计封面（实测 1080x1920 设计图 → 405x720 首帧）。这里钉住两件事：
+    composition 在 save_draft 之前执行，且它写入的 cover 字段随草稿一起落盘。
+    """
+    module = _load_init_draft(monkeypatch)
+    draft = {'duration': 10_000_000, 'tracks': [
+        {'type': 'video', 'segments': [
+            {'target_timerange': {'start': 0, 'duration': 10_000_000}}]},
+        {'type': 'text', 'segments': []},
+    ]}
+    stage = tmp_path / 'stage'
+    stage.mkdir()
+    series = tmp_path / '剧X'
+    series.mkdir()
+    (series / '第1集.mp4').write_bytes(b'v')
+    cover = tmp_path / 'cover.png'
+    cover.write_bytes(b'png')
+
+    calls = []
+
+    def fake_composition(d, _draft_dir, image):
+        assert image == str(cover)
+        calls.append('composition')
+        d['cover'] = {'type': 'image', 'sub_type': 'local'}
+        return True
+
+    monkeypatch.setattr(module, 'create_empty_draft',
+                        lambda *a, **k: (str(stage), 'content-path', draft))
+    monkeypatch.setattr(module, 'inject_videos_into_draft',
+                        lambda *a, **k: [{'duration_us': 10_000_000}])
+    monkeypatch.setattr(module, 'set_cover_composition', fake_composition)
+    monkeypatch.setattr(module, 'set_draft_cover',
+                        lambda *a, **k: calls.append('draft_cover') or True)
+    monkeypatch.setattr(module, 'save_draft',
+                        lambda d, _p: calls.append(('save', d.get('cover'))))
+    monkeypatch.setattr(module, 'publish_staged_draft', lambda *a, **k: ('target', 'content'))
+    monkeypatch.setattr(module, '_wait_target_quiesce', lambda *a, **k: None)
+    monkeypatch.setattr(ui_core, 'connect_jianying', lambda *a, **k: (None, None))
+
+    result = module.init_draft(video_dir=str(series), presets=[], video_limit=None,
+                               cover_image=str(cover), open_after=False)
+
+    assert result['ok'] is True, result
+    saves = [c for c in calls if isinstance(c, tuple) and c[0] == 'save']
+    assert saves and saves[0][1] == {'type': 'image', 'sub_type': 'local'}, calls
+    assert calls.index('composition') < calls.index(saves[0]), calls
 

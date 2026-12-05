@@ -364,6 +364,26 @@ def test_resolve_profile_cover_group_first_and_no_silent_fallback(tmp_path):
     assert jm.resolve_profile_cover(str(tmp_path), "c") is None
 
 
+def test_find_series_cover_prefers_first_group_cover(tmp_path):
+    """只跑 b/c 预设（它是唯一版本/首组）时先取该组自己的竖版图；默认组行为不变。"""
+    sys.path.insert(0, os.path.join(_ROOT, "pipeline_ui"))
+    sys.path.insert(0, os.path.join(_ROOT, "lib"))
+    import init_draft
+    covers = tmp_path / "cover_job" / "04_covers"
+    _png(covers / "cover_04_vertical.png")
+    _png(covers / "b_group" / "cover_04_vertical_B.png")
+    _png(tmp_path / "封面.png")
+
+    assert init_draft.find_series_cover(str(tmp_path)).endswith("cover_04_vertical.png")
+    assert init_draft.find_series_cover(
+        str(tmp_path), profile="presets_a").endswith("cover_04_vertical.png")
+    got = init_draft.find_series_cover(str(tmp_path), profile="presets_b")
+    assert got and got.endswith("cover_04_vertical_B.png")
+    # 该组没有组图时回落通用顺序，而不是直接返回 None
+    assert init_draft.find_series_cover(
+        str(tmp_path), profile="presets_c").endswith("cover_04_vertical.png")
+
+
 def test_clone_applies_profile_cover(tmp_path, monkeypatch):
     """克隆换预设必须同时换封面：draft_cover 与 cover composition 都指向 B 组竖版图。"""
     src = tmp_path / "src_draft"

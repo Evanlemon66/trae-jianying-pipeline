@@ -231,6 +231,34 @@ def _is_archived_missing(ent):
     return bool(target) and not os.path.isdir(target)
 
 
+def _safe_path_exists(p):
+    try:
+        return bool(p) and os.path.exists(p)
+    except OSError:
+        return False
+
+
+def _path_key(p):
+    """Windows 下按大小写、斜杠与 .. 归一后的同一路径比较。"""
+    if not p:
+        return ""
+    try:
+        return os.path.normcase(os.path.normpath(os.path.abspath(os.fspath(p))))
+    except (OSError, TypeError, ValueError):
+        return ""
+
+
+def _safe_mtime(p):
+    """单条坏文件不能让整个 /api/manifests 列表 500。"""
+    try:
+        return os.path.getmtime(p)
+    except OSError:
+        return 0.0
+
+
+_DONE_STATES = {"archived", "cleaned"}
+
+
 def manifest_list():
     out = []
     if not os.path.isdir(MANIFEST_DIR):
@@ -256,6 +284,30 @@ def manifest_list():
                 "missing": _is_archived_missing(ent),
             }
         p = data.get("paths") if isinstance(data.get("paths"), dict) else {}
+        # 合成视图的派生标志只承认可实际处理的磁盘产物：
+        # - 可归档 = 有未处理版本（或新台账）且原成品真实存在。
+        # - 有残留 = 草稿/中间目录仍在，或存在尚未归档的成品。
+        # archived 版本的成品已经搬进归档池，不算残留；cleaned 的原成品仍可再清。
+        raw_states = [str(v.get("state") or "").lower() for v in vsum.values()]
+        has_undone = any(s not in _DONE_STATES for s in raw_states)
+        fresh = not raw_states
+        archived_exports = set()
+        for v in vsum.values():
+            if str(v.get("state") or "").lower() != "archived":
+                continue
+            key = _path_key(v.get("export_file"))
+            if key:
+                archived_exports.add(key)
+        export_file = p.get("export_file")
+        export_exists = _safe_path_exists(export_file)
+        export_key = _path_key(export_file)
+        export_is_archived = bool(export_key and export_key in archived_exports)
+        archive_ready = bool((has_undone or fresh) and export_exists
+                             and not export_is_archived)
+        has_residue = bool(_safe_path_exists(p.get("workdir"))
+                           or _safe_path_exists(p.get("jycache_dir"))
+                           or _safe_path_exists(p.get("draft_dir"))
+                           or (export_exists and not export_is_archived))
         out.append({
             "draft": data.get("draft_name") or os.path.splitext(fn)[0],
             "file": fn,
@@ -267,7 +319,9 @@ def manifest_list():
             "updated_at": data.get("updated_at") or data.get("recorded_at"),
             "versions": vsum,
             "has_conflict": any(v["missing"] for v in vsum.values()),
-            "mtime": os.path.getmtime(path),
+            "archive_ready": archive_ready,
+            "has_residue": has_residue,
+            "mtime": _safe_mtime(path),
         })
     # 归档草稿同样优先展示最近修改的清单；同一时间按草稿名稳定排序。
     out.sort(key=lambda x: x["draft"].casefold())
@@ -334,7 +388,30 @@ def _iter_watcher_locks():
 
 
 def _find_watcher_pids():
-    """无心跳时的进程兜底：从命令行里找正在跑 cover_watch.py 的 python 进程。"""
+    """无心跳时的进程兜底：从命令行里找正在跑 cover_watch.py 的 python 进程。
+
+    优先 psutil（纯 Python，约 0.1s）；无 psutil 回退 PowerShell WMI（冷启动 + WMI
+    约 2s+，是历史页加载慢的主因）。判定口径不变：进程名含 python 且命令行含
+    cover_watch.py。安全路径（清理门禁）仍每次实时检测，只是更快。
+    """
+    try:
+        import psutil
+    except ImportError:
+        psutil = None
+    if psutil is not None:
+        pids = []
+        try:
+            for p in psutil.process_iter(["pid", "name", "cmdline"]):
+                try:
+                    if "python" not in (p.info.get("name") or "").lower():
+                        continue
+                    if any("cover_watch.py" in str(a) for a in (p.info.get("cmdline") or [])):
+                        pids.append(p.info["pid"])
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        return pids
     script = (
         "Get-CimInstance Win32_Process -Filter \"Name like '%python%'\" | "
         "Where-Object { $_.CommandLine -like '*cover_watch.py*' } | "
@@ -938,12 +1015,34 @@ def external_history(limit=100, exclude_drafts=()):
     covered = {e["draft"] for e in wjobs if e.get("draft")}
     covered |= {str(d) for d in exclude_drafts if d}
     manual = _batch_state_entries(watcher_running, covered)
-    rows = wjobs + manual
+    hidden = deleted_external_ids()
+    rows = [r for r in (wjobs + manual) if r.get("id") not in hidden]
     rows.sort(key=lambda x: (x.get("ended_at") or "", x.get("mtime") or 0),
               reverse=True)
     for r in rows:
         r.pop("mtime", None)
     return rows[:max(1, int(limit or 100))]
+
+
+DELETED_EXTERNAL_FILE = os.path.join(paths.CONSOLE_ROOT, "deleted_external.json")
+
+
+def deleted_external_ids():
+    """控制台侧「已删除」的外部记录 id 集合（墓碑，不动 job.json / _batch_state.json）。"""
+    data = read_json(DELETED_EXTERNAL_FILE)
+    return set(data) if isinstance(data, list) else set()
+
+
+def hide_external(rec_id):
+    """把一条外部记录标记为已删除；外部数据源本身保持只读。"""
+    ids = deleted_external_ids()
+    ids.add(str(rec_id))
+    os.makedirs(paths.CONSOLE_ROOT, exist_ok=True)
+    tmp = DELETED_EXTERNAL_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(sorted(ids), f, ensure_ascii=False, indent=2)
+    os.replace(tmp, DELETED_EXTERNAL_FILE)
+    return True
 
 
 def disk_usage(path):

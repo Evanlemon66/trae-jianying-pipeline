@@ -27,7 +27,14 @@ import argparse
 import traceback
 import uuid
 
-sys.stdout.reconfigure(encoding="utf-8")
+# 作为库被窗口化进程（pythonw，无控制台）导入时 sys.stdout 为 None，
+# 这里不能在导入期无条件 reconfigure，否则控制台「仅导出」直接 import 失败。
+for _stream in (sys.stdout, sys.stderr):
+    try:
+        if _stream is not None:
+            _stream.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _PROJECT_ROOT = os.path.dirname(_HERE)                    # pipeline/ → 项目根
@@ -40,7 +47,7 @@ import pipeline as pl  # noqa: E402
 from no_window import NO_WINDOW, install_default_hidden, hidden_child_env  # noqa: E402
 install_default_hidden()  # 无控制台托管时兜底隐藏所有子进程窗口（有控制台不生效）
 from utils.notifier import toast as _toast  # noqa: E402
-from export_config import export_mp4_path, parse_preset_profiles  # noqa: E402
+from export_config import export_mp4_path, parse_preset_profiles, preset_profile_name  # noqa: E402
 import preset_ops as _po  # noqa: E402
 import job_manifest as jm  # noqa: E402
 import subtitle_guard  # noqa: E402
@@ -140,6 +147,42 @@ def _parse_only(values):
     return eps, open_min
 
 
+def _parse_version_covers(values, known_profiles, flag="--version-cover"):
+    """解析逐版本封面：<预设组>=<图片路径>，可多次传入。
+
+    只接受本次 --profile 里确实存在的克隆组（首组/主草稿封面仍由 --cover-image 指定）。
+    组名拼错、路径为空、重复指定都直接报错，避免封面静默失效。
+    返回 {归一化组名: 图片路径}。
+    """
+    covers = {}
+    if not values:
+        return covers
+    known = list(known_profiles or [])
+    for raw in values:
+        text = str(raw or "").strip()
+        if "=" not in text:
+            raise ValueError(f"{flag} 需要 <预设组>=<图片路径>，收到: {text!r}")
+        name, path = text.split("=", 1)
+        prof = preset_profile_name(name)
+        path = path.strip()
+        if not prof:
+            raise ValueError(f"{flag} 缺少预设组名: {text!r}")
+        if not path:
+            raise ValueError(f"{flag} 缺少图片路径: {text!r}")
+        if prof not in known:
+            raise ValueError(
+                f"{flag} 的组 {prof!r} 不在本次 --profile 中"
+                f"（{', '.join(known) or '未指定'}）；首组封面请用 --cover-image")
+        if known and prof == known[0]:
+            # 首组就是主草稿本身，--version-cover 只服务后续克隆组，避免"给了却不生效"
+            raise ValueError(
+                f"{flag} 不接受首组 {prof!r}（主草稿封面请用 --cover-image）")
+        if prof in covers:
+            raise ValueError(f"{flag} 重复指定组 {prof!r}")
+        covers[prof] = path
+    return covers
+
+
 def _only_match(ep, only_eps, open_min):
     """单集是否命中 --only 选择：空选择=全选；开区间按「>= 下限」命中。"""
     if not only_eps and open_min is None:
@@ -207,6 +250,39 @@ def save_state(workdir, state):
     p = os.path.join(workdir, "_batch_state.json")
     with open(p, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
+
+
+def _register_cleanup_artifacts(workdir, series_dir, draft_names, export_dir=None):
+    """Console 显式开启的轻量账本；watcher 不传开关，绝不走这里。"""
+    try:
+        from cleanup import manifest as cm
+        run_id = os.path.basename(os.path.abspath(workdir))
+        common = {"run_id": run_id, "series_dir": series_dir}
+        for name, scope, reason in (
+                ("_batch_state.json", "state", "串流断点状态"),
+                ("_run.json", "state", "最近一次运行状态"),
+                ("_timings.jsonl", "intermediate", "阶段耗时")):
+            cm.record(workdir, os.path.join(workdir, name), scope, reason, **common)
+        try:
+            with open(os.path.join(workdir, "_run.json"), encoding="utf-8") as f:
+                log_path = (json.load(f).get("log_path") or "")
+            if log_path:
+                cm.record(workdir, log_path, "log", "串流运行日志", **common)
+        except (OSError, ValueError):
+            pass
+        for draft in dict.fromkeys(draft_names or []):
+            meta = dict(common, draft=draft)
+            dp, _, _ = pl.find_draft_by_name(draft)
+            if dp:
+                cm.record(workdir, dp, "draft", "串流剪映草稿",
+                          owner={"kind": "draft", "ref": run_id}, **meta)
+            out_mp4 = export_mp4_path(draft, export_dir)
+            for path in (out_mp4, out_mp4 + ".progress.json",
+                         os.path.splitext(out_mp4)[0] + "-封面.jpg"):
+                cm.record(workdir, path, "artifact", "串流成品三件套",
+                          owner={"kind": "artifact", "ref": run_id}, **meta)
+    except Exception as e:
+        print(f"  [warn] 登记清理账本失败（不影响主流程）: {e}")
 
 
 # ── 运行记录（_run.json + run-<id>.log，只增不改历史）────────────────
@@ -351,10 +427,12 @@ def _draft_duration_s(draft_name):
         return None
 
 
-def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True):
+def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True,
+                              on_process=None):
     """多账号草稿串行导出：剪映同一时刻只能导一份，必须逐份同步导出 + 质检。
 
     返回 {草稿名: 是否成功}。单份失败不阻塞后续份（各自独立成品）。
+    on_process 可选：导出子进程启动/结束时回调，供 Console 停止任务时终止进程树。
     """
     import subprocess as _sp
 
@@ -376,6 +454,20 @@ def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True
             proc = None
             cmd = [sys.executable, "-u", exporter, dn, out_mp4, "--move",
                    "--fallback-dir", fallback, "--keep-open"]
+            # 剪映 5.9 不再自动落 <剧名>-封面.jpg：草稿里有 draft_cover.jpg 就用它补位过门禁，
+            # 没有则显式声明不校验封面（只验 mp4 + progress）。不声明会让门禁按缺封面判失败，
+            # 出现「成品已完整导出、Console 却显示 export_failed」。
+            try:
+                from utils.formatters import get_default_drafts_root as _drafts_root
+                _cover_src = os.path.join(_drafts_root(), dn, "draft_cover.jpg")
+            except Exception:
+                _cover_src = None
+            if _cover_src and os.path.isfile(_cover_src):
+                cmd += ["--cover-fallback-image", _cover_src]
+                print(f"  封面补位来源：{_cover_src}")
+            else:
+                cmd += ["--no-cover"]
+                print("  三件套口径：无草稿封面 → 只校验 mp4 + progress（封面缺失仅记录）")
             expect_s = _draft_duration_s(dn)
             if expect_s:
                 # 首次导出（无旧成品）也能量出百分比；同时启用成品时长截断校验
@@ -386,6 +478,8 @@ def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True
                     cmd,
                     cwd=_PROJECT_ROOT, env=hidden_child_env(),
                     creationflags=NO_WINDOW)
+                if on_process:
+                    on_process(proc)
                 proc.wait(timeout=timeout_min * 60)
                 ok = proc.returncode == 0
                 # 复用前提：上一份确实导出完成（rc=0 且成品已落盘）才切下一份。
@@ -398,6 +492,9 @@ def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True
                 proc.wait()
             except Exception as e:
                 print(f"  ❌ 导出异常: {dn}: {e}")
+            finally:
+                if on_process:
+                    on_process(None)
             results[dn] = ok
             if ok:
                 pl.clear_export_stale(dn)  # 成品已对应当前草稿内容
@@ -431,10 +528,15 @@ def main():
     ap.add_argument("--limit", type=int, default=None, help="本次最多处理几集")
     ap.add_argument("--cover-image", default=None,
                     help="草稿封面图片路径（传入则直接使用该图，不从视频抽帧）")
+    ap.add_argument("--cover-any-image", action="store_true",
+                    help="封面自动探测允许用剧目录里任意图片兜底（默认关闭：只认 "
+                         "cover_job 契约图 / 封面.*，都没有则抽帧）")
     ap.add_argument("--delay", type=float, default=5.0, help="每集之间间隔秒数")
     ap.add_argument("--retries", type=int, default=2, help="单集失败重试次数")
     ap.add_argument("--workdir", default=None,
                     help="工作目录（默认按剧名自动派生，避免多部剧互相覆盖音频素材）")
+    ap.add_argument("--register-artifacts", action="store_true",
+                    help="登记 cleanup_manifest v2（Console 新任务显式开启；默认关闭）")
     ap.add_argument("--fresh", action="store_true", help="忽略状态从头跑")
     ap.add_argument("--no-cache", action="store_true",
                     help="忽略产物缓存（demucs/ASR/翻译全量重算）")
@@ -471,6 +573,10 @@ def main():
     ap.add_argument("--cover-fallback", choices=("abort", "source"), default="abort",
                     help="多组预设时，组封面缺失的兜底：abort=抽帧/中止（默认）；"
                          "source=复用源草稿封面")
+    ap.add_argument("--version-cover", action="append", default=[], metavar="组=图片",
+                    help="逐版本封面：<预设组>=<图片路径>，可多次传入"
+                         "（如 --version-cover b=D:\\covers\\b.png）。首组/主草稿封面仍用 "
+                         "--cover-image；未指定的组按组封面自动发现与 --cover-fallback 兜底")
     ap.add_argument("--watch", dest="watch", action="store_true", default=True,
                     help="(默认) 启动 watcher 守护进程（后台监控状态变化，桌面通知，脚本崩溃也能告知）")
     ap.add_argument("--no-watch", dest="watch", action="store_false",
@@ -492,6 +598,10 @@ def main():
     if profiles:
         print(f"👥 预设组: {', '.join(profiles)}"
               + ("（第一组正常构建，其余复制草稿换预设）" if len(profiles) > 1 else ""))
+    version_covers = _parse_version_covers(args.version_cover, profiles)
+    if version_covers:
+        print("🖼️ 逐版本封面: "
+              + "；".join(f"{k} → {v}" for k, v in version_covers.items()))
     job_dir = os.path.join(series_dir, "cover_job")  # 缺字幕清单所在任务目录
     if not os.path.isdir(series_dir):
         print(f"✗ 目录不存在: {series_dir}")
@@ -567,8 +677,20 @@ def main():
         print(f"✗ 目录里没找到视频: {series_dir}")
         sys.exit(1)
 
-    # 封面自动探测（默认行为）：cover_job 竖版契约图 → 封面.png/jpg → 目录下任意图片兜底 → 都没有则抽帧
+    # 封面自动探测：首组是 b/c 时先取该组自己的竖版图 → cover_job 通用竖版图 →
+    # 封面.png/jpg → 任意图片（--cover-any-image，默认关）→ 抽帧
     auto_cover = not args.cover_image
+    if not args.cover_image and profiles:
+        _first = str(profiles[0] or "").strip().lower()
+        if _first.startswith("presets_"):
+            _first = _first[len("presets_"):]
+        for _suf in ("_group", "-group", "组"):
+            if _first.endswith(_suf):
+                _first = _first[: -len(_suf)].strip("_-")
+                break
+        if _first and _first not in ("a", "base"):
+            args.cover_image = jm.resolve_profile_cover(
+                os.path.join(series_dir, "cover_job"), profiles[0]) or None
     if not args.cover_image:
         for ext in (".png", ".jpg", ".jpeg", ".webp"):
             p = os.path.join(series_dir, "cover_job", "04_covers", f"cover_04_vertical{ext}")
@@ -582,13 +704,15 @@ def main():
                 args.cover_image = p
                 break
         else:
-            imgs = sorted(
-                f for f in os.listdir(series_dir)
-                if os.path.splitext(f)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
-                and os.path.isfile(os.path.join(series_dir, f))
-            )
-            if imgs:
-                args.cover_image = os.path.join(series_dir, imgs[0])
+            # 任意图片兜底是显式开关：默认关闭，避免随便拿一张图当封面
+            if args.cover_any_image:
+                imgs = sorted(
+                    f for f in os.listdir(series_dir)
+                    if os.path.splitext(f)[1].lower() in (".png", ".jpg", ".jpeg", ".webp", ".bmp")
+                    and os.path.isfile(os.path.join(series_dir, f))
+                )
+                if imgs:
+                    args.cover_image = os.path.join(series_dir, imgs[0])
     if auto_cover and args.cover_image:
         print(f"🖼️ 自动封面: {os.path.relpath(args.cover_image, series_dir)}")
 
@@ -625,20 +749,27 @@ def main():
         cover_kw = ({"cover_image": args.cover_image} if args.cover_image
                     else {"cover_extract_from_video": sel[0][1]})
         _ensure_watcher()  # 串流主流程开跑前反查 watcher
-        pl.run_pipeline(
-            draft_name_or_path=draft_name,
-            video_paths=[v for _, v in sel],
-            cut_us=int(args.cut * 1_000_000) if args.cut is not None else None,
-            do_export=False,
-            skip_local_ai=False,
-            workdir=args.workdir,
-            presets=pl.parse_presets_arg(args.presets) if args.presets else None,
-            preset_profile=profiles[0] if profiles else None,
-            job_dir=job_dir,
-            use_cache=not args.no_cache,
-            defer_timing=True,  # 由本进程收口写 _timings.jsonl（覆盖导出/收尾）
-            **cover_kw,
-        )
+        if args.register_artifacts:
+            _register_cleanup_artifacts(args.workdir, series_dir, [draft_name], args.export_dir)
+        try:
+            pl.run_pipeline(
+                draft_name_or_path=draft_name,
+                video_paths=[v for _, v in sel],
+                cut_us=int(args.cut * 1_000_000) if args.cut is not None else None,
+                do_export=False,
+                skip_local_ai=False,
+                workdir=args.workdir,
+                presets=pl.parse_presets_arg(args.presets) if args.presets else None,
+                preset_profile=profiles[0] if profiles else None,
+                job_dir=job_dir,
+                use_cache=not args.no_cache,
+                defer_timing=True,  # 由本进程收口写 _timings.jsonl（覆盖导出/收尾）
+                **cover_kw,
+            )
+        finally:
+            # 失败也保留当前 attempt 的归属信息，供 b 策略 dry-run/重置使用。
+            if args.register_artifacts:
+                _register_cleanup_artifacts(args.workdir, series_dir, [draft_name], args.export_dir)
 
         # ---- episode_map.json：集身份收口，写草稿目录，供 framefix 按真实集号重排 ----
         try:
@@ -691,13 +822,16 @@ def main():
             try:
                 rep = _po.clone_draft_with_presets(
                     draft_name, preset_profile=prof, overwrite=True,
-                    job_dir=job_dir, cover_fallback=args.cover_fallback)
+                    job_dir=job_dir, cover_fallback=args.cover_fallback,
+                    cover_image=version_covers.get(prof))
                 export_drafts.append(rep["target"])
                 print(f"  👥 账号预设草稿就绪: {rep['target']}（{prof}）")
             except Exception as e:
                 print(f"  ❌ 克隆账号预设草稿失败（{prof}）: {e}")
                 _toast("❌ 账号预设草稿失败", f"{draft_name} → {prof}: {e}", icon="error")
                 raise SystemExit(1)
+        if args.register_artifacts:
+            _register_cleanup_artifacts(args.workdir, series_dir, export_drafts, args.export_dir)
         if len(profiles) > 1:
             pl._TIMINGS.append(("账号克隆", time.time() - _t_clone))
 

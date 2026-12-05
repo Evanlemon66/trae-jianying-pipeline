@@ -57,15 +57,20 @@ def make_bundle(out_dir, stem, *, mp4=True, cover=True, progress=True, done=True
     return p
 
 
-print("\n== A 缺件默认拦住 ==")
+print("\n== A 缺件默认拦住（封面已解耦，只认 mp4+progress）==")
 out_a = os.path.join(TMP, "out_a")
 mp4_a = os.path.join(out_a, "剧A.mp4")
 res = eb.audit_bundle("剧A", mp4_a, out_a)
 check("A1 三件全缺 → ok=False", res["ok"] is False, res)
-check("A2 三项都报出来", len(res["missing"]) == 3, res["missing"])
+check("A2 缺件报 mp4+progress 两项，封面进 cover_notes",
+      len(res["missing"]) == 2 and len(res.get("cover_notes") or []) == 1,
+      (res["missing"], res.get("cover_notes")))
 mp4_a2 = make_bundle(os.path.join(TMP, "out_a2"), "剧A2", cover=False)
 res2 = eb.audit_bundle("剧A2", mp4_a2, os.path.dirname(mp4_a2))
-check("A3 只缺封面仍拦住", res2["ok"] is False and "封面" in res2["missing"][0], res2["missing"])
+check("A3 只缺封面不再拦住（封面只提示不进 missing）",
+      res2["ok"] is True and not res2["missing"]
+      and any("封面" in n for n in (res2.get("cover_notes") or [])),
+      (res2["missing"], res2.get("cover_notes")))
 mp4_a3 = make_bundle(os.path.join(TMP, "out_a3"), "剧A3")
 res3 = eb.audit_bundle("剧A3", mp4_a3, os.path.dirname(mp4_a3))
 check("A4 三件齐 → ok=True", res3["ok"] is True, res3["missing"])

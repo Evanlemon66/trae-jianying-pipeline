@@ -490,9 +490,14 @@ def _progress_rate_mbps(size, now, window=60.0):
     return (size - base_size) / 1048576.0 / dt
 
 
-def _progress_snapshot(real_export_file, expected_duration=None):
-    """统一进度口径：复用体积采样与 `_TASK["expected_bytes"]`，不另起一套数据源。"""
-    size = _export_progress_size(real_export_file)
+def _progress_snapshot(real_export_file, expected_duration=None, size=None):
+    """统一进度口径：复用体积采样与 `_TASK["expected_bytes"]`，不另起一套数据源。
+
+    `size` 可由调用方传入：剪映 5.9 导出中途写的是 UUID 临时名，
+    只 stat `real_export_file` 会一直读到 0，必须用看门狗统计的总体积。
+    """
+    if size is None:
+        size = _export_progress_size(real_export_file)
     total = _TASK.get("expected_bytes")
     pct = min(99, int(size / total * 100)) if (total and total > 0 and size > 0) else None
     rate = _progress_rate_mbps(size, time.time())
@@ -1263,7 +1268,7 @@ class Exporter:
             # 进度可见性：每 30s 写进度文件 + 日志一行（体积/百分比/速率，不等通知也能查）；
             # 通知：时间驱动 300s 一条 + 跨 25%/50%/75% 各一条；无百分比时跳过里程碑
             now = time.time()
-            snap = _progress_snapshot(real_export_file, expected_duration)
+            snap = _progress_snapshot(real_export_file, expected_duration, size=cur)
             if now - _last_progress_write[0] >= 30:
                 _last_progress_write[0] = now
                 _write_progress(output_path, real_export_file, expected_duration,
@@ -2129,17 +2134,28 @@ def subtitle_gate(draft_name, roots=None):
     return jm.subtitle_missing(best[0])
 
 
-def _post_export_gate(draft_name, output_path, require_cover=True):
+def _post_export_gate(draft_name, output_path, require_cover=True, cover_fallback_image=None):
     """直调本脚本的收尾守卫：无 job 上下文，只跑 4/5/6（三件套→质检→收尾证据）。
 
     require_cover=False 表示本次没有 cover_job（如准入）：三件套只验 mp4 + progress，
     封面缺失只记录不判失败；mp4 / progress 缺失仍照常失败。
+
+    cover_fallback_image：剪映 5.9 导出不再自动落 `<剧名>-封面.jpg`，但用户上传过自定义封面
+    （已写进草稿 draft_cover.jpg）。门禁前用它补位，避免「视频完整导出却因缺封面判失败」。
 
     前置三项守卫（reap / 配置覆盖 / 归档旧产物）需要 job 目录，直调没有落点，
     这里**显式**打印跳过说明——静默略过会让排查误以为守卫已经跑过。
     由 series_runner 拉起时（JY_GUARD_PARENT=1）不重复执行，守卫由父进程统一跑。
     """
     import export_guard as eg
+    if require_cover and cover_fallback_image and os.path.isfile(cover_fallback_image):
+        dst_cover = os.path.splitext(output_path)[0] + "-封面.jpg"
+        if not os.path.isfile(dst_cover):
+            try:
+                shutil.copyfile(cover_fallback_image, dst_cover)
+                dprint(f"封面已用自定义封面补位: {dst_cover}")
+            except OSError as e:
+                dprint(f"⚠️ 封面补位失败（已忽略）: {e}")
     print("[guard] 无 job 上下文，跳过 reap / 配置覆盖 / 归档旧产物")
     mp4 = _TASK.get("real_file") or output_path
     if not os.path.isfile(mp4):
@@ -2176,6 +2192,9 @@ if __name__ == "__main__":
     parser.add_argument("--no-cover", action="store_true",
                         help="本次无 cover_job：导出后门禁只校验 mp4 + progress，"
                              "封面缺失仅记录不判失败（显式声明，不靠文件存在性推断）")
+    parser.add_argument("--cover-fallback-image", default=None, metavar="图片",
+                        help="剪映未生成 <剧名>-封面.jpg 时用它补位（通常是草稿里的 draft_cover.jpg，"
+                             "即用户上传的自定义封面），避免导出成功却因缺封面判失败")
 
     args = parser.parse_args()
 
@@ -2202,7 +2221,8 @@ if __name__ == "__main__":
                 resolution=args.resolution)
             if os.environ.get("JY_GUARD_PARENT") != "1":
                 gate_ok, gate_brief = _post_export_gate(
-                    args.draft_name, args.output_path, require_cover=not args.no_cover)
+                    args.draft_name, args.output_path, require_cover=not args.no_cover,
+                    cover_fallback_image=args.cover_fallback_image)
                 if not gate_ok:
                     print(f"⛔ 导出后校验未通过: {gate_brief}")
                     sys.exit(3)

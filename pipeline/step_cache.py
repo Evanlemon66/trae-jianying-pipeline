@@ -1,6 +1,6 @@
 """产物级内容缓存（断点续跑）：只复用耗时中间产物，不参与写盘/发布决策。
 
-约定见 specs/console-resume-cache/spec.md：
+约定见 .trae/documents/active/specs/console-resume-cache/spec.md：
 - 缓存根 `<workdir>/__cache__/<stage>/<key>.json`；key 含 CACHE_VERSION + 阶段参数 + 源指纹；
 - 原子写（tmp + os.replace）；清单缺失 / 版本不符 / 产物大小不符 → miss；
 - 目录型大产物不复制，只记清单（rel + size）原地校验；

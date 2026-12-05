@@ -8,12 +8,37 @@
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  function newVersion(profile) {
+    return { profile: profile || "", cover_image: "", cover_fallback: "abort", coverInfo: null };
+  }
+
+  function newJobTemplate() {
+    return {
+      selection: { mode: "all", from: 1, to: "", n: 10 },
+      cut: 0,
+      draft_prefix: "",
+      versions: [newVersion("")],
+      presets_empty: false,   // true = 未勾选任何预设，回落到默认预设组
+      export: { enabled: true, dir: "", resolution: null, timeout_min: 60,
+                retries: 2, delay_s: null, verify: true },
+      ui: { vocal_mode: "none", normalize: false, subtitle_align: true }
+    };
+  }
+
+  function copyData(value) {
+    return JSON.parse(JSON.stringify(value));
+  }
+
   const state = {
     page: "run",
     scroll: {},          // 每个页面的滚动位置，切页后恢复
     guide: null,         // 首屏环境盘点摘要（失败/警告数）
     historyQuery: "",
     historyStatus: "all",
+    historyPage: 1,
+    historyTab: "console", // console / external / manual
+    externalPage: 1,
+    pageSize: 20,        // 历史 / 外部任务记录每页条数
     archQuery: "",
     config: null,
     series: [],
@@ -21,15 +46,20 @@
     uiStages: [],        // UI 自动剪辑链路的阶段表（与串流不同）
     run: null,
     queue: 0,
+    pending: [],            // 已提交、尚未开始执行的排队任务（FIFO）
+    currentDismissed: null,  // 终态任务超时收起后，用于空态提示
     lock: null,
     external: null,
     manifests: [],
     archiveDraft: "",
+    archiveDrafts: [],       // 归档页多选草稿（批量归档/清理）
+    archiveAction: "archive",
+    archiveScope: "inter",   // 清理范围：all 连成品 / drafts 连草稿 / inter 只中间
     lastPlan: null,
     history: [],
     externalHistory: [],
+    manualHistory: [],
     detail: null,
-    coverInfo: null,
     runTab: "edit",      // 任务页：edit=剪辑任务 / export=导出任务
     exMode: "single",    // single / batch
     exDrafts: null,      // null=未加载
@@ -39,24 +69,12 @@
     exCoverFallback: false,  // 组封面缺失时复用源草稿封面（关闭=抽帧/中止）
     form: {
       mode: "batch",
-      series_dir: "",
       series_manual: "",
-      sel_mode: "all",
-      from: 1,
-      to: "",
-      n: 10,
-      cut: 0,            // 默认 0 = 不裁剪（命令行不会出现 --cut）
-      cover: "",
-      profiles: [],      // 有序：勾选顺序即账号顺序，空 = 跟随 presets.json 默认
-      coverFallback: false,  // 多预设组时：组封面缺失则复用源草稿封面（关闭=抽帧/中止）
-      export: true,
-      retries: 2,
-      timeout: 60,
-      prefix: "",
-      delay: "",
-      resolution: "",
-      vocal: "none",
-      normalize: false
+      defaultsOpen: true,
+      defaults: newJobTemplate(),
+      jobs: [],           // 有序物化剧卡；选择顺序 = jobs 顺序 = 执行顺序
+      seriesQuery: "",    // 剧集候选搜索词（不影响已选）
+      error: null
     }
   };
 
@@ -111,6 +129,7 @@
     if (name === "env" && window.Env) window.Env.show();
     if (name === "archive") loadManifests();
     if (name === "history") loadHistory();
+    if (name === "ui") loadUiAdmission();
     // 切页默认回到顶部；返回时恢复上次位置
     const top = state.scroll[name] || 0;
     requestAnimationFrame(() => window.scrollTo(0, top));
@@ -127,23 +146,83 @@
     }
   }
 
+  // ── UI 准入页：独立检测「能不能跑 UI 自动剪辑」────────────────────────
+  async function loadUiAdmission() {
+    const el = document.getElementById("page-ui");
+    if (!el) return;
+    try {
+      const d = await API.uiAdmission();
+      state.uiAdmission = d;
+      el.innerHTML = View.uiAdmission(d);
+      // 准入执行中：轮询直到结束，用户能直接看到退出码与新生成的 json
+      if (d.running && state.page === "ui") {
+        setTimeout(() => { if (state.page === "ui") loadUiAdmission(); }, 4000);
+      }
+    } catch (e) {
+      el.innerHTML = `<section class="card"><div class="card-body">加载失败：${escAttr(e.message)}</div></section>`;
+    }
+  }
+
+  function bindUiAdmission() {
+    document.addEventListener("click", async (e) => {
+      if (e.target.closest("[data-ui-refresh]")) { loadUiAdmission(); return; }
+      const rn = e.target.closest("[data-ui-run]");
+      if (!rn) return;
+      const res = await window.Dialog.confirm({
+        title: "运行准入校准",
+        subtitle: "admission_test.py --stop-after export",
+        text: "将自动启动并操作剪映界面，通常需要几分钟。\n期间请勿操作鼠标键盘，也不要手动切换剪映窗口。",
+        confirmText: "开始校准",
+        danger: false
+      });
+      if (!res.ok) return;
+      try {
+        const r = await API.runUiAdmission();
+        toast(r.message || "已启动", r.ok ? "ok" : "err");
+        loadUiAdmission();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+  }
+
   function bindNav() {
     $$(".nav-item").forEach((t) => {
       t.addEventListener("click", () => { location.hash = "#/" + t.dataset.page; });
     });
     // 状态栏胶囊：服务 → Console 服务页签；任务 / 导出锁 → 任务页
+    // 有排队任务时，点「当前任务」额外滚到排队列表，直接看到排队的是什么。
     $$(".sb-link").forEach((el) => {
       el.addEventListener("click", () => {
         const target = el.dataset.goto;
         if (target === "env-service") {
           goPage("env", () => { if (window.Env) window.Env.openService(); });
         } else {
-          goPage("run");
+          const hasQueue = (state.pending || []).length > 0;
+          goPage("run", hasQueue ? () => {
+            requestAnimationFrame(() => {
+              const box = document.querySelector("#status-area .pending-box");
+              if (box) box.scrollIntoView({ behavior: "smooth", block: "center" });
+            });
+          } : null);
         }
       });
     });
     // 空态 / 引导条里的「去某页」按钮
     document.addEventListener("click", (e) => {
+      const manualHistoryLink = e.target.closest("[data-goto-manual-history]");
+      if (manualHistoryLink) {
+        state.focusManualHistory = true;
+        goPage("history");
+        return;
+      }
+      const arcBtn = e.target.closest("[data-goto-archive-clean]");
+      if (arcBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        gotoArchiveClean(arcBtn.dataset.gotoArchiveClean);
+        return;
+      }
       const btn = e.target.closest("[data-goto-page]");
       if (btn) goPage(btn.dataset.gotoPage);
     });
@@ -162,17 +241,48 @@
       : '<i class="dot err"></i>连接断开';
   }
 
+  // 状态栏文本转义（app.js 没有共享的 esc）
+  function escAttr(s) {
+    return String(s == null ? "" : s).replace(/[&<>"']/g, function (c) {
+      return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
+    });
+  }
+
   function updateStatusbar() {
     const run = state.run;
     const taskEl = $("#sb-task");
     if (taskEl) {
       if (!run) {
-        taskEl.textContent = "空闲";
+        // 空闲/排队也带状态圆点，与左侧「服务」、右侧「导出锁」的展示保持一致
+        if (state.queue > 0) {
+          taskEl.innerHTML = '<i class="dot pending"></i>排队 ' + state.queue;
+          taskEl.title = "当前没有运行中的任务，" + state.queue + " 个任务排队中";
+        } else {
+          taskEl.innerHTML = '<i class="dot ok"></i>空闲';
+          taskEl.title = "当前没有运行中的任务";
+        }
       } else {
-        const label = { queued: "排队中", running: "运行中",
+        const label = { queued: "等待执行", running: "运行中",
                         succeeded: "成功", failed: "失败", stopped: "已停止" }[run.status] || run.status;
         const stage = run.stage ? run.stage.label : "等待阶段";
-        taskEl.textContent = label + " · " + stage;
+        // 任务名：优先剧名（series_dir 末段），没有则退回草稿名 / 运行 ID
+        const series = (run.series_dir || "").split(/[\\/]/).filter(Boolean).pop() || "";
+        const name = run.schema_version === 2
+          ? `多剧批次 ${run.job_total || (run.jobs || []).length} 部`
+          : (series || run.draft_name || run.id || "");
+        // 状态色调：运行中=品牌蓝，成功=绿，失败=红，已停止=橙，等待=灰
+        const tone = { running: "running", queued: "queued", succeeded: "succeeded",
+                       failed: "failed", stopped: "stopped" }[run.status] || "queued";
+        const dotTone = { running: "busy", queued: "pending", succeeded: "ok",
+                          failed: "err", stopped: "warn" }[run.status] || "pending";
+        // 顺序：剧名 · 阶段 · 状态（带色渲染）
+        taskEl.innerHTML =
+          (name ? `<span class="sb-task-name" title="${escAttr(name)}">${escAttr(name)}</span>
+                   <span class="sb-task-dot">·</span>` : "")
+          + `<span class="sb-task-stage">${escAttr(stage)}</span>
+             <span class="sb-task-dot">·</span>
+             <span class="sb-task-state ${tone}"><i class="dot ${dotTone}"></i>${escAttr(label)}</span>`;
+        taskEl.title = "当前任务：" + (run.draft_name || run.series_dir || run.id || "");
       }
     }
     const lockEl = $("#sb-lock");
@@ -297,27 +407,44 @@
     }).join("");
   }
 
+  function fmtAgo(ts) {
+    if (!ts) return "";
+    const d = new Date(ts * 1000);
+    const p = (n) => String(n).padStart(2, "0");
+    return `${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+  }
+
   function renderDraftList() {
     const page = $("#page-run");
     const list = page && $("#ex-draft-list", page);
     if (!list) return;
     const input = $("#ex-search", page);
     const q = (input && input.value || "").trim().toLowerCase();
-    const items = (state.exDrafts || []).filter((d) => !q || d.name.toLowerCase().includes(q));
+    const all = state.exDrafts || [];
+    const items = all.filter((d) => !q || d.name.toLowerCase().includes(q));
+    const countEl = $("#ex-count", page);
+    if (countEl) countEl.textContent = `已选 ${state.exSelected.length} / ${all.length}`;
     if (!items.length) {
-      list.innerHTML = '<p class="hint">没有匹配的草稿；确认草稿根是否正确，或点「刷新草稿」。</p>';
+      list.innerHTML = '<p class="hint list-empty">没有匹配的草稿；确认草稿根是否正确，或点「刷新草稿」。</p>';
       return;
     }
     // 单剧导出：一次只允许勾一个草稿，已勾选后其余行禁用，取消后才能改选
     const single = state.exMode !== "batch";
     const taken = single && state.exSelected.length >= 1;
-    list.innerHTML = items.slice(0, 300).map((d) => {
+    // 已选置顶，便于在长列表里确认；导出顺序仍按勾选顺序（右侧序号）
+    const ordered = items.slice().sort(function (a, b) {
+      return (state.exSelected.indexOf(b.name) >= 0 ? 1 : 0)
+        - (state.exSelected.indexOf(a.name) >= 0 ? 1 : 0);
+    });
+    list.innerHTML = ordered.slice(0, 300).map((d) => {
       const on = state.exSelected.indexOf(d.name) >= 0;
       const locked = taken && !on;
-      return `<label class="pick${on ? " on" : ""}${locked ? " locked" : ""}"${locked
-        ? ' title="单剧导出一次只导一个草稿，取消已勾选的草稿后才能改选"' : ""}>
+      const title = locked
+        ? "单剧导出一次只导一个草稿，取消已勾选的草稿后才能改选"
+        : d.name;
+      return `<label class="pick row-pick${on ? " on" : ""}${locked ? " locked" : ""}" title="${escHtml(title)}">
         <input type="checkbox" data-ex-draft="${escHtml(d.name)}"${on ? " checked" : ""}${locked ? " disabled" : ""}>
-        <span class="pick-name mono">${escHtml(d.name)}</span>
+        <span class="pick-main"><b class="pick-title">${escHtml(d.name)}</b><small class="pick-sub">${fmtAgo(d.mtime)}</small></span>
         <span class="pick-order">${on ? state.exSelected.indexOf(d.name) + 1 : ""}</span>
       </label>`;
     }).join("");
@@ -377,126 +504,243 @@
     if (box) box.innerHTML = View.guideBanner(state.guide);
   }
 
+  function editorTarget(jobIndex) {
+    return jobIndex < 0 ? state.form.defaults : state.form.jobs[jobIndex];
+  }
+
+  function setPath(target, path, value) {
+    const keys = String(path).replace(/\[(\d+)\]/g, ".$1").split(".");
+    let obj = target;
+    for (let i = 0; i < keys.length - 1; i++) obj = obj[keys[i]];
+    obj[keys[keys.length - 1]] = value;
+  }
+
+  function collectInput(input) {
+    if (!input.dataset || input.dataset.jobIndex == null || !input.dataset.path) return;
+    if (input.type === "radio" && !input.checked) return;
+    const target = editorTarget(Number(input.dataset.jobIndex));
+    if (!target) return;
+    setPath(target, input.dataset.path, input.type === "checkbox" ? input.checked : input.value);
+    state.form.error = null;
+  }
+
   function collectForm() {
     const page = $("#page-run");
     if (!page) return;
-    const f = state.form;
     const modeEl = $('input[name="mode"]:checked', page);
-    f.mode = modeEl ? modeEl.value : "batch";
-    const sel = $('input[name="sel-mode"]:checked', page);
-    f.sel_mode = sel ? sel.value : "all";
-    const manual = $('[data-field="series_manual"]', page);
-    const pick = $('[data-field="series_dir"]', page);
-    f.series_manual = manual ? manual.value.trim() : "";
-    f.series_dir = f.series_manual || (pick ? pick.value : "");
-    const get = (k) => { const el = $(`[data-field="${k}"]`, page); return el ? el.value : ""; };
-    f.from = get("from");
-    f.to = get("to");
-    f.n = get("n");
-    f.cut = get("cut");
-    f.retries = get("retries");
-    f.timeout = get("timeout");
-    f.prefix = get("prefix");
-    f.delay = get("delay");
-    f.resolution = get("resolution");
-    f.vocal = get("vocal");
-    const exp = $('[data-field="export"]', page);
-    f.export = exp ? exp.checked : true;
-    const nz = $('[data-field="normalize"]', page);
-    f.normalize = nz ? nz.checked : false;
-    const cf = $('[data-field="coverFallback"]', page);
-    f.coverFallback = cf ? cf.checked : false;
+    if (modeEl) state.form.mode = modeEl.value;
+    const manual = $("#series-manual", page);
+    if (manual) state.form.series_manual = manual.value.trim();
+    $$('[data-job-index][data-path]', page).forEach(collectInput);
+  }
+
+  function clearPreview() {
+    state.form.error = null;
+    const area = $("#preview-area");
+    if (area) { area.innerHTML = ""; area.dataset.open = "0"; }
+  }
+
+  function renderEditor() {
+    const box = $("#batch-editor");
+    if (box) box.innerHTML = View.batchEditor(state);
+    syncRun();
+  }
+
+  function selectSeries(path, on) {
+    const i = state.form.jobs.findIndex((j) => j.series_dir === path);
+    if (on && i < 0) {
+      const job = copyData(state.form.defaults);
+      job.series_dir = path;
+      job.open = state.form.jobs.length === 0;
+      state.form.jobs.push(job);
+    } else if (!on && i >= 0) {
+      state.form.jobs.splice(i, 1);
+    }
+    clearPreview();
+    renderEditor();
+  }
+
+  function applyDefaults(jobIndex) {
+    const old = state.form.jobs[jobIndex];
+    if (!old) return;
+    const job = copyData(state.form.defaults);
+    job.series_dir = old.series_dir;
+    job.open = old.open;
+    state.form.jobs[jobIndex] = job;
+    clearPreview();
+    renderEditor();
+  }
+
+  // 预设组多选：勾选顺序 = 版本顺序；首版空 profile 视为默认组。
+  // presets_empty=true 表示"一个预设都没勾"，此时仍保留一个默认组版本（空选 = 使用默认预设组）。
+  function versionPreset(v) {
+    if (v.profile) return v.profile;
+    return (state.config && state.config.presets && state.config.presets.default) || "";
+  }
+
+  function defaultPreset() {
+    return (state.config && state.config.presets && state.config.presets.default) || "";
+  }
+
+  function togglePresetPick(jobIndex, profile, on) {
+    const job = editorTarget(jobIndex);
+    if (!job) return;
+    const def = defaultPreset();
+    const vi = job.versions.findIndex((v) => versionPreset(v) === profile);
+    if (on) {
+      if (vi >= 0 && !job.presets_empty) { renderEditor(); return; }
+      if (job.presets_empty) {
+        // 空选兜底：直接把唯一的默认组版本改造成该预设（只选一个就用它）
+        job.versions = [newVersion(profile === def ? "" : profile)];
+        job.presets_empty = false;
+      } else {
+        job.versions.push(newVersion(profile === def ? "" : profile));
+      }
+      if (jobIndex >= 0) job.open = true;
+    } else {
+      if (vi < 0) { renderEditor(); return; }
+      if (job.versions[vi].cover_image) {
+        toast("该版本已上传封面，请在版本卡里用「删除版本」移除", "err");
+        renderEditor();
+        return;
+      }
+      job.versions.splice(vi, 1);
+      if (!job.versions.length) {
+        // 取消到空 = 没有选中预设，回落到默认组版本
+        job.versions = [newVersion("")];
+        job.presets_empty = true;
+      }
+    }
+    clearPreview();
+    renderEditor();
+  }
+
+  function changeMode(mode) {
+    state.form.mode = mode;
+    [state.form.defaults].concat(state.form.jobs).forEach((job) => {
+      if (mode === "ui") {
+        job.export.delay_s = null;
+        job.export.verify = true;
+        job.ui = job.ui || { vocal_mode: "none", normalize: false };
+        if (job.ui.subtitle_align === undefined) job.ui.subtitle_align = true;
+      } else {
+        job.export.resolution = null;
+        job.ui = null;
+      }
+    });
+    clearPreview();
+    renderEditor();
   }
 
   function syncRun() {
     const page = $("#page-run");
     if (!page) return;
-    // UI 自动剪辑底层只能生成一个草稿：多选回落为单选（保留最先勾选的那组）
-    if (state.form.mode === "ui" && state.form.profiles.length > 1) {
-      state.form.profiles.length = 1;
-    }
-    const pickBox = $("[data-profile-picks]", page);
-    const pickList = pickBox && pickBox.querySelector(".pick-list");
-    const uiFlag = state.form.mode === "ui" ? "1" : "0";
-    if (pickList && pickList.dataset.ui !== uiFlag) renderProfilePicks();
     const hint = $("#mode-hint", page);
+    const multi = state.form.jobs.length > 1;
     if (hint) {
       hint.textContent = state.form.mode === "ui"
-        ? "当前走 UI 自动化链路：分辨率 / 人声模式 / 转码仅此模式有效。"
-        : "当前走标准串流链路（pipeline/batch_runner.py），与「快速上手」一致。";
+        ? (multi ? "当前批次统一走 UI 自动剪辑；每剧可独立设置分辨率、人声模式与是否导出。"
+                 : "当前任务走 UI 自动剪辑；可设置分辨率、人声模式与是否导出。")
+        : (multi ? "当前批次统一走标准串流；每剧参数互不影响，严格按序号执行。"
+                 : "当前任务走标准串流；参数只影响这一部剧。");
     }
-    const uiBlock = $("[data-ui-only]", page);
-    if (uiBlock) uiBlock.classList.toggle("hidden", state.form.mode !== "ui");
-    $$("[data-batch-only]", page).forEach((el) => {
-      el.classList.toggle("hidden", state.form.mode === "ui");
-    });
-    $$("[data-sel]", page).forEach((el) => {
-      el.classList.toggle("hidden", el.dataset.sel !== state.form.sel_mode);
-    });
-
-    // 裁剪秒数：0 = 不裁剪；越界给出即时提示
-    const cutEl = $('[data-field="cut"]', page);
-    const cutNote = $("#cut-note", page);
-    if (cutEl && cutNote) {
-      const raw = cutEl.value.trim();
+    $$('[data-path="cut"]', page).forEach((cutEl) => {
+      const note = $(`[data-cut-note="${cutEl.dataset.jobIndex}"]`, page);
+      if (!note) return;
+      const raw = String(cutEl.value).trim();
       const n = raw === "" ? 0 : Number(raw);
       if (!isFinite(n) || n < 0 || n > 3600) {
-        cutNote.textContent = "需在 0–3600 秒之间";
-        cutNote.className = "chip chip-warn";
-      } else if (n === 0) {
-        cutNote.textContent = "0 = 不裁剪（不传 --cut）";
-        cutNote.className = "chip";
+        note.textContent = "需在 0–3600 秒之间";
+        note.className = "chip chip-warn";
       } else {
-        cutNote.textContent = "将传 --cut " + n;
-        cutNote.className = "chip chip-brand";
+        note.textContent = n === 0 ? "0 = 不裁剪" : "裁剪 " + n + " 秒";
+        note.className = n === 0 ? "chip" : "chip chip-brand";
       }
-    }
+    });
+    const versions = state.form.jobs.reduce((n, j) => n + j.versions.length, 0);
+    const exports = state.form.jobs.reduce((n, j) => n + (j.export.enabled ? j.versions.length : 0), 0);
+    $$('[data-batch-counts]', page).forEach((el) => {
+      el.textContent = `${state.form.jobs.length} ${multi ? "剧" : "部剧"} · ${versions} 个版本 · 预计导出 ${exports} 份`;
+    });
+    const defaultSnapshot = JSON.stringify(materializeJob(state.form.defaults, false));
+    state.form.jobs.forEach((job, i) => {
+      const mark = $(`[data-customized="${i}"]`, page);
+      if (mark) mark.hidden = JSON.stringify(materializeJob(job, false)) === defaultSnapshot;
+    });
 
-    const running = !!(state.run && state.run.status === "running");
+    const active = !!(state.run && (state.run.status === "running" || state.run.status === "queued"));
+    const batch = !!(state.run && state.run.schema_version === 2);
     const stop = $("#btn-stop", page);
     if (stop) {
-      stop.disabled = !running;
-      stop.title = running ? "停止当前任务" : "当前没有运行中的任务";
+      stop.disabled = !active;
+      stop.title = active ? (batch ? "停止当前子任务，并且不再启动后续剧" : "停止当前任务") : "当前没有运行中的任务";
+      const label = stop.querySelector("span");
+      if (label) label.textContent = batch ? "停止整批" : "停止";
     }
     const start = $("#btn-start", page);
     if (start) {
-      start.disabled = running;
-      start.title = running ? "任务运行中，请先停止或等待完成" : "提交任务";
+      start.disabled = !state.form.jobs.length;
+      start.title = active ? "提交后进入队列；当前任务结束后按剧卡顺序执行"
+        : (multi ? "先自动检查批次，再确认提交" : "先自动检查任务，再确认提交");
+      const startLabel = start.querySelector("span");
+      if (startLabel) startLabel.textContent = multi ? "开始批次" : "开始任务";
     }
+    const preview = $("#btn-preview", page);
+    if (preview) {
+      preview.disabled = !state.form.jobs.length;
+      const previewLabel = preview.querySelector("span");
+      if (previewLabel) previewLabel.textContent = multi ? "检查批次（dry-run）" : "检查任务（dry-run）";
+    }
+    const dockNote = $(".action-dock .dock-note", page);
+    if (dockNote) dockNote.textContent = (multi ? "严格按剧卡序号串行" : "单剧任务") + " · 子命令固定 --no-watch";
   }
 
   function numberOrNull(v) {
     return v === "" || v == null ? null : Number(v);
   }
 
-  function payload() {
-    const f = state.form;
-    const p = {
-      mode: f.mode,
-      series_dir: f.series_dir,
-      selection: { mode: f.sel_mode },
-      cut: numberOrNull(f.cut),
-      cover_image: f.cover,
-      profiles: f.mode === "ui" ? f.profiles.slice(0, 1) : f.profiles.slice(),
-      cover_fallback: (f.mode !== "ui" && f.profiles.length > 1 && f.coverFallback) ? "source" : "",
-      export: f.export,
-      draft_prefix: f.prefix,
-      retries: numberOrNull(f.retries),
-      export_timeout: numberOrNull(f.timeout),
-      delay: numberOrNull(f.delay)
+  function materializeJob(job, withSeries) {
+    const selection = { mode: job.selection.mode || "all" };
+    if (selection.mode === "range") {
+      selection.from = numberOrNull(job.selection.from);
+      selection.to = numberOrNull(job.selection.to);
+    } else if (selection.mode === "first") {
+      selection.n = numberOrNull(job.selection.n);
+    }
+    const out = {
+      selection: selection,
+      cut: numberOrNull(job.cut),
+      draft_prefix: String(job.draft_prefix || "").trim(),
+      versions: job.versions.map((v) => ({
+        profile: String(v.profile || ""), cover_image: String(v.cover_image || ""),
+        cover_fallback: v.cover_fallback === "source" ? "source" : "abort"
+      })),
+      export: {
+        enabled: !!job.export.enabled,
+        dir: String(job.export.dir || "").trim(),
+        resolution: state.form.mode === "ui" ? (job.export.resolution || null) : null,
+        timeout_min: numberOrNull(job.export.timeout_min),
+        retries: numberOrNull(job.export.retries),
+        delay_s: state.form.mode === "batch" ? numberOrNull(job.export.delay_s) : null,
+        verify: state.form.mode === "ui" ? true : !!job.export.verify
+      },
+      ui: state.form.mode === "ui" ? {
+        vocal_mode: (job.ui && job.ui.vocal_mode) || "none",
+        normalize: !!(job.ui && job.ui.normalize),
+        subtitle_align: !job.ui || job.ui.subtitle_align !== false
+      } : null
     };
-    if (f.sel_mode === "range") {
-      p.selection.from = numberOrNull(f.from);
-      p.selection.to = numberOrNull(f.to);
-    } else if (f.sel_mode === "first") {
-      p.selection.n = numberOrNull(f.n);
-    }
-    if (f.mode === "ui") {
-      p.export_resolution = f.resolution || null;
-      p.vocal_mode = f.vocal;
-      p.normalize = f.normalize;
-    }
-    return p;
+    if (withSeries) out.series_dir = job.series_dir;
+    return out;
+  }
+
+  function payload() {
+    return {
+      schema_version: 2,
+      mode: state.form.mode,
+      defaults: materializeJob(state.form.defaults, false),
+      jobs: state.form.jobs.map((job) => materializeJob(job, true))
+    };
   }
 
   // 阶段表按链路区分：UI 自动剪辑（ui_pipeline）与串流（batch_runner）步骤不同；
@@ -508,51 +752,57 @@
   }
 
   function updateStatus() {
-    const area = $("#status-area");
-    if (area) area.innerHTML = View.statusCard(state.run, state.queue,
-      stageList(state.run && state.run.mode));
-    const exArea = $("#status-area-export");
-    if (exArea) exArea.innerHTML = View.statusCard(state.run, state.queue,
-      stageList(state.run && state.run.mode));
+    // SSE 每秒刷新只更新内容，保留用户已展开的实时日志，避免 details 被重建后收回。
+    function renderStatus(area) {
+      if (!area) return;
+      const openStates = {};
+      Array.from(area.querySelectorAll("details[data-status-fold]")).forEach((el) => {
+        openStates[el.dataset.statusFold] = el.open;
+      });
+      area.innerHTML = View.statusCard(state.run, state.queue,
+        stageList(state.run && state.run.mode), state.currentDismissed,
+        state.pending);
+      Array.from(area.querySelectorAll("details[data-status-fold]")).forEach((el) => {
+        if (Object.prototype.hasOwnProperty.call(openStates, el.dataset.statusFold)) {
+          el.open = openStates[el.dataset.statusFold];
+        }
+      });
+    }
+    renderStatus($("#status-area"));
+    renderStatus($("#status-area-export"));
     const stop = $("#btn-stop");
-    if (stop) stop.disabled = !(state.run && state.run.status === "running");
+    if (stop) stop.disabled = !(state.run && (state.run.status === "running" || state.run.status === "queued"));
     const exStop = $("#btn-export-stop");
     if (exStop) exStop.disabled = !(state.run && state.run.status === "running");
     const exStart = $("#btn-export-start");
-    if (exStart) exStart.disabled = !!(state.run && state.run.status === "running");
+    if (exStart) exStart.disabled = false;  // 运行中也可提交，进入排队
     updateStatusbar();
   }
 
-  // ── 预设组多选（勾选顺序 = 账号顺序）───────────────────────────
-  function renderProfilePicks() {
-    const page = $("#page-run");
-    if (!page) return;
-    const box = $("[data-profile-picks]", page);
-    if (box) box.innerHTML = View.profilePicks(state);
-    const hint = $("#prof-hint", page);
-    if (hint) hint.textContent = View.profileHint(state);
-    const cfField = $("#f-cover-fallback-field", page);
-    if (cfField) cfField.hidden = !(state.form.mode !== "ui" && state.form.profiles.length > 1);
+  // 提交结果：忙时进入队列（第 N 位），空闲时立即执行
+  function syncSubmitted(res) {
+    state.run = res.run;
+    state.queue = res.queue || 0;
+    state.pending = res.pending || [];
   }
 
-  function toggleProfile(name, on) {
-    const list = state.form.profiles;
-    const i = list.indexOf(name);
-    if (on && i < 0) list.push(name);
-    else if (!on && i >= 0) list.splice(i, 1);
-    if (state.form.mode === "ui" && list.length > 1) list.length = 1;
-    renderProfilePicks();
-    syncRun();
+  function submittedToast(res, label) {
+    const pos = (res && res.queued_position) || 0;
+    const id = (res && (res.submitted || (res.run && res.run.id))) || "";
+    if (pos > 0) toast("已加入队列（第 " + pos + " 位）：" + id, "warn");
+    else toast(label + "：" + id, "ok");
   }
 
-  // ── 封面上传 ───────────────────────────────────────────────────
-  function renderCover() {
-    const drop = $("#cover-drop");
-    if (drop) drop.innerHTML = View.coverBox(state.coverInfo);
+  // ── 逐版本封面上传：jobIndex=-1 表示顶部默认模板 ────────────────
+  function coverVersion(el) {
+    const drop = el.closest("[data-cover-drop]");
+    if (!drop) return null;
+    const job = editorTarget(Number(drop.dataset.jobIndex));
+    return job && job.versions[Number(drop.dataset.versionIndex)];
   }
 
-  async function uploadCoverFile(file) {
-    if (!file) return;
+  async function uploadCoverFile(file, version) {
+    if (!file || !version) return;
     if (!/^image\/(png|jpeg|webp)$/.test(file.type) &&
         !/\.(png|jpe?g|webp)$/i.test(file.name)) {
       toast("只支持 PNG / JPG / WEBP", "err");
@@ -564,13 +814,13 @@
     }
     try {
       const res = await API.uploadCover(file);
-      if (state.coverInfo && state.coverInfo.url) URL.revokeObjectURL(state.coverInfo.url);
-      state.coverInfo = {
+      version.coverInfo = {
         path: res.path, name: res.name, width: res.width, height: res.height,
         size: res.size, warnings: res.warnings || [], url: URL.createObjectURL(file)
       };
-      state.form.cover = res.path;
-      renderCover();
+      version.cover_image = res.path;
+      clearPreview();
+      renderEditor();
       const n = (res.warnings || []).length;
       toast(n ? "已上传，但尺寸不合规：" + res.warnings.join("；")
               : "封面上传成功：" + res.width + "×" + res.height,
@@ -580,24 +830,75 @@
     }
   }
 
-  function clearCover() {
-    if (state.coverInfo && state.coverInfo.url) URL.revokeObjectURL(state.coverInfo.url);
-    state.coverInfo = null;
-    state.form.cover = "";
-    renderCover();
-    toast("已清除上传封面：将使用剧目录中的封面", "info");
+  function clearCover(version) {
+    if (!version) return;
+    version.coverInfo = null;
+    version.cover_image = "";
+    clearPreview();
+    renderEditor();
+    toast("已清除本版本封面；其它版本不受影响", "info");
+  }
+
+  function showBatchError(err) {
+    const contract = err.contract || {};
+    state.form.error = {
+      message: err.message,
+      job_index: contract.job_index,
+      field: contract.field || "",
+      code: contract.code || ""
+    };
+    const index = Number(contract.job_index);
+    if (Number.isInteger(index) && state.form.jobs[index]) state.form.jobs[index].open = true;
+    renderEditor();
+    const area = $("#preview-area");
+    if (area) {
+      area.innerHTML = View.previewError(err);
+      area.dataset.open = "1";
+    }
+    requestAnimationFrame(() => {
+      const card = Number.isInteger(index) && $(`[data-job-card="${index}"]`);
+      if (card) {
+        card.open = true;
+        card.scrollIntoView({ behavior: "smooth", block: "center" });
+        const field = String(contract.field || "");
+        const input = Array.from(card.querySelectorAll("[data-path],[data-cover-path]"))
+          .find((el) => {
+            const p = el.dataset.path || el.dataset.coverPath;
+            return p === field || (p && field && (p.startsWith(field + ".") || field.startsWith(p + ".")));
+          });
+        if (input) {
+          input.classList.add("field-invalid");
+          if (input.matches("input,select")) input.focus();
+        }
+      }
+    });
   }
 
   function bindRunPage() {
     const page = $("#page-run");
-    const sync = () => { collectForm(); syncRun(); };
     page.addEventListener("input", (e) => {
       if (e.target.id === "ex-search") {
         renderDraftList();
         return;
       }
-      if (e.target.name === "mode" || e.target.name === "sel-mode" || e.target.dataset.field) {
-        sync();
+      if (e.target.id === "series-search") {
+        const pos = e.target.selectionStart;
+        state.form.seriesQuery = e.target.value;
+        renderEditor();
+        const box = $("#series-search", page);
+        if (box) { box.focus(); box.setSelectionRange(pos, pos); }
+        return;
+      }
+      if (e.target.id === "series-manual") {
+        state.form.series_manual = e.target.value;
+        return;
+      }
+      if (e.target.dataset && e.target.dataset.jobIndex != null && e.target.dataset.path
+          && e.target.type !== "checkbox" && e.target.type !== "radio" && e.target.tagName !== "SELECT") {
+        const hadError = !!state.form.error;
+        collectInput(e.target);
+        clearPreview();
+        if (hadError) renderEditor(); else syncRun();
       }
     });
     page.addEventListener("change", (e) => {
@@ -648,70 +949,82 @@
         updateExHint();
         return;
       }
-      if (e.target.dataset && e.target.dataset.preset != null) {
-        toggleProfile(e.target.dataset.preset, e.target.checked);
+      if (e.target.dataset && e.target.dataset.seriesPath != null) {
+        selectSeries(e.target.dataset.seriesPath, e.target.checked);
         return;
       }
-      if (e.target.id === "cover-file") {
+      if (e.target.dataset && e.target.dataset.presetToggle != null) {
+        togglePresetPick(Number(e.target.dataset.jobIndex), e.target.dataset.presetToggle, e.target.checked);
+        return;
+      }
+      if (e.target.dataset && e.target.dataset.coverFile != null) {
         const f = e.target.files && e.target.files[0];
-        if (f) uploadCoverFile(f);
+        if (f) uploadCoverFile(f, coverVersion(e.target));
         e.target.value = "";
         return;
       }
-      if (e.target.name === "mode" || e.target.name === "sel-mode" || e.target.dataset.field) {
-        sync();
+      if (e.target.name === "mode") {
+        changeMode(e.target.value);
+        return;
+      }
+      if (e.target.dataset && e.target.dataset.jobIndex != null && e.target.dataset.path) {
+        collectInput(e.target);
+        clearPreview();
+        if (e.target.type === "radio" || e.target.type === "checkbox" || e.target.tagName === "SELECT") {
+          renderEditor();
+        } else {
+          syncRun();
+        }
       }
     });
     page.addEventListener("keydown", (e) => {
-      if (e.target.id === "cover-drop" && (e.key === "Enter" || e.key === " ")) {
+      const drop = e.target.closest && e.target.closest("[data-cover-drop]");
+      if (drop && e.target === drop && (e.key === "Enter" || e.key === " ")) {
         e.preventDefault();
-        const fi = $("#cover-file");
+        const fi = $("[data-cover-file]", drop);
         if (fi) fi.click();
       }
     });
     ["dragenter", "dragover"].forEach((ev) => {
       page.addEventListener(ev, (e) => {
-        const drop = e.target.closest && e.target.closest("#cover-drop");
+        const drop = e.target.closest && e.target.closest("[data-cover-drop]");
         if (!drop) return;
         e.preventDefault();
         drop.classList.add("drag");
       });
     });
     page.addEventListener("dragleave", (e) => {
-      const drop = e.target.closest && e.target.closest("#cover-drop");
+      const drop = e.target.closest && e.target.closest("[data-cover-drop]");
       if (drop) drop.classList.remove("drag");
     });
     page.addEventListener("drop", (e) => {
-      const drop = e.target.closest && e.target.closest("#cover-drop");
+      const drop = e.target.closest && e.target.closest("[data-cover-drop]");
       if (!drop) return;
       e.preventDefault();
       drop.classList.remove("drag");
       const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-      if (f) uploadCoverFile(f);
+      if (f) uploadCoverFile(f, coverVersion(drop));
     });
+    page.addEventListener("toggle", (e) => {
+      const card = e.target.closest && e.target.closest("[data-job-card]");
+      if (card && e.target === card) {
+        const job = state.form.jobs[Number(card.dataset.jobCard)];
+        if (job) job.open = card.open;
+      }
+      if (e.target.id === "batch-defaults") state.form.defaultsOpen = e.target.open;
+    }, true);
 
-    // 重新扫描素材根（/api/series 每次实时读盘），只重建下拉，不动其它已填字段。
+    // 刷新只更新候选项，不改已选顺序或任何剧卡参数。
     async function refreshSeriesList() {
       const btn = $("#btn-series-refresh", page);
-      const sel = $('[data-field="series_dir"]', page);
-      const prev = sel ? sel.value : state.form.series_dir;
       if (btn) { btn.disabled = true; btn.textContent = "刷新中…"; }
       try {
         const r = await API.series();
-        const list = r.series || [];
-        state.series = list;
-        const keep = list.some((s) => s.path === prev) ? prev : (list.length ? list[0].path : "");
-        state.form.series_dir = keep;
-        if (sel) {
-          sel.innerHTML = '<option value="">（选择素材根下的剧）</option>' + list.map((s) =>
-            `<option value="${escHtml(s.path)}"${s.path === keep ? " selected" : ""}>${
-              escHtml(s.name + "（" + s.episodes + " 集，第" + s.first_ep + "–" + s.last_ep + "集）")
-            }</option>`).join("");
-          sel.value = keep;
-        }
-        toast(list.length ? ("剧集目录已刷新：" + list.length + " 个")
-                          : "素材根下未扫描到剧集目录",
-              list.length ? "ok" : "warn");
+        state.series = r.series || [];
+        renderEditor();
+        toast(state.series.length ? ("剧集目录已刷新：" + state.series.length + " 个")
+                                  : "素材根下未扫描到剧集目录",
+              state.series.length ? "ok" : "warn");
       } catch (err) {
         toast("刷新失败：" + err.message, "err");
       } finally {
@@ -720,14 +1033,16 @@
     }
 
     page.addEventListener("click", async (e) => {
-      if (e.target.closest("#cover-clear")) {
-        clearCover();
+      const clear = e.target.closest("[data-cover-clear]");
+      if (clear) {
+        clearCover(coverVersion(clear));
         return;
       }
-      const drop = e.target.closest("#cover-drop");
+      const drop = e.target.closest("[data-cover-drop]");
       if (drop) {
-        if (!state.coverInfo) {
-          const fi = $("#cover-file");
+        const version = coverVersion(drop);
+        if (version && !version.cover_image) {
+          const fi = $("[data-cover-file]", drop);
           if (fi) fi.click();
         }
         return;
@@ -739,6 +1054,84 @@
         if (btn.dataset.runTab) {
           state.runTab = btn.dataset.runTab;
           applyRunTab();
+          return;
+        }
+        if (btn.dataset.applyDefaults != null) {
+          applyDefaults(Number(btn.dataset.applyDefaults));
+          toast("已应用批量默认值；剧目录与顺序保持不变", "ok");
+          return;
+        }
+        if (id === "btn-apply-all-defaults") {
+          if (!state.form.jobs.length) return;
+          const conf = await window.Dialog.confirm({
+            title: "应用批量默认值到全部剧",
+            subtitle: "覆盖每卡的选集、裁剪、前缀、版本封面与导出参数",
+            text: "各卡剧目录、选择顺序和折叠状态保持不变。",
+            confirmText: "应用到全部剧"
+          });
+          if (!conf.ok) return;
+          state.form.jobs.forEach((job, i) => applyDefaults(i));
+          toast("已按当前顺序应用全部剧卡", "ok");
+          return;
+        }
+        if (btn.dataset.addVersion != null) {
+          const index = Number(btn.dataset.addVersion);
+          const job = editorTarget(index);
+          const used = job.versions.map((v) => v.profile);
+          const profiles = (state.config && state.config.presets && state.config.presets.profiles) || [];
+          const profile = profiles.find((p) => used.indexOf(p) < 0) || "";
+          job.versions.push(newVersion(profile));
+          if (index >= 0) job.open = true;
+          clearPreview();
+          renderEditor();
+          return;
+        }
+        if (btn.dataset.removeVersion != null) {
+          const job = editorTarget(Number(btn.dataset.jobIndex));
+          const vi = Number(btn.dataset.removeVersion);
+          if (job && vi > 0 && job.versions[vi]) job.versions.splice(vi, 1);
+          clearPreview();
+          renderEditor();
+          return;
+        }
+        if (btn.dataset.removeJob != null) {
+          const job = state.form.jobs[Number(btn.dataset.removeJob)];
+          if (job) selectSeries(job.series_dir, false);
+          return;
+        }
+        if (btn.dataset.clearDrafts != null) {
+          if (!state.exSelected.length) return;
+          state.exSelected = [];
+          renderDraftList();
+          updateExHint();
+          return;
+        }
+        if (btn.dataset.clearSeries != null) {
+          if (!state.form.jobs.length) return;
+          const conf = await window.Dialog.confirm({
+            title: "清空已选剧集",
+            subtitle: "移除全部剧卡",
+            text: "已填写的每剧参数会一起丢弃；源剧集目录与已有草稿不受影响。",
+            tone: "danger",
+            confirmText: "清空"
+          });
+          if (!conf.ok) return;
+          state.form.jobs = [];
+          clearPreview();
+          renderEditor();
+          return;
+        }
+        if (id === "btn-series-add") {
+          collectForm();
+          const path = state.form.series_manual;
+          if (!path) { toast("请先填写白名单内的剧集绝对路径", "err"); return; }
+          if (state.form.jobs.some((j) => j.series_dir === path)) {
+            toast("该剧已在批次中", "info");
+            return;
+          }
+          selectSeries(path, true);
+          state.form.series_manual = "";
+          renderEditor();
           return;
         }
         if (id === "btn-series-refresh") {
@@ -804,9 +1197,9 @@
           setBusy(btn, true);
           try {
             const res = await API.runExportOnly(p);
-            state.run = res.run;
+            syncSubmitted(res);
             updateStatus();
-            if (res.run) toast("导出任务已提交：" + res.run.id, "ok");
+            submittedToast(res, "导出任务已提交");
             refreshLock();
           } finally {
             setBusy(btn, false);
@@ -831,52 +1224,64 @@
         } else if (id === "btn-start") {
           collectForm();
           const p = payload();
-          const conf = await window.Dialog.confirm({
-            title: "确认执行任务",
-            subtitle: "提交后会拉起剪辑流程，期间剪映窗口会被自动操作",
-            text: "请确认剧集目录、预设组与导出设置无误。",
-            details: [
-              "模式：" + (p.mode === "ui" ? "UI 自动剪辑" : "串流批量"),
-              "剧集目录：" + (p.series_dir || "（未选择）"),
-              "草稿前缀：" + (p.draft_prefix || "（默认）"),
-              "预设组：" + ((p.profiles || []).join("、") || "（默认）"),
-              "完成后导出：" + (p.export ? "是" : "否")
-            ],
-            confirmText: "执行任务"
-          });
-          if (!conf.ok) return;
+          if (!p.jobs.length) { toast("请先按执行顺序选择至少一部剧", "err"); return; }
           setBusy(btn, true);
           try {
+            // 开始也必须先通过同一次物化参数的 dry-run，禁止绕过字段级错误。
+            const check = await API.preview(p);
+            const area = $("#preview-area");
+            if (area) { area.innerHTML = View.previewBlock(check); area.dataset.open = "1"; }
+            const jobs = check.jobs || [];
+            const totalExports = jobs.reduce((n, j) => n + (j.export_count || 0), 0);
+            const conf = await window.Dialog.confirm({
+              title: "确认开始多剧批次",
+              subtitle: "严格按以下顺序逐剧串行执行；期间剪映窗口会被自动操作",
+              text: "检查已通过。失败剧默认不阻断后续剧；停止按钮会停止整批。",
+              details: [
+                "模式：" + (p.mode === "ui" ? "UI 自动剪辑" : "标准串流"),
+                "执行顺序：" + jobs.map((j) => `${j.sequence}.${(j.series_dir || "").split(/[\\/]/).filter(Boolean).pop()}`).join(" → "),
+                "总剧数：" + jobs.length,
+                "选集 / 版本：" + jobs.map((j) => `${j.sequence}=${j.episode_count}集/${j.version_count}版`).join("，"),
+                "实际导出份数：" + totalExports,
+                "封面注意：" + (jobs.some((j) => (j.cover_plan || []).some((c) => c.source === "auto" && c.cover_fallback === "source"))
+                  ? "部分自动封面缺少预设组图时允许复用源草稿封面" : "无 source 回退；自动封面抽不到会失败")
+              ],
+              confirmText: "开始批次"
+            });
+            if (!conf.ok) return;
             const res = await API.start(p);
-            state.run = res.run;
+            syncSubmitted(res);
             updateStatus();
-            if (res.run) toast("任务已提交：" + res.run.id, "ok");
+            submittedToast(res, "批次已提交");
             refreshLock();
           } finally {
             setBusy(btn, false);
             syncRun();
           }
         } else if (id === "btn-stop") {
-          const multi = state.run && (state.run.account_total || 0) > 1;
+          const batch = !!(state.run && state.run.schema_version === 2);
+          const multi = !!(state.run && (state.run.account_total || 0) > 1);
           const conf = await window.Dialog.confirm({
-            title: "确认停止任务",
-            subtitle: "将终止当前正在执行的剪辑任务",
-            text: multi
-              ? "当前账号与后续账号会一并终止，半成品副本将被清理。"
-              : "任务会立即终止，已生成的中间结果按现有清理规则处理。",
+            title: batch ? "确认停止整批" : "确认停止任务",
+            subtitle: batch ? "终止当前子任务，并且不再启动后续剧" : "将终止当前正在执行的剪辑任务",
+            text: batch
+              ? "已完成剧的结果保留；当前剧标为停止，未开始剧不再执行。"
+              : (multi ? "当前账号与后续账号会一并终止，半成品副本将被清理。"
+                       : "任务会立即终止，已生成的中间结果按现有清理规则处理。"),
             tone: "danger",
-            confirmText: "停止任务"
+            confirmText: batch ? "停止整批" : "停止任务"
           });
           if (!conf.ok) return;
           const res = await API.stop();
           toast(res.stopped
-            ? (multi
-                ? "已请求停止：当前账号与后续账号一并终止，半成品副本会清理"
-                : "已请求停止（pid " + res.pid + "）")
+            ? (batch ? "已请求停止整批：不会启动后续剧"
+                : (multi ? "已请求停止：当前账号与后续账号一并终止，半成品副本会清理"
+                         : "已请求停止（pid " + res.pid + "）"))
             : (res.reason || "未停止"), res.stopped ? "warn" : "info");
         }
       } catch (err) {
-        toast(err.message, "err");
+        if (id === "btn-preview" || id === "btn-start") showBatchError(err);
+        else toast(err.message, "err");
       }
     });
   }
@@ -888,9 +1293,7 @@
     try {
       const res = await API.manifests();
       state.manifests = res.manifests || [];
-      if (!state.archiveDraft && state.manifests.length) {
-        state.archiveDraft = state.manifests[0].draft;
-      }
+      pruneArchiveSelection();
       renderArchive();
     } catch (err) {
       toast(err.message, "err");
@@ -903,16 +1306,110 @@
     $("#page-archive").innerHTML = View.archive(state);
   }
 
+  // 多选与页面共用同一份可见性规则，隐藏项不会被默认选中或提交。
+  function pruneArchiveSelection() {
+    const eligible = (state.manifests || []).filter(function (m) {
+      return View.archiveEligible(m, state.archiveAction || "archive");
+    });
+    const ok = {};
+    eligible.forEach(function (m) { ok[m.draft] = true; });
+    // 历史页「连成品清理」跳入：预选指定剧（含其各版本），动作已是「彻底清理」
+    if (state._archivePreselect) {
+      const target = state._archivePreselect;
+      state._archivePreselect = null;
+      const matched = eligible.filter(function (m) {
+        return m.draft === target || String(m.draft || "").indexOf(target + "_") === 0;
+      }).map(function (m) { return m.draft; });
+      const finals = matched.length ? matched : eligible.filter(function (m) {
+        return String(m.draft || "").indexOf(target) >= 0;
+      }).map(function (m) { return m.draft; });
+      if (finals.length) {
+        state.archiveDrafts = finals;
+        state.archiveDraft = finals[0];
+        return;
+      }
+    }
+    state.archiveDrafts = (state.archiveDrafts || []).filter(function (d) { return ok[d]; });
+    if (!state.archiveDrafts.length && eligible.length) {
+      state.archiveDrafts = [eligible[0].draft];
+    }
+    state.archiveDraft = state.archiveDrafts[0] || "";
+  }
+
+  // 历史页「连成品清理…」：跳到归档/清理页，预选该剧、选中「彻底清理」，
+  // 复用该页的 dry-run 计划 + 确认流程，不在历史页直接删成品。
+  function gotoArchiveClean(draftName) {
+    if (!draftName) return;
+    state.archiveAction = "clean";
+    state._archivePreselect = draftName;
+    goPage("archive");
+  }
+
   function currentArchiveAction() {
     const el = $('input[name="arc-action"]:checked');
-    return el ? el.value : "archive";
+    state.archiveAction = el ? el.value
+      : (["archive", "archive_clean", "clean"].includes(state.archiveAction) ? state.archiveAction : "archive");
+    return state.archiveAction;
+  }
+
+  function currentScope() {
+    const el = $('input[name="arc-scope"]:checked');
+    state.archiveScope = el ? el.value : (state.archiveScope || "inter");
+    return state.archiveScope;
+  }
+
+  function archivePlanPayload(extraDrafts) {
+    const action = currentArchiveAction();
+    // 三档优先级：all（全部产物）> drafts（中间+草稿）> inter（只中间）。
+    // 纯归档（archive）不清理任何产物；归档并清理（archive_clean）固定全量；
+    // 清理范围三档只对「彻底清理」有意义。
+    const scope = currentScope();
+    const intermediatesOnly = action === "clean" ? scope !== "all" : false;
+    const includeDrafts = action === "archive_clean" ? true
+      : (action === "clean" ? scope !== "inter" : false);
+    return {
+      action: action,
+      draft: state.archiveDraft,
+      drafts: (state.archiveDrafts || []).slice(),
+      intermediates_only: intermediatesOnly,
+      include_drafts: includeDrafts,
+      extra_drafts: (extraDrafts || []).slice()
+    };
+  }
+
+  function checkedExtraDrafts() {
+    return Array.prototype.slice
+      .call(document.querySelectorAll("[data-extra-draft]"))
+      .filter(function (el) { return el.checked; })
+      .map(function (el) { return el.dataset.extraDraft; });
   }
 
   function bindArchivePage() {
     const page = $("#page-archive");
     page.addEventListener("change", (e) => {
-      if (e.target.id === "f-archive-draft") {
-        state.archiveDraft = e.target.value;
+      const t = e.target;
+      if (t && t.dataset && t.dataset.arcDraft) {
+        const nm = t.dataset.arcDraft;
+        const cur = state.archiveDrafts || [];
+        state.archiveDrafts = t.checked
+          ? (cur.indexOf(nm) < 0 ? cur.concat([nm]) : cur)
+          : cur.filter(function (x) { return x !== nm; });
+        state.lastPlan = null;
+        renderArchive();
+        return;
+      }
+      if (t.name === "arc-action") {
+        state.archiveAction = t.value;
+        state.lastPlan = null;
+        pruneArchiveSelection();   // 动作切换：剔除在新动作下已处理完的选中项
+        renderArchive();
+        const area = $("#plan-area");
+        if (area) area.innerHTML = `<p class="hint">动作已切换，请重新生成计划。</p>`;
+      } else if (t.name === "arc-scope") {
+        state.archiveScope = t.value;
+        state.lastPlan = null;
+        const area = $("#plan-area");
+        if (area) area.innerHTML = `<p class="hint">清理范围已变更，请重新生成计划。</p>`;
       }
     });
     // 清单筛选（委托，重渲染后仍有效）
@@ -931,36 +1428,61 @@
       try {
         if (id === "btn-reload-manifests") {
           await loadManifests();
-        } else if (id === "btn-plan") {
-          const sel = $("#f-archive-draft");
-          state.archiveDraft = sel ? sel.value : "";
+        } else if (id === "arc-sel-all") {
+          const vis = Array.prototype.slice
+            .call(document.querySelectorAll("[data-arc-draft]"))
+            .map(function (el) { return el.dataset.arcDraft; });
+          state.archiveDrafts = vis;
+          state.lastPlan = null;
+          renderArchive();
+        } else if (id === "arc-sel-none") {
+          state.archiveDrafts = [];
+          state.lastPlan = null;
+          renderArchive();
+        } else if (id === "btn-plan" || id === "btn-plan-extra") {
+          if (!(state.archiveDrafts || []).length) { toast("请先选择草稿", "err"); return; }
           setBusy(btn, true);
-          const action = currentArchiveAction();
-          const inter = $("#f-arc-inter");
+          const payload = archivePlanPayload(
+            id === "btn-plan-extra" ? checkedExtraDrafts() : []);
           try {
-            const res = await API.plan({
-              action: action,
-              draft: state.archiveDraft,
-              intermediates_only: action === "clean" && !!(inter && inter.checked)
-            });
+            const res = await API.plan(payload);
+            if (!!res.include_drafts !== payload.include_drafts) {
+              state.lastPlan = null;
+              throw new Error("后端未接受本次草稿清理选项，请重启 Console 后重新生成计划；尚未执行任何删除");
+            }
             state.lastPlan = res;
             $("#plan-area").innerHTML = View.planBlock(res, false);
-            toast("计划已生成（dry-run，磁盘未变化）", "ok");
+            toast(id === "btn-plan-extra"
+              ? "已按所选引用者重新生成计划（dry-run）"
+              : "计划已生成（dry-run，磁盘未变化）", "ok");
           } finally {
             setBusy(btn, false);
           }
         } else if (id === "btn-execute") {
           const token = btn.dataset.token;
-          const action = currentArchiveAction();
+          const planned = state.lastPlan || {};
+          const action = planned.action || currentArchiveAction();
+          const includeDrafts = !!planned.include_drafts;
+          const plannedDrafts = Array.isArray(planned.drafts) && planned.drafts.length
+            ? planned.drafts : (planned.draft ? [planned.draft] : []);
+          const draftLine = plannedDrafts.length > 1
+            ? "草稿：批量 " + plannedDrafts.length + " 部"
+            : "草稿：" + (planned.draft || state.archiveDraft || "-");
           const conf = await window.Dialog.confirm({
-            title: "确认真实执行",
-            subtitle: "将按上一步生成的计划改动磁盘",
-            text: action === "clean"
-              ? "clean 会删除计划中的文件/草稿，操作不可撤销。"
-              : "将按计划归档/移动文件，执行前请再核对列表。",
+            title: includeDrafts ? "确认连同剪映草稿删除" : "确认真实执行",
+            subtitle: "将按上一步生成的 dry-run 计划改动磁盘",
+            text: includeDrafts
+              ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行；依赖草稿的中间目录若草稿删除失败会被跳过。"
+              : action === "archive_clean"
+                ? "先清中间产物，再归档成品（封面不卡归档，只认 mp4+progress）；失败任务残留与草稿一并清理，有完整成品但归档冲突的版本会保留。"
+                : action === "clean"
+                  ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
+                  : "只移动并校验成品包，草稿与中间产物保持原位。",
             details: [
-              "草稿：" + (state.archiveDraft || "-"),
-              "动作：" + action
+              draftLine,
+              "动作：" + ({ archive: "纯归档", archive_clean: "归档并清理", clean: "清理" }[action] || action),
+              "执行步骤：" + ((planned.steps || [action]).join(" → ")),
+              "连同剪映草稿删除：" + (includeDrafts ? "是" : "否")
             ],
             tone: "danger",
             confirmText: "真实执行"
@@ -969,8 +1491,12 @@
           setBusy(btn, true);
           try {
             const res = await API.execute({ token: token });
-            $("#plan-area").innerHTML = View.executeBlock(res);
-            toast(res.exit_code === 0 ? "执行成功"
+            // 先刷新草稿/清单列表（会重建整页），再把执行结果回填到计划区，
+            // 否则先渲染结果会被 loadManifests 的重绘抹掉，看起来像"清理完没反应"。
+            await loadManifests();
+            const planArea = $("#plan-area");
+            if (planArea) planArea.innerHTML = View.executeBlock(res);
+            toast(res.exit_code === 0 ? "执行成功，列表已刷新"
               : "执行失败（退出码 " + res.exit_code + "）",
               res.exit_code === 0 ? "ok" : "err");
           } finally {
@@ -993,6 +1519,7 @@
       const res = await API.runs();
       state.history = res.runs || [];
       state.externalHistory = res.external || [];
+      state.manualHistory = res.manual_ops || [];
       state.detail = null;
       renderHistoryPage();
     } catch (err) {
@@ -1005,8 +1532,96 @@
 
   function renderHistoryPage() {
     const page = $("#page-history");
+    const focusManual = !!state.focusManualHistory;
+    if (focusManual) state.historyTab = "manual";
     page.innerHTML = View.history(state);
     bindHistoryRows();
+    initHistoryColResize();
+    if (focusManual) {
+      state.focusManualHistory = false;
+      requestAnimationFrame(() => {
+        const target = $("#manual-history");
+        if (target) target.scrollIntoView({ block: "start" });
+      });
+    }
+  }
+
+  // 历史表格列宽：拖动表头右边缘调整，宽度记在 localStorage；双击边缘恢复默认
+  const HISTORY_COL_DEFAULT = [180, 150, 112, 96, 118, 240, 92, 110, 260, 218];
+
+  function initHistoryColResize() {
+    const table = $("#page-history .history-table");
+    if (!table) return;
+    const cols = Array.from(table.querySelectorAll("colgroup > col"));
+    const ths = Array.from(table.querySelectorAll("thead > tr > th"));
+    if (!cols.length || cols.length !== ths.length) return;
+
+    let saved = null;
+    try { saved = JSON.parse(localStorage.getItem("jy-history-cols") || "null"); } catch (e) {}
+    if (Array.isArray(saved) && saved.length === cols.length) {
+      saved.forEach((w, i) => {
+        if (Number(w) > 40) cols[i].style.width = Math.round(w) + "px";
+      });
+    }
+
+    function saveWidths() {
+      const widths = ths.map((th) => Math.round(th.getBoundingClientRect().width));
+      try { localStorage.setItem("jy-history-cols", JSON.stringify(widths)); } catch (e) {}
+      // 保存后立即生效，避免表格按内容重新分配
+      widths.forEach((w, i) => { cols[i].style.width = w + "px"; });
+    }
+
+    ths.forEach((th, i) => {
+      if (i === ths.length - 1) return;   // 最后一列（操作）不提供拖拽
+      const grip = document.createElement("span");
+      grip.className = "col-resizer";
+      grip.title = "拖动调整列宽，双击恢复默认";
+      th.appendChild(grip);
+
+      grip.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        const startX = e.clientX;
+        const startW = th.getBoundingClientRect().width;
+        document.body.classList.add("col-resizing");
+        function onMove(ev) {
+          const w = Math.max(60, Math.round(startW + (ev.clientX - startX)));
+          cols[i].style.width = w + "px";
+        }
+        function onUp() {
+          document.removeEventListener("mousemove", onMove);
+          document.removeEventListener("mouseup", onUp);
+          document.body.classList.remove("col-resizing");
+          saveWidths();
+        }
+        document.addEventListener("mousemove", onMove);
+        document.addEventListener("mouseup", onUp);
+      });
+
+      grip.addEventListener("dblclick", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        cols[i].style.width = HISTORY_COL_DEFAULT[i] + "px";
+        saveWidths();
+      });
+    });
+  }
+
+  function switchHistoryTab(name) {
+    if (["console", "external", "manual"].indexOf(name) < 0) return;
+    state.historyTab = name;
+    const page = $("#page-history");
+    if (!page) return;
+    $$("[data-history-tab]", page).forEach((btn) => {
+      const active = btn.dataset.historyTab === name;
+      btn.classList.toggle("active", active);
+      btn.setAttribute("aria-selected", active ? "true" : "false");
+      btn.tabIndex = active ? 0 : -1;
+    });
+    ["console", "external", "manual"].forEach((key) => {
+      const panel = $("#history-panel-" + key, page);
+      if (panel) panel.hidden = key !== name;
+    });
   }
 
   function bindHistoryRows() {
@@ -1015,21 +1630,261 @@
     if (page && !page.dataset.exportBound) {
       page.dataset.exportBound = "1";
       page.addEventListener("click", async (e) => {
+        const tab = e.target.closest("[data-history-tab]");
+        if (tab) {
+          switchHistoryTab(tab.dataset.historyTab);
+          return;
+        }
+        // 点下拉菜单项后收起下拉（不影响后续 closest 命中）
+        const menuOpt = e.target.closest(".row-menu button");
+        if (menuOpt) {
+          const wrap = menuOpt.closest(".row-menu-wrap");
+          if (wrap) wrap.open = false;
+        }
+        // 分页（内部 / 外部各一套）
+        const hp = e.target.closest("[data-hpage]");
+        if (hp) {
+          state.historyPage = parseInt(hp.dataset.hpage, 10) || 1;
+          renderHistoryPage();
+          return;
+        }
+        const ep = e.target.closest("[data-epage]");
+        if (ep) {
+          state.externalPage = parseInt(ep.dataset.epage, 10) || 1;
+          renderHistoryPage();
+          return;
+        }
+        // 普通清理保留草稿；连草稿清理是独立的危险入口。jobId 非空 = 只清该子任务。
+        const cleanRun = e.target.closest("[data-clean-run],[data-clean-drafts]");
+        if (cleanRun) {
+          e.stopPropagation();
+          const includeDrafts = !!cleanRun.dataset.cleanDrafts;
+          const rid = includeDrafts ? cleanRun.dataset.cleanDrafts : cleanRun.dataset.cleanRun;
+          const jobId = cleanRun.dataset.job || "";
+          const target = jobId ? `子任务：${jobId}\n主任务：${rid}` : `运行记录：${rid}`;
+          const res = await window.Dialog.confirm({
+            title: includeDrafts ? "连同剪映草稿清理" : "清理任务残留",
+            subtitle: includeDrafts ? "危险：草稿删除后不可恢复" : "只删控制台日志与可安全删除的中间文件",
+            text: includeDrafts
+              ? `${target}\n只删除 cleanup_manifest 明确归属于${jobId ? "该子任务" : "当前任务"}的草稿，以及可安全删除的日志/中间文件。\n错误归属、活动任务、共享引用或路径异常都会阻断；旧任务不会按草稿名猜删。成品和断点状态仍保留。`
+              : `${target}\n将删除 Console 日志与可安全删除的中间文件。\n会保留：成品、全部剪映草稿、断点状态及 pipeline/_work_* 中间目录。`,
+            confirmText: includeDrafts ? "删除草稿与残留" : "清理",
+            tone: "danger"
+          });
+          if (!res.ok) return;
+          const btnLabel = cleanRun.textContent;
+          try {
+            cleanRun.disabled = true;
+            cleanRun.textContent = includeDrafts ? "删除中…" : "清理中…";
+            const out = await API.cleanRun(rid, includeDrafts, jobId);
+            const mb = (out.freed || 0) / 1024 / 1024;
+            const issues = (out.blocked || []).concat(out.failed || []);
+            let msg = out.removed && out.removed.length
+              ? `已清理成功：${out.removed.length} 项，释放 ${mb.toFixed(1)} MB`
+              : "已检查：当前没有可清理的残留";
+            if (issues.length) {
+              msg += `；${issues.length} 项阻断/失败：${issues[0].reason || issues[0].error || "请查看审计"}`;
+            } else if ((out.notes || []).length) {
+              msg += "；" + out.notes[0];
+            }
+            const residual = Number(out.residual);
+            if (!isNaN(residual) && residual > 0) {
+              msg += `；仍有 ${residual} 项可清理残留，可再清理一次`;
+            }
+            toast(msg, issues.length || residual > 0 ? "warn" : "ok");
+            // 刷新历史列表，让该行立即出现「已清理」徽标；详情若正打开也同步恢复。
+            const detailOpen = !!(state.detail && state.detail.run
+              && state.detail.run.id === rid);
+            await loadHistory();
+            if (detailOpen) {
+              try {
+                state.detail = await API.runDetail(rid);
+                renderHistoryPage();   // 整页重绘才能把详情面板恢复出来
+              } catch (e) { /* 列表已刷新，详情刷新失败忽略 */ }
+            }
+          } catch (err) {
+            toast(err.message, "err");
+            cleanRun.disabled = false;
+            cleanRun.textContent = btnLabel;
+          }
+          return;
+        }
+        // 删除归档/清理执行记录（audit.jsonl 的 execute 行）
+        const rerunMop = e.target.closest("[data-rerun-manual-op]");
+        if (rerunMop) {
+          e.stopPropagation();
+          const id = rerunMop.dataset.rerunManualOp;
+          const rec = (state.manualHistory || []).find(function (x) { return x.id === id; });
+          if (!rec) { toast("未找到该记录，请刷新历史", "err"); return; }
+          const drafts = rec.drafts || (rec.draft ? [rec.draft] : []);
+          const payload = {
+            action: rec.action,
+            draft: drafts[0] || "",
+            drafts: drafts,
+            intermediates_only: !!rec.intermediates_only,
+            include_drafts: !!rec.include_drafts,
+            extra_drafts: rec.extra_drafts || []
+          };
+          rerunMop.disabled = true;
+          try {
+            const plan = await API.plan(payload);
+            const action = plan.action || rec.action;
+            const includeDrafts = !!plan.include_drafts;
+            const actName = { archive: "纯归档", archive_clean: "归档并清理", clean: "清理" }[action] || action;
+            const conf = await window.Dialog.confirm({
+              title: includeDrafts ? "确认连同剪映草稿删除" : "确认重新执行",
+              subtitle: "按上次相同参数重新执行（将改动磁盘）",
+              text: includeDrafts
+                ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行。"
+                : action === "archive_clean"
+                  ? "先清中间产物，再归档成品（封面不卡归档），最后清失败任务残留与草稿。"
+                  : action === "clean"
+                    ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
+                    : "只移动并校验成品包，草稿与中间产物保持原位。",
+              details: [
+                drafts.length > 1 ? "草稿：批量 " + drafts.length + " 部" : "草稿：" + (drafts[0] || "-"),
+                "动作：" + actName,
+                "连同剪映草稿删除：" + (includeDrafts ? "是" : "否")
+              ],
+              tone: "danger",
+              confirmText: "真实执行"
+            });
+            if (!conf.ok) return;
+            const res = await API.execute({ token: plan.token });
+            await loadHistory();
+            toast(res.exit_code === 0 ? "重新执行成功，已生成新记录"
+              : "重新执行失败（退出码 " + res.exit_code + "），可在新记录里查看失败原因",
+              res.exit_code === 0 ? "ok" : "err");
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            rerunMop.disabled = false;
+          }
+          return;
+        }
+        const delMop = e.target.closest("[data-del-manual-op]");
+        if (delMop) {
+          e.stopPropagation();
+          const id = delMop.dataset.delManualOp;
+          const all = id === "__all__";
+          const res = await window.Dialog.confirm({
+            title: all ? "清空归档 / 清理记录" : "删除这条记录",
+            subtitle: "只删除 audit.jsonl 里的执行记录",
+            text: all
+              ? "将删除全部归档 / 清理执行记录。\n已导出的成品、草稿与日志文件都不会改动。"
+              : "删除后该记录不再显示。\n已导出的成品、草稿与日志文件都不会改动。",
+            confirmText: all ? "清空" : "删除",
+            danger: true
+          });
+          if (!res.ok) return;
+          try {
+            delMop.disabled = true;
+            const out = await API.deleteManualOps(all ? [] : [id], all);
+            toast(`已删除 ${out.deleted || 0} 条记录`, "ok");
+            await loadHistory();
+          } catch (err) {
+            toast(err.message, "err");
+            delMop.disabled = false;
+          }
+          return;
+        }
+        // 删除内部记录
+        const delRun = e.target.closest("[data-del-run]");
+        if (delRun) {
+          e.stopPropagation();
+          const rid = delRun.dataset.delRun;
+          const res = await window.Dialog.confirm({
+            title: "删除历史记录",
+            subtitle: "仅删除 runs.jsonl 里的这条记录",
+            text: `运行记录：${rid}\n已导出的成品、日志文件不会删除。`,
+            confirmText: "删除",
+            danger: true
+          });
+          if (!res.ok) return;
+          try {
+            delRun.disabled = true;
+            await API.deleteRun(rid);
+            toast("已删除：" + rid, "ok");
+            state.detail = null;
+            await loadHistory();
+          } catch (err) {
+            toast(err.message, "err");
+            delRun.disabled = false;
+          }
+          return;
+        }
+        // 删除外部记录（控制台侧隐藏，不动 job.json / _batch_state.json）
+        const delExt = e.target.closest("[data-del-ext]");
+        if (delExt) {
+          e.stopPropagation();
+          const rid = delExt.dataset.delExt;
+          const res = await window.Dialog.confirm({
+            title: "删除外部任务记录",
+            subtitle: "只从控制台隐藏",
+            text: `记录：${rid}\nwatcher 的 job.json / 手工串流的 _batch_state.json 不会改动。`,
+            confirmText: "删除",
+            danger: true
+          });
+          if (!res.ok) return;
+          try {
+            delExt.disabled = true;
+            await API.deleteExternal(rid);
+            toast("已删除：" + rid, "ok");
+            await loadHistory();
+          } catch (err) {
+            toast(err.message, "err");
+            delExt.disabled = false;
+          }
+          return;
+        }
+        const rerunBtn = e.target.closest("[data-rerun-detail]");
+        if (rerunBtn) {
+          e.stopPropagation();
+          const rid = rerunBtn.dataset.run;
+          const scope = rerunBtn.dataset.rerunScope || "all";
+          const conf = await window.Dialog.confirm({
+            title: scope === "failed" ? "仅重跑失败 / 停止剧" : "确认重跑",
+            subtitle: scope === "failed" ? "只保留原批次的失败或停止剧，成功剧不会重跑" : "按历史物化参数创建全新任务",
+            details: ["运行记录：" + rid, "范围：" + scope],
+            confirmText: scope === "failed" ? "重跑失败剧" : "重跑"
+          });
+          if (!conf.ok) return;
+          setBusy(rerunBtn, true);
+          try {
+            const res = await API.rerun(rid, scope);
+            syncSubmitted(res);
+            location.hash = "#/run";
+            updateStatus();
+            submittedToast(res, scope === "failed" ? "失败剧已重新提交" : "已按上次参数重跑");
+            refreshLock();
+          } catch (err) {
+            toast(err.message, "err");
+          } finally {
+            setBusy(rerunBtn, false);
+          }
+          return;
+        }
         const btn = e.target.closest("[data-export-only]");
         if (!btn) return;
         e.stopPropagation();
         const draft = btn.dataset.draft;
+        const profile = btn.dataset.profile || "";
         const rid = btn.dataset.exportOnly;
         const res = await window.Dialog.confirm({
           title: "确认仅导出",
-          subtitle: "草稿已就绪，直接串行导出（不重建草稿）",
-          text: `草稿：${draft}\n导出根：默认 export_dir\n超时 60min/份`,
+          subtitle: profile ? "按预设重建克隆后导出" : "草稿已就绪，直接串行导出（不重建草稿）",
+          text: `草稿：${draft}\n`
+            + (profile ? `预设：${profile}（先克隆再导出）\n` : "")
+            + `导出根：默认 export_dir\n超时 60min/份`,
           confirmText: "开始仅导出"
         });
         if (!res.ok) return;
         try {
           btn.disabled = true; btn.textContent = "提交中…";
-          const out = await API.runExportOnly({ draft_name: draft });
+          const payload = profile
+            ? { items: [{ draft: draft, profile: profile }] }
+            : { draft_name: draft };
+          const out = await API.runExportOnly(payload);
           toast("仅导出任务已提交：" + (out.run ? out.run.id : ""), "ok");
           location.hash = "#/run";
           state.run = out.run || state.run;
@@ -1040,35 +1895,50 @@
         }
       });
     }
+    if (page && !page.dataset.childLogBound) {
+      page.dataset.childLogBound = "1";
+      page.addEventListener("toggle", async (e) => {
+        const fold = e.target.closest && e.target.closest("[data-batch-child]");
+        if (!fold || e.target !== fold || !fold.open || fold.dataset.loaded === "1") return;
+        fold.dataset.loaded = "1";
+        const output = fold.querySelector("[data-child-log]");
+        if (output) output.textContent = "加载中…";
+        try {
+          const detail = await API.runDetail(fold.dataset.parentRun, fold.dataset.batchChild);
+          if (output && document.contains(output)) output.textContent = detail.child_log_tail || "（无子任务日志）";
+        } catch (err) {
+          if (output && document.contains(output)) output.textContent = "日志读取失败：" + err.message;
+        }
+      }, true);
+    }
+    // 每页条数：内部 / 外部各一个下拉，共用同一份偏好
+    if (page && !page.dataset.pageSizeBound) {
+      page.dataset.pageSizeBound = "1";
+      page.addEventListener("change", (e) => {
+        const sel = e.target.closest("[data-page-size]");
+        if (!sel) return;
+        state.pageSize = parseInt(sel.value, 10) || 20;
+        if (sel.dataset.pageSize === "epage") state.externalPage = 1;
+        else state.historyPage = 1;
+        renderHistoryPage();
+      });
+    }
     $$("#page-history tr[data-run]").forEach((tr) => {
-      tr.addEventListener("click", async () => {
+      tr.addEventListener("click", async (e) => {
+        // 行内操作（删除/分页/仅导出）不触发行详情
+        if (e.target.closest(".row-menu-wrap,.batch-history-fold,[data-clean-run],[data-clean-drafts],[data-del-run],[data-del-ext],[data-hpage],[data-epage],[data-export-only]")) return;
         try {
           state.detail = await API.runDetail(tr.dataset.run);
           const box = $("#history-detail");
-          if (box) box.innerHTML = View.historyDetail(state.detail);
-          const btn = $("#btn-rerun");
-          if (btn) {
-            btn.onclick = async () => {
-              const conf = await window.Dialog.confirm({
-                title: "确认重跑",
-                subtitle: "将按该次运行的历史参数重新提交任务",
-                details: ["运行记录：" + btn.dataset.run],
-                confirmText: "重跑"
-              });
-              if (!conf.ok) return;
-              setBusy(btn, true);
-              try {
-                const res = await API.rerun(btn.dataset.run);
-                state.run = res.run;
-                location.hash = "#/run";
-                toast("已按上次参数重跑：" + (res.run ? res.run.id : ""), "ok");
-                refreshLock();
-              } catch (err) {
-                toast(err.message, "err");
-              } finally {
-                setBusy(btn, false);
-              }
-            };
+          if (box) {
+            box.innerHTML = View.historyDetail(state.detail);
+            // 从批次子任务行进入时，直接展开对应的子任务详情
+            const childId = tr.dataset.child;
+            if (childId) {
+              const fold = box.querySelector(`[data-batch-child="${childId}"]`);
+              if (fold) fold.open = true;
+            }
+            box.scrollIntoView({ behavior: "smooth", block: "start" });
           }
         } catch (err) {
           toast(err.message, "err");
@@ -1082,6 +1952,7 @@
     if (q) {
       q.addEventListener("input", () => {
         state.historyQuery = q.value;
+        state.historyPage = 1;
         const pos = q.selectionStart;
         renderHistoryPage();
         const q2 = $("#f-history-q");
@@ -1091,6 +1962,7 @@
     const st = $("#f-history-status");
     if (st) st.addEventListener("change", () => {
       state.historyStatus = st.value;
+      state.historyPage = 1;
       renderHistoryPage();
     });
   }
@@ -1099,20 +1971,22 @@
   function bindEvents() {
     // 失败/停止后的「重新执行」：状态卡每秒整块重渲染，只能走事件委托
     document.addEventListener("click", async (e) => {
-      const btn = e.target.closest("#btn-rerun-current");
+      const btn = e.target.closest("#btn-rerun-current,[data-rerun-current]");
       if (!btn) return;
       const rid = btn.dataset.run;
+      const scope = btn.dataset.rerunScope || "all";
       const conf = await window.Dialog.confirm({
-        title: "确认重新执行",
-        subtitle: "按本次失败任务的参数重新提交",
-        details: ["运行记录：" + rid],
-        confirmText: "重新执行"
+        title: scope === "failed" ? "仅重跑失败 / 停止剧" : "确认重新执行",
+        subtitle: scope === "failed" ? "保持原相对顺序，成功剧不会重跑" : "按本次任务的历史物化参数重新提交",
+        details: ["运行记录：" + rid, "范围：" + scope],
+        confirmText: scope === "failed" ? "重跑失败剧" : "重新执行"
       });
       if (!conf.ok) return;
       try {
-        const res = await API.rerun(rid);
-        if (res.run) state.run = res.run;
-        toast("已重新提交：" + (res.run ? res.run.id : ""), "ok");
+        const res = await API.rerun(rid, scope);
+        syncSubmitted(res);
+        updateStatus();
+        submittedToast(res, "已重新提交");
         refreshLock();
       } catch (err) {
         toast(err.message, "err");
@@ -1128,6 +2002,9 @@
         const prev = state.run ? state.run.status : null;
         state.run = data.run;
         state.queue = data.queue || 0;
+        state.pending = data.pending || [];
+        if (data.current_dismissed) state.currentDismissed = data.current_dismissed;
+        else state.currentDismissed = null;
         updateStatus();
         if (state.run && state.run.status !== prev
             && (state.run.status === "succeeded" || state.run.status === "failed"
@@ -1142,6 +2019,7 @@
   async function boot() {
     initTheme();
     bindNav();
+    bindUiAdmission();
     bindRunPage();
     bindArchivePage();
     // 环境页点了「完整检查」后，把任务页引导条也同步更新（用最新完整检查 summary 替换 boot 时的快速盘点）
@@ -1163,12 +2041,11 @@
         fail: 0, warn: 0,
         noPresets: !(cfg.presets && (cfg.presets.profiles || []).length)
       };
-      if (!state.form.series_dir && state.series.length) {
-        state.form.series_dir = state.series[0].path;
-      }
       const cur = await API.current();
       state.run = cur.run;
       state.queue = cur.queue || 0;
+      state.pending = cur.pending || [];
+      state.currentDismissed = cur.current_dismissed || null;
     } catch (err) {
       toast("初始化失败：" + err.message, "err");
     }
@@ -1183,11 +2060,33 @@
       renderGuide();
     }).catch(() => {});
     bindEvents();
+    // 点击外部关闭所有行内下拉菜单（仅导出 / 清理）
+    document.addEventListener("click", (e) => {
+      if (e.target.closest(".row-menu-wrap")) return;
+      document.querySelectorAll(".row-menu-wrap[open]").forEach((w) => { w.open = false; });
+    });
     refreshLock();
     refreshExternal();
     setInterval(refreshLock, 12000);
     setInterval(refreshExternal, 12000);
     setInterval(updateStatusbar, 1000);
+    // SSE 可能被浏览器后台节流，兜底轮询捕获「终态超时收起」事件
+    setInterval(async () => {
+      try {
+        const c = await API.current();
+        if (c && c.current_dismissed) {
+          state.currentDismissed = c.current_dismissed;
+          state.run = null;
+          updateStatus();
+        } else if (c && c.run) {
+          state.currentDismissed = null;
+        } else if (state.currentDismissed) {
+          // 后端回到干净空闲态（如重启后 _current 清零），清掉残留的收起提示
+          state.currentDismissed = null;
+          updateStatus();
+        }
+      } catch (e) { /* 忽略轮询错误 */ }
+    }, 60000);
     showPage((location.hash || "#/run").replace("#/", "") || "run");
   }
 

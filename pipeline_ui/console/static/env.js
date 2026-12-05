@@ -354,8 +354,16 @@
   function setCheckBusy(busy) {
     document.querySelectorAll("[data-env-check]").forEach((btn) => {
       btn.disabled = busy;
-      btn.textContent = busy ? "检查中…" : (state.inv ? "重新检查" : "完整检查");
+      btn.textContent = busy ? "检查中…" : (state.full ? "重新检查" : "完整检查");
     });
+  }
+
+  function applyFullReport(report) {
+    state.full = report;
+    state.inv = { generated_at: report.generated_at, groups: report.groups || [],
+                  summary: report.summary || { ok: 0, warn: 0, fail: 1 } };
+    state.deps = report.dependencies || null;
+    renderGroups();
   }
 
   async function runFullCheck() {
@@ -367,12 +375,7 @@
     </div></section>`;
     try {
       const report = await API.envCheck();
-      state.full = report;
-      state.inv = { generated_at: report.generated_at, groups: report.groups,
-                    summary: report.summary };
-      state.deps = report.dependencies;
-      renderGroups();
-      renderDeps();
+      applyFullReport(report);
       const s = report.summary;
       toast(`完整检查完成：通过 ${s.ok}，警告 ${s.warn}，失败 ${s.fail}（${report.elapsed_s}s）`,
             s.fail ? "err" : s.warn ? "warn" : "ok");
@@ -445,7 +448,9 @@
     box.innerHTML = `<span class="env-tab-health-title">检查概览</span>
       <div class="env-pill-list">${pills}</div>
       <span class="env-health-meta">${sum}
-        <span class="hint">${inv ? "更新于 " + esc(inv.generated_at) : "尚未检查"}</span></span>`;
+        <span class="hint">${state.full
+          ? "上次完整检查：" + esc(state.full.generated_at) + (state.full.status === "error" ? "（失败）" : "")
+          : (inv ? "快速盘点：" + esc(inv.generated_at) + "；尚未完整检查" : "尚未检查")}</span></span>`;
   }
 
   // ── 分组计数 ───────────────────────────────────────────────────
@@ -632,11 +637,14 @@
     const installBtn = `<button class="btn btn-secondary btn-sm" data-action="deps.install"
       data-label="全量安装依赖">全量安装依赖</button>`;
     if (!d) {
+      const failed = state.full && state.full.status === "error";
       box.innerHTML = `<section class="card">
         <div class="card-head"><div><h2>依赖明细</h2>
           <span class="card-sub">torch CUDA / Chromium / ffmpeg / OCR / 模型实测</span></div>
           ${installBtn}</div>
-        <div class="card-body"><p class="hint">尚未检查。点上方「完整检查」刷新。</p></div>
+        <div class="card-body">${failed
+          ? `<div class="notice fail">上次完整检查失败（${esc(state.full.generated_at)}）：${esc(state.full.error || "未知错误")}</div>`
+          : '<p class="hint">尚未完整检查。点上方「完整检查」执行；快速盘点不会生成依赖明细。</p>'}</div>
       </section>`;
       return;
     }
@@ -648,7 +656,7 @@
       <td class="env-detail">${esc(r.detail)}</td></tr>`).join("");
     box.innerHTML = `<section class="card">
       <div class="card-head"><div><h2>依赖明细</h2>
-        <span class="card-sub">正常 ${s.ok} · 警告 ${s.warn} · 缺失/版本不符 ${s.fail} · ${esc(d.python)} · ${esc(d.generated_at)}</span></div>
+        <span class="card-sub">正常 ${s.ok} · 警告 ${s.warn} · 缺失/版本不符 ${s.fail} · ${esc(d.python)} · 上次完整检查 ${esc(d.generated_at)}</span></div>
         <div class="head-actions">
           <span class="tag ${s.fail ? "fail" : s.warn ? "warn" : "ok"}">共 ${d.rows.length} 项</span>
           ${installBtn}
@@ -742,7 +750,7 @@
   const FIELDS_MORE = [
     ["jianying_dir", "剪映安装目录 jianying_dir（留空自动探测）", false],
     ["projects_root", "剪映草稿根 projects_root（留空自动探测）", false],
-    ["presets_root", "剪映组合预设库 presets_root（是目录，不是预设组）", false],
+    ["jy_presets_root", "剪映组合预设库 jy_presets_root（留空自动探测；是目录，不是预设组）", false],
     ["jianying_log_dir", "剪映日志目录 jianying_log_dir（留空自动探测）", false]
   ];
 
@@ -797,12 +805,12 @@
                  value="${entry.alpha == null ? "" : esc(entry.alpha)}" title="滤镜透明度 0~1，可留空">
           <button class="btn btn-secondary btn-sm" data-del-entry>删除</button>
         </div>`).join("");
-      return `<div class="preset-group" data-group-card="${esc(g)}">
-        <div class="pg-head"><b class="mono">${esc(g)}</b><span class="hint">${(f[g] || []).length} 条</span>
+      return `<details class="preset-group" data-group-card="${esc(g)}" open>
+        <summary class="pg-head"><b class="mono">${esc(g)}</b><span class="pg-count">${(f[g] || []).length} 条</span>
           <button class="btn btn-secondary btn-sm" data-add-entry="${esc(g)}">+ 条目</button>
-          <button class="btn btn-danger-ghost btn-sm" data-del-group="${esc(g)}">删除组</button></div>
-        ${rows || '<p class="hint">空组</p>'}
-      </div>`;
+          <button class="btn btn-danger-ghost btn-sm" data-del-group="${esc(g)}">删除组</button></summary>
+        <div class="pg-body">${rows || '<p class="hint">空组</p>'}</div>
+      </details>`;
     }).join("");
 
     const openEd = isOpen("editor", true);
@@ -813,9 +821,7 @@
         <span class="card-sub">保存前自动校验 + 自动备份（保留 10 份）</span>
         <span class="caret" aria-hidden="true"></span></div>
       <div class="card-body"${openEd ? "" : " hidden"}>
-        <h3 class="sec-title">基础四件套（与 presets.json 顶部顺序一致）</h3>
         <div class="env-editor-grid">${baseFields}</div>
-        <h3 class="sec-title">其他路径（留空则自动探测）</h3>
         <div class="env-editor-grid">${moreFields}</div>
         <h3 class="sec-title">运行参数</h3>
         <div class="env-editor-grid">
@@ -894,7 +900,9 @@
       addGroup(name);
     });
     box.querySelectorAll("[data-add-entry]").forEach((b) => {
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
         const g = b.dataset.addEntry;
         state.form[g] = state.form[g] || [];
         state.form[g].push({ name: "" });
@@ -902,7 +910,9 @@
       });
     });
     box.querySelectorAll("[data-del-group]").forEach((b) => {
-      b.addEventListener("click", () => {
+      b.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
         delete state.form[b.dataset.delGroup];
         renderEditor();
       });
@@ -1013,22 +1023,35 @@
   }
 
   // ── 入口 ────────────────────────────────────────────────────────
-  // 首屏快速盘点：不等「完整检查」也能看到环境预设/剪映前置/托管三组
+  // 优先恢复最近一次完整检查；只有从未完整检查时才做快速盘点。
   async function loadInventory() {
-    if (state.inv || state.checking) return;
+    if (state.full || state.inv || state.checking) return;
     state.checking = true;
     try {
+      let latest = null;
+      try {
+        const response = await fetch("/api/env/check/latest", {
+          headers: { "Accept": "application/json" }, cache: "no-store"
+        });
+        if (response.ok) latest = await response.json();
+      } catch (err) { /* 历史读取失败时退回快速盘点 */ }
+      if (latest && latest.report) {
+        applyFullReport(latest.report);
+        return;
+      }
       const inv = await API.envInventory();
       state.inv = { generated_at: inv.generated_at, groups: inv.groups,
                     summary: inv.summary };
+      state.deps = null;
       renderGroups();
       const s = inv.summary;
-      toast(`环境盘点：通过 ${s.ok}，警告 ${s.warn}，失败 ${s.fail}`,
+      toast(`快速盘点：通过 ${s.ok}，警告 ${s.warn}，失败 ${s.fail}；尚未完整检查`,
             s.fail ? "err" : s.warn ? "warn" : "ok");
     } catch (err) {
       // 盘点失败不阻塞页面，用户仍可点「完整检查」
     } finally {
       state.checking = false;
+      setCheckBusy(false);
     }
   }
 
