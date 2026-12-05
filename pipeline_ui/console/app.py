@@ -279,10 +279,14 @@ def _parse_plan(action, text):
             rest = _SIZE_RE.sub("", rest).strip()
         item = {"label": label, "detail": rest, "size": size, "raw": line.strip()}
         if kind == "计划":
-            if step == "clean" or (not step and action == "clean"):
-                items["delete"].append(item)
-            else:
+            # 「计划」是 dry-run 中性前缀，不代表搬运：manual_clean 的
+            # export_bundle/draft_dir/workdir 都是待删除；manual_archive 只有
+            # series_dir 是待搬运。按条目语义分类，不能只依赖步骤标题——
+            # 无 source_dir 等回退路径没有「步骤 1/2：清理」标题。
+            if label == "series_dir":
                 items["move"].append(item)
+            else:
+                items["delete"].append(item)
         elif kind == "待搬":
             items["move"].append(item)
         elif kind == "待删":

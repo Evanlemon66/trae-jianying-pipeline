@@ -63,6 +63,40 @@ def _series_target(root, src):
                 f"（实际: {src}；roots: {', '.join(roots)}）")
 
 
+def _recover_source_dir(group, index, manifests):
+    """从历史批次 workdir 的 cleanup_manifest.json 找回剧集目录。
+
+    早期 UI 批次的流清单只记 export_file，没记 source_dir；但每个工作目录的
+    cleanup_manifest.json 同时记录 series_dir 与 draft_names。先用 _state.json
+    认领本剧 workdir，再要求 draft_names 也命中，证据一致才采用。若不同批次
+    指向不同目录则不猜，留给人工作判断。
+    """
+    wanted = {str(n) for n in group if n}
+    wanted.update(str(ent.get("draft")) for ent in index.values() if ent.get("draft"))
+    found = {}
+    for item in mc._workdir_residue(index, group, manifests):
+        cand = item[3]
+        cm = os.path.join(cand, "cleanup_manifest.json")
+        if not mg.exists(cm):
+            continue
+        try:
+            with open(cm, encoding="utf-8") as f:
+                rec = json.load(f)
+        except (OSError, ValueError):
+            continue
+        series_dir = rec.get("series_dir") or ""
+        names = {str(n) for n in (rec.get("draft_names") or []) if n}
+        if not series_dir or not wanted.intersection(names):
+            continue
+        found[mg.real(series_dir)] = series_dir
+    if len(found) == 1:
+        return next(iter(found.values()))
+    if len(found) > 1:
+        print("  [warn] 历史批次记录了多个不同剧集目录，拒绝自动选择: "
+              + " / ".join(found.values()))
+    return ""
+
+
 def _mark(group, index, base, target, state, dry_run, src=""):
     """迁移后回写同组清单：source_dir 指向归档池新路径，版本状态按动作记录。
 
@@ -164,6 +198,10 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
     for n in group:
         source_dir = source_dir or ((manifests[n][1].get("paths") or {})
                                     .get("source_dir") or "")
+    if not source_dir:
+        source_dir = _recover_source_dir(group, index, manifests)
+        if source_dir:
+            print(f"  [info] 从历史批次 cleanup_manifest.json 找回剧集目录: {source_dir}")
     root = archive_root or (export_config.get_archive_root() or "")
     if not root:
         print("  [错误] 未配置归档根（archive_root），无法归档")

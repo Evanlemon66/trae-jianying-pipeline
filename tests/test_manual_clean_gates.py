@@ -680,6 +680,23 @@ check("A15 无 source_dir 的归档并清理：照常删成品/草稿，只跳�
       rc_n == 0 and not os.path.isdir(nba) and not os.path.isdir(nda)
       and "只执行清理" in out_n and "已跳过" in out_n, (rc_n, out_n))
 
+# 早期 UI 批次可从 workdir/cleanup_manifest.json 找回 source_dir，不应退化成
+# 「只清理不迁移」。用受控 workdir 验证 series_dir + draft_names 双证据匹配。
+_rec_wd = os.path.join(TMP, "case_recover", "job")
+os.makedirs(_rec_wd)
+_rec_series = os.path.join(TMP, "case_recover", "series", "剧R")
+with open(os.path.join(_rec_wd, "cleanup_manifest.json"), "w", encoding="utf-8") as f:
+    json.dump({"series_dir": _rec_series, "draft_names": ["剧R"]}, f)
+_orig_workdir_residue = mc._workdir_residue
+mc._workdir_residue = lambda *a, **k: [
+    ("delete", "workdir", "workdir", _rec_wd, "测试批次", "a")]
+try:
+    _recovered = ma._recover_source_dir(["剧R"], {"a": {"draft": "剧R"}}, {})
+finally:
+    mc._workdir_residue = _orig_workdir_residue
+check("A16 从 cleanup_manifest.json 找回原始剧集目录",
+      os.path.normcase(_recovered) == os.path.normcase(_rec_series), _recovered)
+
 # ── 功能用例：归档并清理（清干净才迁剧集目录；冲突则整体中止）─────────────
 print("\n== 功能用例 archive --clean-after：删产物 + 剧集目录入池 ==")
 groot = os.path.join(TMP, "case_archive_clean")
