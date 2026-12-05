@@ -63,6 +63,11 @@ def test_preset_multi_select_is_derived_from_versions():
     assert "e.target.dataset.presetToggle" in APP
 
 
+def test_confirmation_and_preview_show_final_execution_plan():
+    assert "jobs.flatMap" in APP and "j.plan_lines" in APP
+    assert "最终执行参数" in VIEW and "j.plan_lines.join" in VIEW
+
+
 def test_single_job_view_hides_batch_only_controls():
     batch = VIEW[VIEW.index("  function batchEditor(state) {"):VIEW.index("  // ── 任务页")]
     assert "const multi = jobs.length > 1;" in batch

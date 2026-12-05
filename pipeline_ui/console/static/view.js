@@ -1105,7 +1105,8 @@
                 `<span class="chip ${c.source === "explicit" ? "chip-ok" : "chip-quiet"}">${vi + 1}.${esc(c.profile || "默认")} · ${c.source === "explicit" ? "自定义图" : "自动解析"} · ${esc(c.cover_fallback)}</span>`).join(" ")}</span></div>
             </div>
             ${warnings.length ? `<div class="notice warn">${warnings.length} 个版本明确允许缺组封面时复用源草稿封面。</div>` : ""}
-            <pre class="light">${esc(j.cmd)}</pre>
+            ${(j.plan_lines || []).length ? `<div class="log-head">最终执行参数</div><pre class="light">${esc(j.plan_lines.join("\n"))}</pre>` : ""}
+            <div class="log-head">实际命令</div><pre class="light">${esc(j.cmd)}</pre>
           </div></details>`;
       }).join("");
       return `<section class="card preview-success"><div class="card-head"><div><h2>批次检查通过</h2><p class="card-sub">dry-run 仅解析与校验，不创建任务或启动进程</p></div>
