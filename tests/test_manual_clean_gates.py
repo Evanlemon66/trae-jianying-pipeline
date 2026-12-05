@@ -622,6 +622,29 @@ check("A11 幂等重跑返回 0 且未重复搬迁",
 check("A12 重复归档未破坏归档池里的剧集目录",
       os.path.isfile(os.path.join(ARCH, "剧D", "s1.mp4")))
 
+# _mark 台账纠正（独立夹具，避免污染 V 组对账）：剧集目录内的 __jycache__ 随
+# 目录一起入池，台账里的路径必须改写到池内新位置，否则 verify 一直报缺失。
+_mark_root = os.path.join(TMP, "case_mark")
+_mark_man = os.path.join(_mark_root, "manifests")
+_mark_src = os.path.join(_mark_root, "series", "剧M")
+_mark_dst = os.path.join(_mark_root, "archive", "剧M")
+os.makedirs(_mark_man)
+os.makedirs(os.path.join(_mark_src, "__jycache__"))
+os.makedirs(os.path.join(_mark_dst, "__jycache__"))
+_prev_man = sm.MANIFEST_DIR
+sm.MANIFEST_DIR = _mark_man
+sm.record("剧M", source_dir=_mark_src,
+          jycache_dir=os.path.join(_mark_src, "__jycache__"))
+ma._mark(["剧M"], {"a": {"draft": "剧M"}}, "剧M", _mark_dst, "series_archived",
+         False, src=_mark_src)
+with open(sm._manifest_path("剧M"), encoding="utf-8") as f:
+    _mark_data = json.load(f)
+sm.MANIFEST_DIR = _prev_man
+check("A13b _mark 把剧集目录内 jycache 改写到池内新路径",
+      (_mark_data["paths"].get("jycache_dir") or "").replace("\\", "/")
+      == os.path.join(_mark_dst, "__jycache__").replace("\\", "/"),
+      _mark_data["paths"])
+
 out_buf = io.StringIO()
 with contextlib.redirect_stdout(out_buf):
     ma._mirror(lambda *a, **k: (_ for _ in ()).throw(RuntimeError("boom")),
@@ -642,6 +665,20 @@ rc_bad, out_bad = capture(lambda: ma.archive("剧E"))
 check("A14 归档目标冲突 → 中止：成品未删、剧集目录未搬",
       rc_bad == 1 and "冲突" in out_bad and os.path.isdir(bba) and os.path.isdir(bad),
       (rc_bad, out_bad))
+
+# 台账没有 source_dir（UI 批次常见：只有 export_file/draft_dir）：
+# 归档并清理不能因此拦着清理，必须照常删产物，只跳过迁移。
+nba = os.path.join(EXPORT, "剧N")
+make_bundle(nba, "剧N")
+nda = os.path.join(DRAFTS, "剧N")
+os.makedirs(nda)
+with open(os.path.join(nda, "draft_content.json"), "w", encoding="utf-8") as f:
+    json.dump({"materials": {}}, f)
+sm.record("剧N", export_file=os.path.join(nba, "剧N.mp4"), draft_dir=nda)
+rc_n, out_n = capture(lambda: ma.archive("剧N", with_clean=True))
+check("A15 无 source_dir 的归档并清理：照常删成品/草稿，只跳过迁移",
+      rc_n == 0 and not os.path.isdir(nba) and not os.path.isdir(nda)
+      and "只执行清理" in out_n and "已跳过" in out_n, (rc_n, out_n))
 
 # ── 功能用例：归档并清理（清干净才迁剧集目录；冲突则整体中止）─────────────
 print("\n== 功能用例 archive --clean-after：删产物 + 剧集目录入池 ==")

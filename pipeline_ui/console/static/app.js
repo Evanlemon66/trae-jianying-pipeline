@@ -1480,7 +1480,7 @@
                   : "只移动并校验成品包，草稿与中间产物保持原位。",
             details: [
               draftLine,
-              "动作：" + ({ archive: "纯归档", archive_clean: "归档并清理", clean: "彻底清理" }[action] || action),
+              "动作：" + ({ archive: "纯归档", archive_clean: "归档并清理", clean: "清理" }[action] || action),
               "执行步骤：" + ((planned.steps || [action]).join(" → ")),
               "连同剪映草稿删除：" + (includeDrafts ? "是" : "否")
             ],
@@ -1730,7 +1730,7 @@
             const plan = await API.plan(payload);
             const action = plan.action || rec.action;
             const includeDrafts = !!plan.include_drafts;
-            const actName = { archive: "纯归档", archive_clean: "归档并清理", clean: "彻底清理" }[action] || action;
+            const actName = { archive: "纯归档", archive_clean: "归档并清理", clean: "清理" }[action] || action;
             const conf = await window.Dialog.confirm({
               title: includeDrafts ? "确认连同剪映草稿删除" : "确认重新执行",
               subtitle: "按上次相同参数重新执行（将改动磁盘）",

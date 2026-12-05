@@ -227,8 +227,11 @@ def _steps_result(action, rc, text):
     """
     if action != "archive_clean":
         return [{"step": action, "exit_code": rc}]
-    # archive 子命令把整体 rc 拉高；clean 失败才会有显式「失败」标记
-    clean_failed = ("清理失败" in text) or ("[FAIL]" in text and "清理" in text)
+    # archive 子命令把整体 rc 拉高；clean 失败才会有显式「失败」标记。
+    # 清理未删净时 manual_archive 会打印「[中止] 仍有产物未删除成功…」，这也要算
+    # 清理失败，否则前端会把失败的清理步骤显示成成功。
+    clean_failed = ("清理失败" in text) or ("[FAIL]" in text and "清理" in text) \
+        or ("仍有产物未删除成功" in text)
     archive_rc = rc
     clean_rc = rc if clean_failed else 0
     return [{"step": "archive", "exit_code": archive_rc},

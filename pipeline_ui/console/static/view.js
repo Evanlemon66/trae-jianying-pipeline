@@ -1169,8 +1169,8 @@
         + "原位置不留副本），并回写清单与 job 状态；本地成品、剪映草稿、中间产物一律不动。",
       archive_clean: "归档并清理 = 删除该剧全部成品（mp4/封面/progress）+ 剪映草稿 + 中间产物，"
         + "然后把剧集目录整体迁移到归档目录；成品不保留在归档里，删除不可撤销。"
-        + "只想迁目录不删产物请用「纯归档」；只想删产物不动目录请用「彻底清理」。",
-      clean: "彻底清理会删除成品与中间产物，不可撤销；勾选只清中间产物时保留成品。成品不完整（缺 mp4/progress）时按残留一并清理，不中止。"
+        + "只想迁目录不删产物请用「纯归档」；只想删产物不动目录请用「清理」。",
+      clean: "清理会删除成品与中间产物，不可撤销；勾选只清中间产物时保留成品。成品不完整（缺 mp4/progress）时按残留一并清理，不中止。"
     }[arcAction];
     const list = q
       ? eligible.filter(function (m) { return String(m.draft || "").toLowerCase().indexOf(q) >= 0; })
@@ -1235,7 +1235,7 @@
             <div class="seg">
               <label><input type="radio" name="arc-action" value="archive"${arcAction === "archive" ? " checked" : ""}>纯归档</label>
               <label><input type="radio" name="arc-action" value="archive_clean"${arcAction === "archive_clean" ? " checked" : ""}>归档并清理</label>
-              <label><input type="radio" name="arc-action" value="clean"${arcAction === "clean" ? " checked" : ""}>彻底清理</label>
+              <label><input type="radio" name="arc-action" value="clean"${arcAction === "clean" ? " checked" : ""}>清理</label>
             </div>
             <p class="hint arc-action-desc"${arcAction === "clean" ? ' style="color:#d73a49;font-weight:600"' : ""}>${arcAction === "clean" ? "⚠ " : ""}${esc(actionDesc)}</p>
           </div>
@@ -1642,7 +1642,7 @@
 
   function manualHistory(rows) {
     const list = rows || [];
-    const ACT = { archive: "纯归档", archive_clean: "归档并清理", clean: "彻底清理" };
+    const ACT = { archive: "纯归档", archive_clean: "归档并清理", clean: "清理" };
     if (!list.length) {
       return `<section class="card">
         <div class="card-head"><div><h2 id="manual-history">归档 / 清理记录</h2>
@@ -1765,7 +1765,7 @@
               <button class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}" data-job="${esc(j.id)}"
                 title="仅删除账本明确归属于该子任务的剪映草稿；成品 mp4 始终保留。活动、共享引用或归属异常会阻断">连草稿清理·保成品</button>` : ""}
               ${draft ? `<button class="btn btn-danger-ghost btn-sm" data-goto-archive-clean="${esc(draft)}"
-                title="跳转到「归档/清理」页，预选该剧并选中「彻底清理」（连成品 mp4 一起删，不可撤销）。先出 dry-run 计划，你确认后才执行">连成品清理…</button>` : ""}
+                title="跳转到「归档/清理」页，预选该剧并选中「清理」（连成品 mp4 一起删，不可撤销）。先出 dry-run 计划，你确认后才执行">连成品清理…</button>` : ""}
             </div></details>`
         : "";
       const cleanDone = isFullyCleaned(j)
@@ -1833,7 +1833,7 @@
               <button class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}"
                 title="仅删除账本明确归属于此任务的剪映草稿；成品 mp4 始终保留。活动、共享引用或归属异常会阻断">连草稿清理·保成品</button>` : ""}
               ${draft ? `<button class="btn btn-danger-ghost btn-sm" data-goto-archive-clean="${esc(draft)}"
-                title="跳转到「归档/清理」页，预选该剧并选中「彻底清理」（连成品 mp4 一起删，不可撤销）。先出 dry-run 计划，你确认后才执行">连成品清理…</button>` : ""}
+                title="跳转到「归档/清理」页，预选该剧并选中「清理」（连成品 mp4 一起删，不可撤销）。先出 dry-run 计划，你确认后才执行">连成品清理…</button>` : ""}
             </div></details>`
         : "";
       const failedReason = (r.status === "failed" || r.status === "stopped") ? failureReason(r) : "";

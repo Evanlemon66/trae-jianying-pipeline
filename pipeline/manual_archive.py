@@ -63,12 +63,16 @@ def _series_target(root, src):
                 f"（实际: {src}；roots: {', '.join(roots)}）")
 
 
-def _mark(group, index, base, target, state, dry_run):
+def _mark(group, index, base, target, state, dry_run, src=""):
     """迁移后回写同组清单：source_dir 指向归档池新路径，版本状态按动作记录。
 
     series_archived = 纯归档（只入池，产物未清理）；cleaned = 归档并清理
     （成品已删）。两者都不能写成 archived——verify 对 archived 会要求归档池里
     有成品三件套，而成品从来不进池。
+
+    jycache_dir 若原本位于剧集目录内，会随目录一起搬到池内，这里同步改写到新
+    位置（纯归档时它仍然存在）；实际已不存在（如归档并清理把它删了）则移除该
+    字段，避免 verify 永远报「清单记录了但磁盘不存在」。
 
     磁盘发现的克隆版往往没有自己的清单，版本状态统一记到基础版清单里，
     保证「一部剧一份台账」，verify 才能按 versions 对账。
@@ -76,6 +80,8 @@ def _mark(group, index, base, target, state, dry_run):
     if dry_run:
         return
     new_src = target.replace(os.sep, "/")
+    src_abs = os.path.abspath(src) if src else ""
+    src_key = os.path.normcase(src_abs.rstrip("\\/")) if src_abs else ""
     for name in group:
         mp = sm._manifest_path(name)
         try:
@@ -86,6 +92,15 @@ def _mark(group, index, base, target, state, dry_run):
         paths = data.setdefault("paths", {})
         paths["source_dir"] = new_src
         paths["archived_series_dir"] = new_src
+        jy = paths.get("jycache_dir") or ""
+        if jy and src_key:
+            jy_key = os.path.normcase(os.path.abspath(jy))
+            if jy_key == src_key or jy_key.startswith(src_key + os.sep):
+                moved = os.path.join(target, os.path.relpath(os.path.abspath(jy), src_abs))
+                if mg.exists(moved):
+                    paths["jycache_dir"] = moved.replace(os.sep, "/")
+                else:
+                    paths.pop("jycache_dir", None)
         vers = data.setdefault("versions", {})
         for prof, ent in index.items():
             if ent["draft"] != name and name != base:
@@ -113,6 +128,14 @@ def _mirror(mirror, draft, profile, target, source_dir):
         print(f"  [镜像] job.json outputs.{profile}.archived_to 已记录（可选镜像）")
     except Exception as e:
         print(f"  [warn] job 镜像回写失败（不影响返回码）: {e}")
+
+
+def _clean_step(draft_name, *, dry_run, force, extra_drafts):
+    """删除全部产物（成品 + 中间产物 + 剪映草稿），返回清理退出码。"""
+    return mc.run(draft_name, dry_run=dry_run, include_drafts=True,
+                  intermediates_only=False, archive_clean=True,
+                  preserve_artifacts=False, force=force,
+                  extra_drafts=extra_drafts or [])
 
 
 def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=False,
@@ -152,9 +175,18 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
           + ("先删除本地成品 + 中间产物 + 剪映草稿" if with_clean
              else "本地成品 / 剪映草稿 / 中间产物一律不动"))
     if not source_dir:
-        print("  [错误] 清单没有 source_dir，无法定位剧集目录；"
-              "如只需清理产物请用 clean --manual")
-        return 2
+        if not with_clean:
+            print("  [错误] 清单没有 source_dir，无法定位剧集目录；"
+                  "如只需清理产物请用 clean --manual")
+            return 2
+        # UI 批次台账常只有 export_file/draft_dir，没有 source_dir。这类剧迁不了
+        # 目录，但「归档并清理」的清理部分仍应执行，否则产物永远清不掉。
+        print("  [warn] 清单没有 source_dir，无法迁移剧集目录；本次只执行清理")
+        print("  ── 清理成品 / 中间产物 / 剪映草稿 ──")
+        rc = _clean_step(draft_name, dry_run=dry_run, force=force,
+                         extra_drafts=extra_drafts)
+        print("  [skip] 剧集目录迁移：无 source_dir，已跳过（产物按上方清理结果处理）")
+        return rc
     src = os.path.abspath(source_dir)
     if mg.real(root) == mg.real(src) or mg.real(root).startswith(mg.real(src) + os.sep):
         print(f"  [错误] 归档根不能等于或位于源剧集目录内: {root}")
@@ -170,12 +202,27 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
     else:
         target, why = _series_target(root, src)
         if why:
-            print(f"  [错误] {why}")
-            return 2
+            if not with_clean:
+                print(f"  [错误] {why}")
+                return 2
+            # 迁不了也不能拦着清理：先删产物，再报告跳过迁移。
+            print(f"  [warn] {why}；本次只执行清理")
+            print("  ── 清理成品 / 中间产物 / 剪映草稿 ──")
+            rc = _clean_step(draft_name, dry_run=dry_run, force=force,
+                             extra_drafts=extra_drafts)
+            print("  [skip] 剧集目录迁移：无法确定归档目标，已跳过")
+            return rc
         src_here, dst_here = mg.exists(src), mg.exists(target)
         if not src_here and not dst_here:
-            print(f"  [错误] 剧集目录与归档目标都不存在: {src} / {target}")
-            return 2
+            if not with_clean:
+                print(f"  [错误] 剧集目录与归档目标都不存在: {src} / {target}")
+                return 2
+            print(f"  [warn] 剧集目录与归档目标都不存在: {src} / {target}；本次只执行清理")
+            print("  ── 清理成品 / 中间产物 / 剪映草稿 ──")
+            rc = _clean_step(draft_name, dry_run=dry_run, force=force,
+                             extra_drafts=extra_drafts)
+            print("  [skip] 剧集目录迁移：源目录已不存在，已跳过")
+            return rc
         if src_here and dst_here:
             # 不覆盖、也不先删：删完搬不走会留下「成品没了、剧目录还在」的中间态。
             print(f"  [冲突] 归档目标已存在: {target}")
@@ -184,10 +231,8 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
 
     if with_clean:
         print("  ── 步骤 1/2：清理成品 / 中间产物 / 剪映草稿 ──")
-        rc = mc.run(draft_name, dry_run=dry_run, include_drafts=True,
-                    intermediates_only=False, archive_clean=True,
-                    preserve_artifacts=False, force=force,
-                    extra_drafts=extra_drafts or [])
+        rc = _clean_step(draft_name, dry_run=dry_run, force=force,
+                         extra_drafts=extra_drafts)
     else:
         rc = 0
     src_here = mg.exists(src)
@@ -196,6 +241,11 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
           else "  ── 剧集目录迁移到归档池 ──")
     if in_pool or not src_here:
         print(f"  [skip] 剧集目录已在归档池: {target}")
+        if not in_pool:
+            # 源目录已不在、池内目标已存在（旧数据或人工搬过）：顺手把台账
+            # 纠正到池内路径，否则 verify 会一直报 source_dir 缺失。
+            _mark(group, index, base, target,
+                  "cleaned" if with_clean else "series_archived", dry_run=dry_run)
         return rc
     print(f"  [{'计划' if dry_run else '待搬'}] series_dir: {src} -> {target} "
           f"({sm._fmt(size)})")
@@ -224,7 +274,7 @@ def archive(draft_name, archive_root=None, dry_run=False, profile=None, force=Fa
             return 2
         print(f"  [已搬] series_dir: {target}")
         _mark(group, index, base, target, "cleaned" if with_clean else "series_archived",
-              dry_run=False)
+              dry_run=False, src=src)
         for prof in sorted(index):
             _mirror(mirror, index[prof]["draft"], prof, target, target)
     finally:
