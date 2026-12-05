@@ -390,6 +390,63 @@ class Runner:
         return profiles[0] if profiles else ""
 
     @staticmethod
+    def _preset_text(profiles):
+        """只提取业务预设名与透明度，不回显 presets.json 的其他配置。"""
+        path = os.path.join(paths.REPO, "pipeline", "presets.json")
+        try:
+            with open(path, encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError) as e:
+            return f"配置读取失败：{e}"
+        groups = list(profiles or [])
+        if not groups:
+            groups = [cfg.get("default_preset_profile") or ""]
+        parts = []
+        for profile in groups:
+            name = str(profile or "").strip()
+            if name.lower().startswith("presets_"):
+                name = name[len("presets_"):]
+            key = f"presets_{name}" if name else "presets"
+            items = None
+            for k, value in cfg.items():
+                if isinstance(k, str) and k.lower() == key.lower():
+                    items = value
+                    break
+            if items is None:
+                if not name and not groups[0]:
+                    return "自动发现 pipeline_*（建稿时解析）"
+                parts.append(f"{key}=<未配置>")
+                continue
+            presets = []
+            for item in items if isinstance(items, list) else []:
+                if not isinstance(item, dict) or not item.get("name"):
+                    continue
+                label = str(item["name"])
+                if item.get("alpha") is not None:
+                    label += f"(alpha={item['alpha']})"
+                presets.append(label)
+            parts.append(f"{key}=" + ("、".join(presets) if presets else "<空组>"))
+        return "；".join(parts)
+
+    @staticmethod
+    def _execution_plan_lines(params):
+        """确认弹窗、dry-run 与运行日志共用的最终参数摘要。"""
+        cut = params.get("cut")
+        lines = [f"裁剪：{f'裁掉开头 {float(cut):g} 秒' if cut is not None else '不裁剪（0）'}",
+                 f"预设：{Runner._preset_text(params.get('profiles'))}"]
+        if params.get("mode") != "ui":
+            return lines
+        vocal = {"none": "不处理", "vocal": "仅保留人声", "background": "仅保留背景声"}
+        normalize = ("开启 HEVC → H.264" if params.get("normalize")
+                     else "关闭（原视频直入，画布 1080×1920）")
+        lines.append(f"视频处理：转码={normalize}；人声={vocal.get(params.get('vocal_mode'), '不处理')}；"
+                     f"英文字幕位置对齐={'开启' if params.get('subtitle_align', True) else '关闭'}")
+        lines.append(f"导出：{'开启' if params.get('export', True) else '关闭'}；"
+                     f"分辨率={params.get('export_resolution') or '跟随草稿'}；"
+                     f"目录={params.get('export_dir') or 'presets.json 默认'}")
+        return lines
+
+    @staticmethod
     def _normalize_v2(payload):
         contract = batch_contract.validate_v2_request(payload)
         mode = contract["mode"]
@@ -489,6 +546,7 @@ class Runner:
                                 else "auto", "cover_fallback": v["cover_fallback"]}
                                for v in versions],
             }
+            job["preview"]["plan_lines"] = Runner._execution_plan_lines(params)
         return contract
 
     @staticmethod
@@ -944,6 +1002,9 @@ class Runner:
         # 这样 Console 进程被重启/杀死时，子进程不会因管道断裂而退出。
         log = open(run["log_path"], "a", encoding="utf-8", errors="replace")
         log.write(f"# {time.strftime('%Y-%m-%d %H:%M:%S')} {run['cmd']}\n")
+        log.write("# 最终执行参数：\n")
+        for line in self._execution_plan_lines(params):
+            log.write(f"#   {line}\n")
         log.flush()
         header_end = log.tell()
         try:

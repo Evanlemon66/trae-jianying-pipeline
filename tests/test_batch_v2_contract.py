@@ -121,12 +121,21 @@ def test_batch_v2_valid_normalizes_and_materializes():
 
 def test_ui_v2_valid_normalizes_and_materializes():
     payload = _valid_ui_payload()
+    payload["jobs"][0]["cut"] = 12.5
     contract = batch_contract.validate_v2_request(payload)
     assert contract["mode"] == "ui"
     assert contract["jobs"][0]["ui"]["vocal_mode"] == "vocal"
     params = runner.Runner.normalize(payload)
     assert params["jobs"][0]["params"]["vocal_mode"] == "vocal"
     assert "--no-watch" in params["jobs"][0]["preview"]["cmd"]
+    lines = params["jobs"][0]["preview"]["plan_lines"]
+    assert lines[0] == "裁剪：裁掉开头 12.5 秒"
+    assert lines[1].startswith("预设：")
+    assert "转码=开启 HEVC → H.264" in lines[2]
+    assert "人声=仅保留人声" in lines[2]
+    assert "英文字幕位置对齐=开启" in lines[2]
+    assert "分辨率=1080P" in lines[3]
+    assert params["jobs"][1]["preview"]["plan_lines"][0] == "裁剪：不裁剪（0）"
 
 
 # ── B. v1 兼容 ────────────────────────────────────────────────────
