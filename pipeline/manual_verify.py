@@ -112,12 +112,21 @@ def check_one(draft_name, data, *, drafts_root, owners):
             ed = v.get("export_dir") or ""
             label = f"versions.{prof}"
             if state == "series_archived":
-                # 纯归档：只迁了剧集目录，成品/草稿/中间产物按设计保留在本地。
-                # 成品仍在不是残留（不计 rc），只提示尚未收尾。
-                if ef and mg.exists(ef):
+                # 纯归档允许本地成品继续保留，但不豁免存在性与导出完成度校验。
+                if not ef and not ed:
+                    residuals.append((label, "-", "state=series_archived 但没有任何成品路径"))
+                    continue
+                if ef and not mg.exists(ef):
+                    residuals.append((label, ef, "state=series_archived 但成品不存在"))
+                    continue
+                if ef:
                     notes.append((label, ef,
                                   f"{prof} 纯归档（剧集目录已入池）：本地成品仍在，"
                                   f"待「归档并清理」收尾"))
+                miss = _three_piece(draft_name, ef, ed)
+                if miss:
+                    residuals.append((label, ef or ed,
+                                      "成品不完整（导出未成功）：" + "；".join(miss)))
                 continue
             if state == "archived":
                 target = v.get("archived_to") or ed

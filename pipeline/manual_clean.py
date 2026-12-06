@@ -176,8 +176,11 @@ def _index(manifests, group, base):
                 ent["draft_dir"] = cand
         if not ent.get("workdir") and ef:
             parent = os.path.dirname(os.path.abspath(ef))
-            if (_isfile(os.path.join(parent, "_state.json"))
-                    or _isfile(os.path.join(parent, "cleanup_manifest.json"))):
+            product_dir = ent.get("export_dir") or ""
+            is_product_dir = product_dir and _real(parent) == _real(product_dir)
+            if (not is_product_dir
+                    and (_isfile(os.path.join(parent, "_state.json"))
+                         or _isfile(os.path.join(parent, "cleanup_manifest.json")))):
                 ent["workdir"] = parent
     return idx
 
@@ -347,7 +350,7 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
         items.append(item)
 
     drafts_root = _drafts_root()
-    owners = _referenced_owners(drafts_root) if not profile else {}
+    owners = _referenced_owners(drafts_root)
     allow_drafts = bool(include_drafts and not profile
                         and (not intermediates_only or archive_clean))
 
@@ -385,11 +388,18 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
                     continue
                 seen_shared.add(_real(p))
                 if _exists(p):
-                    shared.append((kind, p))
+                    shared.append((kind, p, None, ""))
+    # 历史批次 workdir 也进入同一个引用扫描/保留流程，不能绕过引用者检查另删。
+    for t in _workdir_residue(index, group, manifests, profile):
+        p = t[3]
+        if _real(p) in seen_shared or not _exists(p):
+            continue
+        seen_shared.add(_real(p))
+        shared.append(("workdir", p, t[5], t[4]))
     refs_by_path = {}
     eligible_refs = set()
     if owners is not None:
-        for kind, p in shared:
+        for kind, p, _version, _residue_reason in shared:
             if _protected(p, source_dir):
                 continue
             refs = _referencing_drafts(p, owners)
@@ -455,10 +465,13 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
             "添加引用者必须与“连同剪映草稿删除”一起使用")
         errors.append("extra_drafts")
 
-    for kind, p in shared:
+    for kind, p, version, residue_reason in shared:
         why = _protected(p, source_dir)
         if why:
             add("protected", kind, kind, p, why)
+            continue
+        if kind == "workdir" and intermediates_only and _has_mp4(p):
+            add("keep", kind, kind, p, "含 MP4，只清中间产物时禁止整目录删除")
             continue
         if owners is None:
             add("keep", kind, kind, p, "无法确认草稿引用关系，保守保留")
@@ -491,7 +504,7 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
                 "待删除——需在草稿删除成功后执行: " + "、".join(refs),
                 depends_on=depends, draft_dependencies=refs)
             continue
-        add("delete", kind, kind, p)
+        add("delete", kind, kind, p, residue_reason, version)
 
     # 成品缺件清单：只把「导出没成功」（缺 mp4 / progress 未完成）的版本列为失败
     # 任务残留，封面缺件不再算冲突。audits 已预跑，这里复用，不重复扫盘。
@@ -590,19 +603,19 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
                 add("keep", "draft_dir", "draft_dir", dd, keep_reason, prof)
                 seen_keep.add(_real(dd))
 
-    # 跨批次遗留工作目录：清单只记了某一批（失败批次更无成品记录），靠每个
-    # 目录 _state.json 里的 draft_name 认领；已进计划的路径不重复添加。
-    planned_wd = {_real(it["path"]) for it in items if it.get("path")}
-    for t in _workdir_residue(index, group, manifests, profile):
-        cand = t[3]
-        if _real(cand) in planned_wd:
+    # 所有来源汇总后统一执行归档硬保护，避免 orphan 残留发现把已跳过项重新加入。
+    archived_profiles = {prof for prof, ent in index.items()
+                         if ent.get("state") == "archived"}
+    for it in items:
+        if it.get("action") != "delete" or not it.get("path"):
             continue
-        if intermediates_only and _has_mp4(cand):
-            add("keep", "workdir", "workdir", cand,
-                "含成品，只清中间产物时保留", t[5])
-            continue
-        add(*t)
-
+        in_pool = _in_archive(it["path"])
+        archived_product = (it.get("kind") in ("export_bundle", "export_file")
+                            and it.get("version") in archived_profiles)
+        if in_pool or archived_product:
+            it["action"] = "protected"
+            it["reason"] = ("归档池内路径受保护，禁止清理" if in_pool
+                            else "已归档版本的成品路径受保护")
     return items, conflicts, errors
 
 
@@ -772,6 +785,11 @@ def run(draft_name, dry_run=False, include_drafts=False, require_receipts=False,
                 print(f"  [跳过] {label}: {p}（已随上级目录删除）")
                 if it.get("kind") == "draft_dir":
                     deleted_drafts.add(_real(p))
+                continue
+            # 执行前最后防线：计划生成后新出现的 MP4 同样受保护，不能整目录 rmtree。
+            if (intermediates_only and it.get("kind") == "workdir"
+                    and os.path.isdir(p) and _has_mp4(p)):
+                print(f"  [保留] {label}: {p}（含 MP4，只清中间产物时禁止整目录删除）")
                 continue
             if label == "progress_side":
                 print(f"  [心跳] {p}（残留，随成品目录一并清理）")

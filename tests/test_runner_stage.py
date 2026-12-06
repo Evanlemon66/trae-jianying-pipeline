@@ -451,6 +451,44 @@ def test_history_clean_old_run_does_not_guess_draft_ownership(tmp_path, monkeypa
     assert out["notes"] and "未按草稿名" in out["notes"][0]
 
 
+def test_history_clean_fallback_does_not_claim_unregistered_clone(tmp_path, monkeypatch):
+    fx = _history_cleanup_fixture(tmp_path, monkeypatch, ledger=False)
+    (fx.work / "cleanup_manifest.json").write_text(json.dumps({
+        "version": 2, "run_id": fx.rid, "draft_names": ["demo"], "items": []
+    }), encoding="utf-8")
+    clone = fx.projects / "demo_b"
+    clone.mkdir()
+    (clone / "draft_content.json").write_text(
+        json.dumps({"materials": {}}), encoding="utf-8")
+
+    out = runner.Runner.clean_run(fx.rid, include_drafts=True)
+
+    assert not fx.draft.exists()  # draft_names 明确登记的基础版可以回退认领
+    assert clone.exists()         # 只有同前缀，没有当前 run 的明确归属
+    assert any(b["path"] == str(clone) and "归属" in b["reason"]
+               for b in out["blocked"])
+    assert "demo_b" in out["residual_drafts"]
+
+
+def test_history_clean_merges_registered_clone_fallback_with_ledger_base(
+        tmp_path, monkeypatch):
+    fx = _history_cleanup_fixture(tmp_path, monkeypatch)
+    clone = fx.projects / "demo_b"
+    clone.mkdir()
+    (clone / "draft_content.json").write_text(
+        json.dumps({"materials": {}}), encoding="utf-8")
+    ledger = manifest.load(str(fx.work))
+    ledger["draft_names"].append("demo_b")  # 有名称归属，没有 scope=draft 条目
+    (fx.work / "cleanup_manifest.json").write_text(
+        json.dumps(ledger), encoding="utf-8")
+
+    out = runner.Runner.clean_run(fx.rid, include_drafts=True)
+
+    assert not fx.draft.exists() and not clone.exists()
+    assert out["blocked"] == [] and out["failed"] == []
+    assert out["residual"] == 0 and out["residual_drafts"] == []
+
+
 def test_archive_plan_token_preserves_include_drafts_option(monkeypatch, tmp_path):
     import app as console_app
 
@@ -708,6 +746,28 @@ def test_batch_plan_aggregates_per_draft(monkeypatch, tmp_path):
     assert len(res["per_draft"]) == 2
     assert [pd["draft"] for pd in res["per_draft"]] == ["d1", "d2"]
     assert "totals" in res and "actionable" in res
+
+
+def test_batch_plan_ignores_stale_primary_when_drafts_nonempty(monkeypatch, tmp_path):
+    import app as console_app
+    calls = []
+
+    def fake_cli(args, timeout=900):
+        calls.append(args)
+        return 0, "[计划] export_file: C:\\safe\\x.mp4 (1KB)", ["stream_manifest.py"] + args
+
+    monkeypatch.setattr(console_app, "_run_manifest_cli", fake_cli)
+    monkeypatch.setattr(console_app, "PLANS", {})
+    monkeypatch.setattr(console_app, "AUDIT_FILE", str(tmp_path / "audit.jsonl"))
+    handler = object.__new__(console_app.Handler)
+    handler._json = lambda payload: payload
+
+    res = handler._handle_plan({
+        "action": "archive", "draft": "已取消的A", "drafts": ["保留的B"]})
+
+    assert res["draft"] == "保留的B" and res["drafts"] == ["保留的B"]
+    assert len(calls) == 1
+    assert calls[0][calls[0].index("--job") + 1] == "保留的B"
 
 
 def test_batch_execute_aggregates_results(monkeypatch, tmp_path):

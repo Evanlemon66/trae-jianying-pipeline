@@ -2506,7 +2506,7 @@ class Runner:
                 if not entry.startswith(prefix):
                     continue
                 suffix = entry[len(prefix):]
-                if not re.fullmatch(r"[A-Za-z0-9]{1,8}", suffix or ""):
+                if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]{0,7}", suffix or ""):
                     continue
                 if os.path.isdir(os.path.join(projects_root, entry)):
                     out.append(entry)
@@ -2539,24 +2539,32 @@ class Runner:
         projects_root = os.path.abspath(known.get("projects") or "") if known.get("projects") else ""
         raw_drafts = [a for a in discovered
                       if a.scope == "draft" and os.path.exists(a.path)] if include_drafts else []
-        if include_drafts and not raw_drafts:
-            # 旧版 UI 账本只写了 draft_names、没登记 scope=draft 条目，导致「连草稿清理」
-            # 什么都删不掉。这里按账本里该任务自己记下的草稿名补候选，仍然要过后续
-            # owner / 草稿名一致性 / 草稿根直接子目录 / 其他 run 引用 四道校验。
+        if include_drafts:
+            # 旧版 UI 账本只写了 draft_names、没登记 scope=draft 条目。即使已有部分
+            # 草稿条目，也要补齐其余明确登记版本；按 realpath 去重并保留原账本归属。
+            seen_draft_paths = {os.path.normcase(os.path.realpath(a.path)) for a in raw_drafts}
             try:
                 names = _cleanup_manifest.load(work_path).get("draft_names") or []
             except Exception:
                 names = []
+            registered = set(names)
             for nm in names:
                 for cand in Runner._draft_version_dirs(projects_root, nm):
                     dp = os.path.join(projects_root, cand)
                     if os.path.basename(os.path.abspath(dp)) != cand:
                         continue
+                    key = os.path.normcase(os.path.realpath(dp))
+                    if key in seen_draft_paths:
+                        continue
+                    # draft_names 明确登记的名称才有当前 run 归属；同前缀克隆只进入
+                    # 候选/残留复查，不能仅凭命名合成为当前 run 所有。
+                    owned = cand in registered
                     raw_drafts.append(_cleanup_engine.Artifact(
                         os.path.abspath(dp), "draft",
-                        reason="manifest draft_names", source="ledger",
-                        run_id=run_id, draft=cand,
-                        owner={"kind": "draft", "ref": run_id}))
+                        reason="manifest draft_names" if owned else "unregistered clone",
+                        source="ledger", run_id=run_id, draft=cand,
+                        owner={"kind": "draft", "ref": run_id} if owned else {}))
+                    seen_draft_paths.add(key)
         if os.path.isfile(log_path) and paths.within(log_path, paths.LOG_DIR):
             arts.append(_cleanup_engine.Artifact(
                 os.path.abspath(log_path), "log",

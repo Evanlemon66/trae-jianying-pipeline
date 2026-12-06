@@ -100,9 +100,9 @@ def _recover_source_dir(group, index, manifests):
 def _mark(group, index, base, target, state, dry_run, src=""):
     """迁移后回写同组清单：source_dir 指向归档池新路径，版本状态按动作记录。
 
-    series_archived = 纯归档（只入池，产物未清理）；cleaned = 归档并清理
-    （成品已删）。两者都不能写成 archived——verify 对 archived 会要求归档池里
-    有成品三件套，而成品从来不进池。
+    series_archived = 纯归档（只入池，产物未清理）；cleaned = 本地成品已清掉。
+    归档并清理若保留归档池内的历史成品，该版本仍记 archived；本地删除失败的
+    版本保留原状态，不能被整部剧的成功收尾覆盖成 cleaned。
 
     jycache_dir 若原本位于剧集目录内，会随目录一起搬到池内，这里同步改写到新
     位置（纯归档时它仍然存在）；实际已不存在（如归档并清理把它删了）则移除该
@@ -141,7 +141,21 @@ def _mark(group, index, base, target, state, dry_run, src=""):
                 continue
             ver = vers.setdefault(prof, {})
             ver.setdefault("draft", ent["draft"])
-            ver["state"] = state
+            if ent.get("export_file"):
+                ver.setdefault("export_file", ent["export_file"])
+            if ent.get("export_dir"):
+                ver.setdefault("export_dir", ent["export_dir"])
+            ver_state = state
+            if state == "cleaned":
+                ef = ent.get("export_file") or ""
+                ed = ent.get("export_dir") or ""
+                if ent.get("state") == "archived" or mc._in_archive(ef) or mc._in_archive(ed):
+                    ver_state = "archived"
+                elif (ef and mg.exists(ef)) or (ed and mg.exists(ed)):
+                    previous = ent.get("state") or ""
+                    ver_state = (previous if previous not in ("", "cleaned")
+                                 else "series_archived")
+            ver["state"] = ver_state
         data["stage"] = "archived"
         try:
             with open(mp, "w", encoding="utf-8") as f:

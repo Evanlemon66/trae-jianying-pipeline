@@ -524,8 +524,9 @@ def test_child_clean_rejects_active_or_unknown_job(console, tmp_path, monkeypatc
 
 
 def test_draft_version_dirs_enumerates_clones_and_excludes_manual_dirs(tmp_path):
-    """按命名约定枚举「基础版 + 克隆版」，排除中文备份目录和非目录项。"""
-    for name in ("base", "base_b", "base_c", "base_备份", "base_2024备份", "other"):
+    """按命名约定枚举「基础版 + 克隆版」，排除中文备份、纯数字/年份和文件。"""
+    for name in ("base", "base_b", "base_c", "base_备份", "base_2024备份",
+                 "base_2024", "base_123", "other"):
         (tmp_path / name).mkdir()
     (tmp_path / "base_file.txt").write_text("x", encoding="utf-8")
     got = runner.Runner._draft_version_dirs(str(tmp_path), "base")

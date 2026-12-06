@@ -81,6 +81,12 @@ def _load_json(path: str) -> dict:
 def _text_of(material: dict) -> str:
     c = material.get("content")
     if isinstance(c, str):
+        try:
+            decoded = json.loads(c)
+        except (TypeError, ValueError):
+            return c
+        if isinstance(decoded, (dict, list)):
+            return _text_of({"content": decoded})
         return c
     if isinstance(c, dict):
         return c.get("text") or ""
