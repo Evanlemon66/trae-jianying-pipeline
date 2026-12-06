@@ -23,6 +23,12 @@ import uuid
 import batch_contract
 import paths
 import status
+
+_LIB_DIR = os.path.join(paths.REPO, "lib")
+if _LIB_DIR not in sys.path:
+    sys.path.insert(0, _LIB_DIR)
+import job_manifest as jm
+
 from cleanup import engine as _cleanup_engine
 from cleanup import manifest as _cleanup_manifest
 from cleanup import ui_source as _cleanup_ui_source
@@ -429,18 +435,70 @@ class Runner:
         return "；".join(parts)
 
     @staticmethod
+    def _auto_series_cover(series, profile):
+        key = str(profile or "").strip().lower()
+        if key.startswith("presets_"):
+            key = key[len("presets_"):]
+        if key and key not in ("a", "base"):
+            found = jm.resolve_profile_cover(os.path.join(series, "cover_job"), profile)
+            if found:
+                return found
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            found = os.path.join(series, "cover_job", "04_covers", f"cover_04_vertical{ext}")
+            if os.path.isfile(found):
+                return found
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            found = os.path.join(series, f"封面{ext}")
+            if os.path.isfile(found):
+                return found
+        return None
+
+    @staticmethod
+    def _cover_plan(series, versions):
+        plan = []
+        for index, version in enumerate(versions):
+            profile = version["profile"]
+            explicit = version["cover_image"]
+            if explicit:
+                detail = explicit
+            elif index == 0:
+                detail = Runner._auto_series_cover(series, profile) or "自动封面：首集视频抽帧"
+            else:
+                found = jm.resolve_profile_cover(os.path.join(series, "cover_job"), profile)
+                if found:
+                    detail = found
+                elif version["cover_fallback"] == "source":
+                    detail = "组封面缺失：复用源草稿封面"
+                else:
+                    detail = "组封面缺失：源草稿主轨视频抽帧，失败则中止"
+            plan.append({"profile": profile, "source": "explicit" if explicit else "auto",
+                         "cover_fallback": version["cover_fallback"], "detail": detail})
+        return plan
+
+    @staticmethod
     def _execution_plan_lines(params):
         """确认弹窗、dry-run 与运行日志共用的最终参数摘要。"""
         cut = params.get("cut")
         lines = [f"裁剪：{f'裁掉开头 {float(cut):g} 秒' if cut is not None else '不裁剪（0）'}",
                  f"预设：{Runner._preset_text(params.get('profiles'))}"]
+        cover_plan = params.get("cover_plan") or []
+        if len(cover_plan) == 1:
+            cover_line = f"封面：{cover_plan[0]['detail']}"
+        elif cover_plan:
+            cover_line = "封面：" + "；".join(
+                f"{c['profile'] or '默认'}={c['detail']}" for c in cover_plan)
+        else:
+            cover_line = ""
         if params.get("mode") != "ui":
+            if cover_line:
+                lines.append(cover_line)
             return lines
         vocal = {"none": "不处理", "vocal": "仅保留人声", "background": "仅保留背景声"}
-        normalize = ("开启 HEVC → H.264" if params.get("normalize")
-                     else "关闭（原视频直入，画布 1080×1920）")
+        normalize = "开启 HEVC → H.264" if params.get("normalize") else "关闭"
         lines.append(f"视频处理：转码={normalize}；人声={vocal.get(params.get('vocal_mode'), '不处理')}；"
                      f"英文字幕位置对齐={'开启' if params.get('subtitle_align', True) else '关闭'}")
+        if cover_line:
+            lines.append(cover_line)
         lines.append(f"导出：{'开启' if params.get('export', True) else '关闭'}；"
                      f"分辨率={params.get('export_resolution') or '跟随草稿'}；"
                      f"目录={params.get('export_dir') or 'presets.json 默认'}")
@@ -536,15 +594,14 @@ class Runner:
                 "cover_any_image": False,
                 "v2": True,
             }
+            params["cover_plan"] = Runner._cover_plan(series, versions)
             cmd, draft = Runner.build_command(params)
             job["params"] = params
             job["preview"] = {
                 "cmd": subprocess.list2cmdline(cmd), "draft_name": draft or None,
                 "episode_count": len(episodes), "version_count": len(versions),
                 "export_count": len(versions) if params["export"] else 0,
-                "cover_plan": [{"profile": v["profile"], "source": "explicit" if v["cover_image"]
-                                else "auto", "cover_fallback": v["cover_fallback"]}
-                               for v in versions],
+                "cover_plan": params["cover_plan"],
             }
             job["preview"]["plan_lines"] = Runner._execution_plan_lines(params)
         return contract

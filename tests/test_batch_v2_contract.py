@@ -134,8 +134,21 @@ def test_ui_v2_valid_normalizes_and_materializes():
     assert "转码=开启 HEVC → H.264" in lines[2]
     assert "人声=仅保留人声" in lines[2]
     assert "英文字幕位置对齐=开启" in lines[2]
-    assert "分辨率=1080P" in lines[3]
+    assert lines[3].startswith("封面：")
+    assert "分辨率=1080P" in lines[4]
     assert params["jobs"][1]["preview"]["plan_lines"][0] == "裁剪：不裁剪（0）"
+
+
+def test_cover_plan_reports_real_file_and_frame_fallback(tmp_path):
+    cover = tmp_path / "cover_job" / "04_covers" / "cover_04_vertical.png"
+    cover.parent.mkdir(parents=True)
+    cover.write_bytes(b"png")
+    versions = [{"profile": "a", "cover_image": "", "cover_fallback": "abort"}]
+    plan = runner.Runner._cover_plan(str(tmp_path), versions)
+    assert plan[0]["detail"] == str(cover)
+    cover.unlink()
+    plan = runner.Runner._cover_plan(str(tmp_path), versions)
+    assert plan[0]["detail"] == "自动封面：首集视频抽帧"
 
 
 # ── B. v1 兼容 ────────────────────────────────────────────────────

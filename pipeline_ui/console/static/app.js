@@ -1243,9 +1243,10 @@
                 "总剧数：" + jobs.length,
                 "选集 / 版本：" + jobs.map((j) => `${j.sequence}=${j.episode_count}集/${j.version_count}版`).join("，"),
                 "实际导出份数：" + totalExports,
-                ...jobs.flatMap((j) => (j.plan_lines || []).map((line) => `${j.sequence}. ${line}`)),
-                "封面注意：" + (jobs.some((j) => (j.cover_plan || []).some((c) => c.source === "auto" && c.cover_fallback === "source"))
-                  ? "部分自动封面缺少预设组图时允许复用源草稿封面" : "无 source 回退；自动封面抽不到会失败")
+                ...jobs.map((j) => {
+                  const name = (j.series_dir || "").split(/[\\/]/).filter(Boolean).pop();
+                  return `${j.sequence}. ${name}\n${(j.plan_lines || []).join("\n")}`;
+                })
               ],
               confirmText: "开始批次"
             });
