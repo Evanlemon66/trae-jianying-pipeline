@@ -640,11 +640,11 @@ class Handler(BaseHTTPRequestHandler):
         action = (body.get("action") or "").strip()
         if action not in _PLAN_ACTIONS:
             raise ValueError("action 只能是 archive、clean 或 archive_clean")
-        # 兼容单草稿（draft）与批量（drafts）；去重保序
+        # 兼容单草稿（draft）；非空 drafts 是批量范围的唯一事实源，不能与旧主项求并集。
         drafts = [str(x).strip() for x in (body.get("drafts") or []) if str(x).strip()]
         draft = (body.get("draft") or "").strip()
-        if draft and draft not in drafts:
-            drafts.append(draft)
+        if not drafts and draft:
+            drafts = [draft]
         seen = set()
         drafts = [d for d in drafts if not (d in seen or seen.add(d))]
         if not drafts:

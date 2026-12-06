@@ -60,6 +60,11 @@ def check(name, cond):
         _failed.append(name)
 
 
+check("JSON content 中的短英文 OK 可识别",
+      ui_subtitle_layout._text_of({"content": '{"text":"OK"}'}) == "OK")
+check("非 JSON 普通字幕文本保持原样",
+      ui_subtitle_layout._text_of({"content": "Hello"}) == "Hello")
+
 # 场景1：草稿在编辑页打开（page='edit'）——必须先回首页关草稿再对齐
 _patch_all("edit")
 res = ui_pipeline.step_finalize(workdir=".")

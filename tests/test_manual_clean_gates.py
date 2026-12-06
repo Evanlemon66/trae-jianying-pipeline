@@ -950,6 +950,140 @@ rc_v6b, out_v6b = capture(lambda: mv.verify("剧D"))
 check("V6b 成品删除后对账恢复 0 残留（剧集目录在池内不算缺失）",
       rc_v6b == 0 and "[残留]" not in out_v6b, (rc_v6b, out_v6b))
 
+# 旧 UI 清单只有 export_file：同目录 _state.json 不能把含 MP4 的目录变成可整体
+# 删除的 workdir。覆盖扁平成品与标准成品包两种布局，均只清中间产物。
+print("\n== 回归：旧 UI 清单 + MP4 的 workdir 最终防线 ==")
+_old_root = os.path.join(TMP, "case_old_ui_product_guard")
+_old_export = os.path.join(_old_root, "flat")
+os.makedirs(_old_export)
+_old_mp4 = os.path.join(_old_export, "剧Old.mp4")
+with open(_old_mp4, "wb") as f:
+    f.write(b"video")
+with open(os.path.join(_old_export, "_state.json"), "w", encoding="utf-8") as f:
+    json.dump({"draft_name": "剧Old"}, f)
+sm.MANIFEST_DIR = os.path.join(_old_root, "manifests")
+os.makedirs(sm.MANIFEST_DIR)
+sm.record("剧Old", export_file=_old_mp4)
+rc_old, out_old = capture(lambda: mc.run("剧Old", intermediates_only=True))
+check("R1 旧扁平清单仅清中间产物：含 MP4 的推断 workdir 保留",
+      rc_old == 0 and os.path.isfile(_old_mp4) and "禁止整目录删除" in out_old,
+      (rc_old, out_old))
+
+_old_bundle = os.path.join(_old_root, "bundle", "剧OldBundle")
+make_bundle(_old_bundle, "剧OldBundle")
+with open(os.path.join(_old_bundle, "_state.json"), "w", encoding="utf-8") as f:
+    json.dump({"draft_name": "剧OldBundle"}, f)
+_old_bundle_mp4 = os.path.join(_old_bundle, "剧OldBundle.mp4")
+sm.record("剧OldBundle", export_file=_old_bundle_mp4)
+_old_manifests = sm._all_manifests()
+_old_index = mc._index(_old_manifests, ["剧OldBundle"], "剧OldBundle")
+rc_old_bundle, out_old_bundle = capture(
+    lambda: mc.run("剧OldBundle", intermediates_only=True))
+check("R2 成品包目录不回填为 workdir，MP4 不被 rmtree",
+      not _old_index["a"].get("workdir") and rc_old_bundle == 0
+      and os.path.isfile(_old_bundle_mp4), (rc_old_bundle, out_old_bundle))
+
+# orphan 残留发现不能把归档池里的空壳重新加回删除计划。
+_pool_case = os.path.join(ARCH, "剧PoolResidue")
+os.makedirs(_pool_case)
+_pool_missing = os.path.join(_pool_case, "剧PoolResidue.mp4")
+sm.MANIFEST_DIR = os.path.join(TMP, "case_pool_residue", "manifests")
+os.makedirs(sm.MANIFEST_DIR)
+sm.record("剧PoolResidue", export_file=_pool_missing)
+rc_pool, out_pool = capture(lambda: mc.run("剧PoolResidue"))
+check("R3 MP4 缺失后，orphan 发现仍不得删除归档池成品目录",
+      rc_pool == 0 and os.path.isdir(_pool_case) and "归档池内路径受保护" in out_pool,
+      (rc_pool, out_pool))
+
+# 历史批次 workdir 与清单 workdir 使用同一引用扫描：仍被保留草稿引用时不得删。
+_hist_root = os.path.join(TMP, "case_history_refs", "workdirs")
+_hist_wd = os.path.join(_hist_root, "batch", "jobs", "job")
+os.makedirs(_hist_wd)
+_hist_media = os.path.join(_hist_wd, "vocals.wav")
+with open(_hist_media, "wb") as f:
+    f.write(b"audio")
+with open(os.path.join(_hist_wd, "_state.json"), "w", encoding="utf-8") as f:
+    json.dump({"draft_name": "剧HistoryRef"}, f)
+_hist_draft = os.path.join(DRAFTS, "剧HistoryRef")
+os.makedirs(_hist_draft)
+with open(os.path.join(_hist_draft, "draft_content.json"), "w", encoding="utf-8") as f:
+    json.dump({"materials": {"audios": [{"path": _hist_media}]}}, f)
+sm.MANIFEST_DIR = os.path.join(TMP, "case_history_refs", "manifests")
+os.makedirs(sm.MANIFEST_DIR)
+sm.record("剧HistoryRef", draft_dir=_hist_draft)
+_orig_console_root = mc._console_workdir_root
+mc._console_workdir_root = lambda: _hist_root
+try:
+    rc_hist, out_hist = capture(lambda: mc.run("剧HistoryRef"))
+finally:
+    mc._console_workdir_root = _orig_console_root
+check("R4 历史 workdir 仍被保留草稿引用时保留并列出引用者",
+      rc_hist == 0 and os.path.isfile(_hist_media)
+      and "仍被草稿引用: 剧HistoryRef" in out_hist, (rc_hist, out_hist))
+
+# 同剧混合版本：实际清掉的本地版=cleaned；池内版=archived；仍在盘上的失败
+# 删除版保留 exported，且 verify 能把三种状态一致对账。
+_mix_root = os.path.join(TMP, "case_mixed_mark")
+_mix_target = os.path.join(_mix_root, "archived_series", "剧Mix")
+os.makedirs(_mix_target)
+_mix_a_dir = os.path.join(_mix_root, "deleted", "剧Mix")
+make_bundle(_mix_a_dir, "剧Mix")
+_mix_a_ef = os.path.join(_mix_a_dir, "剧Mix.mp4")
+shutil.rmtree(_mix_a_dir)
+_mix_b_dir = os.path.join(ARCH, "剧Mix_b")
+make_bundle(_mix_b_dir, "剧Mix_b")
+_mix_b_ef = os.path.join(_mix_b_dir, "剧Mix_b.mp4")
+_mix_c_dir = os.path.join(EXPORT, "剧Mix_c")
+make_bundle(_mix_c_dir, "剧Mix_c")
+_mix_c_ef = os.path.join(_mix_c_dir, "剧Mix_c.mp4")
+sm.MANIFEST_DIR = os.path.join(_mix_root, "manifests")
+os.makedirs(sm.MANIFEST_DIR)
+sm.record("剧Mix", source_dir=_mix_target)
+_mix_index = {
+    "a": {"draft": "剧Mix", "export_file": _mix_a_ef,
+          "export_dir": _mix_a_dir, "state": "exported"},
+    "b": {"draft": "剧Mix_b", "export_file": _mix_b_ef,
+          "export_dir": _mix_b_dir, "state": "archived"},
+    "c": {"draft": "剧Mix_c", "export_file": _mix_c_ef,
+          "export_dir": _mix_c_dir, "state": "exported"},
+}
+ma._mark(["剧Mix"], _mix_index, "剧Mix", _mix_target, "cleaned", False)
+with open(sm._manifest_path("剧Mix"), encoding="utf-8") as f:
+    _mix_data = json.load(f)
+_mix_states = {p: (_mix_data["versions"].get(p) or {}).get("state")
+               for p in ("a", "b", "c")}
+_mix_notes, _mix_residuals = mv.check_one(
+    "剧Mix", _mix_data, drafts_root=DRAFTS, owners={})
+check("R5 归档并清理按版本回写 cleaned/archived/未清理状态",
+      _mix_states == {"a": "cleaned", "b": "archived", "c": "exported"}, _mix_data)
+check("R5b 混合版本台账与 verify 对账一致", not _mix_residuals, _mix_residuals)
+
+# 纯归档只表示剧集目录入池，不能跳过本地 MP4 与 progress.done 检查。
+_series_bad_root = os.path.join(TMP, "case_series_archived_verify")
+os.makedirs(_series_bad_root)
+_series_bad_dir = os.path.join(_series_bad_root, "broken")
+os.makedirs(_series_bad_dir)
+_series_bad_mp4 = os.path.join(_series_bad_dir, "剧SeriesBad.mp4")
+with open(_series_bad_mp4, "wb") as f:
+    f.write(b"video")
+sm.MANIFEST_DIR = os.path.join(_series_bad_root, "manifests")
+os.makedirs(sm.MANIFEST_DIR)
+sm.record("剧SeriesBad", source_dir=_series_bad_root)
+with open(sm._manifest_path("剧SeriesBad"), encoding="utf-8") as f:
+    _series_bad_data = json.load(f)
+_series_bad_data["versions"] = {
+    "a": {"state": "series_archived",
+          "export_file": os.path.join(_series_bad_root, "missing.mp4")},
+    "b": {"state": "series_archived", "export_file": _series_bad_mp4,
+          "export_dir": _series_bad_dir},
+}
+with open(sm._manifest_path("剧SeriesBad"), "w", encoding="utf-8") as f:
+    json.dump(_series_bad_data, f, ensure_ascii=False, indent=2)
+rc_series_bad, out_series_bad = capture(lambda: mv.verify("剧SeriesBad"))
+check("R6 series_archived 缺 MP4 / progress 不再被跳过且 rc 非 0",
+      rc_series_bad != 0 and "state=series_archived 但成品不存在" in out_series_bad
+      and "成品不完整" in out_series_bad, (rc_series_bad, out_series_bad))
+
 bad_open = [p for p in opened
             if "cover_job" in p.replace("/", "\\").split("\\")
             or os.path.basename(p) in mg.WATCHER_NAMES]

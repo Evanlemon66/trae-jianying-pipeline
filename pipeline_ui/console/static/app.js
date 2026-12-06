@@ -1369,10 +1369,12 @@
     const intermediatesOnly = action === "clean" ? scope !== "all" : false;
     const includeDrafts = action === "archive_clean" ? true
       : (action === "clean" ? scope !== "inter" : false);
+    const selectedDrafts = (state.archiveDrafts || []).slice();
+    state.archiveDraft = selectedDrafts[0] || "";
     return {
       action: action,
       draft: state.archiveDraft,
-      drafts: (state.archiveDrafts || []).slice(),
+      drafts: selectedDrafts,
       intermediates_only: intermediatesOnly,
       include_drafts: includeDrafts,
       extra_drafts: (extraDrafts || []).slice()
@@ -1396,6 +1398,7 @@
         state.archiveDrafts = t.checked
           ? (cur.indexOf(nm) < 0 ? cur.concat([nm]) : cur)
           : cur.filter(function (x) { return x !== nm; });
+        state.archiveDraft = state.archiveDrafts[0] || "";
         state.lastPlan = null;
         renderArchive();
         return;
@@ -1435,10 +1438,12 @@
             .call(document.querySelectorAll("[data-arc-draft]"))
             .map(function (el) { return el.dataset.arcDraft; });
           state.archiveDrafts = vis;
+          state.archiveDraft = vis[0] || "";
           state.lastPlan = null;
           renderArchive();
         } else if (id === "arc-sel-none") {
           state.archiveDrafts = [];
+          state.archiveDraft = "";
           state.lastPlan = null;
           renderArchive();
         } else if (id === "btn-plan" || id === "btn-plan-extra") {

@@ -69,6 +69,32 @@ def test_confirmation_and_preview_show_final_execution_plan():
     assert "最终执行参数" in VIEW and "j.plan_lines.join" in VIEW
 
 
+def test_archive_payload_drops_stale_primary_after_cancellation():
+    pw = pytest.importorskip("playwright.sync_api")
+    start = APP.index("  function archivePlanPayload(")
+    end = APP.index("\n  function checkedExtraDrafts", start)
+    fn = APP[start:end]
+    with pw.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"Chromium 不可用：{exc}")
+        page = browser.new_page()
+        out = page.evaluate(f"""() => {{
+          const state = {{archiveDraft: '已取消的A', archiveDrafts: ['保留的B'],
+                          archiveAction: 'archive', archiveScope: 'inter'}};
+          function currentArchiveAction() {{ return state.archiveAction; }}
+          function currentScope() {{ return state.archiveScope; }}
+          {fn}
+          const payload = archivePlanPayload([]);
+          return {{draft: payload.draft, drafts: payload.drafts,
+                   primary: state.archiveDraft}};
+        }}""")
+        assert out == {"draft": "保留的B", "drafts": ["保留的B"],
+                       "primary": "保留的B"}
+        browser.close()
+
+
 def test_single_job_view_hides_batch_only_controls():
     batch = VIEW[VIEW.index("  function batchEditor(state) {"):VIEW.index("  // ── 任务页")]
     assert "const multi = jobs.length > 1;" in batch
