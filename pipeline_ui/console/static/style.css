@@ -1158,7 +1158,7 @@ tr.clickable td:first-child { color: var(--brand); font-weight: 600; }
 .env-modal-dialog.danger { border-color: color-mix(in srgb, var(--danger) 50%, var(--border)); }
 .env-modal-icon.danger { background: var(--danger-soft); color: var(--danger); }
 .dialog-details { margin: 0 0 var(--sp-4); padding-left: 20px; color: var(--text-2); font-size: var(--fs-sm); line-height: 1.7; }
-.dialog-details li { margin: 2px 0; }
+.dialog-details li { margin: 2px 0; white-space: pre-line; }
 body.dialog-open { overflow: hidden; }
 .env-log { max-height: 320px; overflow: auto; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; font-size: var(--fs-sm); line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
 .env-editor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 var(--sp-4); }
