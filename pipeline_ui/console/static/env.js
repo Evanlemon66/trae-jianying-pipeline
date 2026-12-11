@@ -972,7 +972,10 @@
   }
 
   // 浏览本机目录：确认后直接写入对应路径字段（不落盘，仍需「校验并保存」）
+  let pickingDir = false;
   async function pickDir(key) {
+    if (pickingDir) { toast("目录选择框已打开，请先完成或关闭", "warn"); return; }
+    pickingDir = true;
     const input = document.querySelector(`#env-editor [data-path='${key}']`);
     try {
       const r = await API.envPickDir(input ? input.value : "");
@@ -982,6 +985,7 @@
       syncDirty();
       toast("已选择目录: " + r.path, "ok");
     } catch (err) { toast(err.message || String(err), "err"); }
+    finally { pickingDir = false; }
   }
 
   async function mkDepsDir() {

@@ -1468,8 +1468,24 @@ def redetect_jianying():
 DEFAULT_DEPS_ROOT = r"D:\AI_Deps"
 
 
+_PICK_DIR_LOCK = threading.Lock()
+
+
 def pick_directory(initial=""):
-    """弹出本机目录选择框；用户确认返回绝对路径，取消返回空串。"""
+    """弹出本机目录选择框；用户确认返回绝对路径，取消返回空串。
+
+    同一时刻只允许一个对话框：前端重复点击或并发请求会各起一个 Tk 线程，
+    这里用非阻塞锁直接拒绝，避免多个对话框与挂起请求线程累积。
+    """
+    if not _PICK_DIR_LOCK.acquire(blocking=False):
+        raise ValueError("已有目录选择框打开，请先完成或关闭")
+    try:
+        return _pick_directory_locked(initial)
+    finally:
+        _PICK_DIR_LOCK.release()
+
+
+def _pick_directory_locked(initial=""):
     if os.name != "nt":
         raise ValueError("目录选择框仅支持 Windows")
     start = str(initial or "").strip()
@@ -1597,15 +1613,18 @@ def _fixed_drives():
 
 
 def _scan_fixed_drives_for_jianying(required=None, budget_s=5.0, depth=6):
-    """限时兜底扫描固定盘，命中目标版本即停；结果缓存 10 分钟。
+    """限时兜底扫描固定盘，命中目标版本即停；命中缓存 10 分钟，未命中只缓存 60 秒。
 
     目录名含「剪映 / Jianying」的优先遍历，其余按广度优先推进；
     每盘最多 budget_s 秒，超时放弃该盘，不做无限全盘扫描。
+    未命中短缓存：避免新装剪映后长时间读到陈旧的空结果。
     """
     required = required or REQUIRED_JY_VERSION
     cached = _JY_SCAN_CACHE.get(required)
-    if cached and time.time() - cached[0] < 600:
-        return cached[1]
+    if cached:
+        ttl = 600 if cached[1] else 60
+        if time.time() - cached[0] < ttl:
+            return cached[1]
     try:
         import jianying_launch as jl
     except Exception:
