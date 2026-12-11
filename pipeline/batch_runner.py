@@ -927,7 +927,8 @@ subprocess.Popen(
                     close_fds=True,
                 )
                 print(f"  回退启动完成（CREATE_NO_WINDOW）")
-            print(f"  进度文件: {out_mp4}.progress.json")
+            import export_guard as _eg
+            print(f"  进度文件: {_eg.progress_paths(out_mp4)[0]}")
             print(f"  日志: {log_out}")
             _toast("📤 后台导出中", draft_name)
 
@@ -935,35 +936,58 @@ subprocess.Popen(
             wait = args.wait_export or args.verify
             if wait:
                 import time as _time, json as _json
-                pjson = out_mp4 + ".progress.json"
+                # 进度侧写运行中在剧名目录同级、完成后搬到 mp4 旁，两处都要看；
+                # 只拼 out_mp4 + ".progress.json" 会在整个导出期间都读不到文件。
+                pjsons = _eg.progress_paths(out_mp4)
                 deadline = _time.time() + args.export_timeout * 60
                 print(f"\n  ⏳ 等待导出完成（上限 {args.export_timeout}min，每 25s 轮询一次）...")
+                print(f"    进度侧写: {pjsons[0]}（完成后搬到 {pjsons[1]}）")
                 last_pct = -1
+                export_error = None
                 while _time.time() < deadline:
-                    if os.path.exists(pjson):
+                    rec, rec_mtime = None, -1.0
+                    for cand in pjsons:
                         try:
-                            with open(pjson, encoding="utf-8") as f:
-                                rec = _json.load(f)
-                            cur_pct = rec.get("percent", "")
-                            if cur_pct and cur_pct != last_pct:
-                                print(f"    {rec.get('updated_at','')}  {cur_pct}  "
-                                      f"{rec.get('exported_mb',0):.0f}MB  已跑 {rec.get('elapsed_s',0)/60:.1f}min")
-                                last_pct = cur_pct
-                            if rec.get("done"):
-                                print(f"    ✅ 导出完成（耗时 {rec.get('elapsed_s',0)/60:.1f}min，"
-                                      f"最终 {rec.get('final_mb',0):.0f}MB）")
-                                # 导出成功：清掉草稿的导出失效标记
-                                pl.clear_export_stale(draft_name)
-                                _record_export_freshness(draft_name, out_mp4)
-                                break
+                            mtime = os.path.getmtime(cand)
+                        except OSError:
+                            continue
+                        if mtime <= rec_mtime:
+                            continue
+                        try:
+                            with open(cand, encoding="utf-8") as f:
+                                data = _json.load(f)
                         except Exception:
-                            pass
+                            continue
+                        rec, rec_mtime = data, mtime
+                    if rec:
+                        cur_pct = rec.get("percent", "")
+                        if cur_pct and cur_pct != last_pct:
+                            print(f"    {rec.get('updated_at','')}  {cur_pct}  "
+                                  f"{rec.get('exported_mb',0):.0f}MB  已跑 {rec.get('elapsed_s',0)/60:.1f}min")
+                            last_pct = cur_pct
+                        if rec.get("done"):
+                            print(f"    ✅ 导出完成（耗时 {rec.get('elapsed_s',0)/60:.1f}min，"
+                                  f"最终 {rec.get('final_mb',0):.0f}MB）")
+                            # 导出成功：清掉草稿的导出失效标记
+                            pl.clear_export_stale(draft_name)
+                            _record_export_freshness(draft_name, out_mp4)
+                            break
+                        # 导出进程重试用尽会写 status=failed 后退出，done 恒为 False；
+                        # 不在这里收口就只能空等到 export_timeout（实测白等 50 分钟）。
+                        if rec.get("status") == "failed":
+                            errs = rec.get("errors") or []
+                            export_error = errs[-1] if errs else "导出失败（progress 侧写 status=failed）"
+                            print(f"    ❌ 导出失败：{export_error}")
+                            _toast("❌ 导出失败", draft_name)
+                            break
                     _time.sleep(25)
                 else:
                     print(f"    ⚠️ 导出超时（>{args.export_timeout}min），不阻塞继续")
                     _toast("📤 导出超时", draft_name)
 
-                if args.verify:
+                if export_error:
+                    print(f"\n  ⏭️ 导出未成功，跳过自动验证")
+                if args.verify and not export_error:
                     print(f"\n  🔍 自动验证帧级漂移 + 字幕帧位...")
                     verify_script = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                                                   "verify_export.py")
