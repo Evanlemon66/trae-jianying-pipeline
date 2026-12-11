@@ -490,6 +490,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(envinit.read_presets())
             if path == "/api/env/jianying":
                 return self._json(envinit.redetect_jianying())
+            if path == "/api/env/presets/detect":
+                qs = parse_qs(urlparse(self.path).query)
+                return self._json(envinit.detect_presets((qs.get("root") or [""])[0]))
             if path == "/api/console/autostart":
                 return self._json(envinit.autostart_status())
             if path.startswith("/api/"):
@@ -578,10 +581,16 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/execute":
                 return self._handle_execute(body)
             # ── 环境初始化：白名单动作（二次确认由前端负责）──
+            if path == "/api/env/presets/fill":
+                return self._json(envinit.fill_defaults(body.get("config")))
             if path == "/api/env/presets/validate":
                 return self._json(envinit.validate_presets(body.get("config")))
             if path == "/api/env/presets/save":
                 return self._json(envinit.save_presets(body.get("config")))
+            if path == "/api/env/pick-dir":
+                return self._json(envinit.pick_directory(body.get("initial") or ""))
+            if path == "/api/env/mkdir-deps":
+                return self._json(envinit.ensure_deps_root())
             if path == "/api/env/action":
                 return self._handle_env_action(body)
             if path == "/api/console/autostart":
@@ -783,11 +792,12 @@ class Handler(BaseHTTPRequestHandler):
     # ── 环境初始化动作 ──────────────────────────────────────────────
     def _handle_env_action(self, body):
         action = (body.get("action") or "").strip()
-        if action == "deps.install":
+        if action in ("deps.install", "deps.install.ui"):
             run = RUNNER.snapshot().get("run")
             if run and run.get("status") in ("running", "queued"):
                 return self._err("有剪辑任务在跑，请先停止或等它结束再安装依赖", 409)
-            return self._json(envinit.start_install("full"))
+            return self._json(envinit.start_install(
+                "ui" if action == "deps.install.ui" else "full"))
         if action == "install.stop":
             return self._json(envinit.stop_install())
         if action == "dirs.ensure":

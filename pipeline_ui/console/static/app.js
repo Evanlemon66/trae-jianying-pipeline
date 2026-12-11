@@ -163,8 +163,27 @@
     }
   }
 
+  async function installUiDeps() {
+    const res = await window.Dialog.confirm({
+      title: "安装 UI 依赖",
+      subtitle: "只装界面自动化基础包，使用当前 Python 3.12",
+      text: "将按 requirements.txt 安装 pyautogui、uiautomation、rapidocr_onnxruntime、opencv-python 等。\n不会安装 torch / demucs 等 AI 大包，也不会下载模型或 Chromium。",
+      confirmText: "开始安装",
+      danger: false
+    });
+    if (!res.ok) return;
+    try {
+      await API.envAction({ action: "deps.install.ui" });
+      toast("UI 依赖安装已启动，正在打开安装进度…", "ok");
+      goPage("env", () => { if (window.Env) window.Env.gotoGroup("depsDetail"); });
+    } catch (err) {
+      toast(err.message || String(err), "err");
+    }
+  }
+
   function bindUiAdmission() {
     document.addEventListener("click", async (e) => {
+      if (e.target.closest("[data-ui-deps]")) { installUiDeps(); return; }
       if (e.target.closest("[data-ui-refresh]")) { loadUiAdmission(); return; }
       const rn = e.target.closest("[data-ui-run]");
       if (!rn) return;

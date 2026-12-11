@@ -9,6 +9,7 @@
 """
 from __future__ import annotations
 
+import copy
 import importlib.metadata
 import importlib.util
 import json
@@ -1463,6 +1464,448 @@ def redetect_jianying():
     return {"candidates": found, "required_version": REQUIRED_JY_VERSION}
 
 
+# ── 目录选择 / 依赖根新建 / 预设库探测 ───────────────────────────────
+DEFAULT_DEPS_ROOT = r"D:\AI_Deps"
+
+
+_PICK_DIR_LOCK = threading.Lock()
+
+
+def pick_directory(initial=""):
+    """弹出本机目录选择框；用户确认返回绝对路径，取消返回空串。
+
+    同一时刻只允许一个对话框：前端重复点击或并发请求会各起一个 Tk 线程，
+    这里用非阻塞锁直接拒绝，避免多个对话框与挂起请求线程累积。
+    """
+    if not _PICK_DIR_LOCK.acquire(blocking=False):
+        raise ValueError("已有目录选择框打开，请先完成或关闭")
+    try:
+        return _pick_directory_locked(initial)
+    finally:
+        _PICK_DIR_LOCK.release()
+
+
+def _pick_directory_locked(initial=""):
+    if os.name != "nt":
+        raise ValueError("目录选择框仅支持 Windows")
+    start = str(initial or "").strip()
+    if start and not os.path.isdir(start):
+        # 路径尚不存在时退到其上级目录，方便先建目录再选
+        parent = os.path.dirname(start.rstrip("\\/"))
+        start = parent if parent and os.path.isdir(parent) else ""
+    try:
+        import tkinter
+        from tkinter import filedialog
+    except ImportError as exc:
+        raise ValueError(f"当前 Python 缺少 tkinter，无法弹出目录选择框: {exc}")
+
+    picked = {"path": "", "error": None}
+
+    def _show():
+        root = None
+        try:
+            root = tkinter.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            opts = {"parent": root, "title": "选择本地目录", "mustexist": True}
+            if start:
+                opts["initialdir"] = start
+            picked["path"] = filedialog.askdirectory(**opts) or ""
+        except Exception as exc:  # noqa: BLE001 - 线程内异常需回抛给 HTTP 调用方
+            picked["error"] = exc
+        finally:
+            if root is not None:
+                root.destroy()
+
+    # tkinter 必须在独立线程里自建 Tk 实例，避免阻塞 HTTP 服务的共享状态
+    t = threading.Thread(target=_show, daemon=True)
+    t.start()
+    t.join()
+    if picked["error"] is not None:
+        raise ValueError(f"打开目录选择框失败: {picked['error']}")
+    return {"path": picked["path"]}
+
+
+def ensure_deps_root():
+    """在 D 盘新建统一依赖根 D:\\AI_Deps（已存在则直接复用）。"""
+    drive = os.path.splitdrive(DEFAULT_DEPS_ROOT)[0] + os.sep
+    if not os.path.isdir(drive):
+        raise ValueError(f"D 盘不存在，无法创建 {DEFAULT_DEPS_ROOT}")
+    created = not os.path.isdir(DEFAULT_DEPS_ROOT)
+    try:
+        os.makedirs(DEFAULT_DEPS_ROOT, exist_ok=True)
+    except OSError as exc:
+        raise ValueError(f"创建 {DEFAULT_DEPS_ROOT} 失败: {exc}")
+    return {"path": DEFAULT_DEPS_ROOT, "created": created}
+
+
+def detect_presets(root=""):
+    """扫描剪映组合预设库，返回全部可用预设名。
+
+    判定口径与 pipeline.list_available_presets 一致：子目录下存在 preset_draft。
+    """
+    target = str(root or "").strip()
+    if target:
+        if not re.match(r"^[A-Za-z]:[\\/]", target) and not target.startswith("\\\\"):
+            raise ValueError(f"预设库目录必须是绝对路径: {target}")
+    else:
+        import export_config as ec
+        target = ec.get_presets_root()
+    if not os.path.isdir(target):
+        return {"root": target, "exists": False, "names": []}
+    try:
+        names = [n for n in sorted(os.listdir(target))
+                 if os.path.isdir(os.path.join(target, n, "preset_draft"))]
+    except OSError as exc:
+        raise ValueError(f"读取预设库失败 {target}: {exc}")
+    return {"root": target, "exists": True, "names": names}
+
+
+# ── 保存前回填：留空自动探测 + 示例默认值 ────────────────────────────
+FILL_PATH_KEYS = ("jianying_dir", "projects_root", "jy_presets_root", "jianying_log_dir")
+
+
+def _blank_value(v):
+    """空值判定：None、纯空白字符串、空容器都算留空（False/0 不算）。"""
+    if v is None:
+        return True
+    if isinstance(v, str):
+        return not v.strip()
+    if isinstance(v, (list, dict)):
+        return not v
+    return False
+
+
+def _profile_ollama_model():
+    """本机安装画像里记录的实测 Ollama 模型；没有记录返回空串。"""
+    cfg, _ = _read_json(os.path.join(paths.REPO, "pipeline", "_env_profile.json"))
+    if isinstance(cfg, dict):
+        model = str(cfg.get("ollama_model") or "").strip()
+        if model and model.lower() != "none":
+            return model
+    return ""
+
+
+_JY_SCAN_CACHE = {}
+_JY_SCAN_SKIP = {
+    "$recycle.bin", "system volume information", "windows", "winsxs",
+    "driverstore", "installer", "assembly", "servicing",
+    "softwaredistribution", "node_modules", ".git", "__pycache__",
+}
+
+
+def _fixed_drives():
+    """本机固定盘根列表（排除移动盘/光驱/网络盘）。"""
+    drives = []
+    try:
+        import ctypes
+        kernel32 = ctypes.windll.kernel32
+        mask = kernel32.GetLogicalDrives()
+        for i in range(26):
+            if not (mask >> i) & 1:
+                continue
+            root = chr(ord("A") + i) + ":\\"
+            if kernel32.GetDriveTypeW(ctypes.c_wchar_p(root)) == 3:  # DRIVE_FIXED
+                drives.append(root)
+    except Exception:
+        pass
+    return drives
+
+
+def _scan_fixed_drives_for_jianying(required=None, budget_s=5.0, depth=6):
+    """限时兜底扫描固定盘，命中目标版本即停；命中缓存 10 分钟，未命中只缓存 60 秒。
+
+    目录名含「剪映 / Jianying」的优先遍历，其余按广度优先推进；
+    每盘最多 budget_s 秒，超时放弃该盘，不做无限全盘扫描。
+    未命中短缓存：避免新装剪映后长时间读到陈旧的空结果。
+    """
+    required = required or REQUIRED_JY_VERSION
+    cached = _JY_SCAN_CACHE.get(required)
+    if cached:
+        ttl = 600 if cached[1] else 60
+        if time.time() - cached[0] < ttl:
+            return cached[1]
+    try:
+        import jianying_launch as jl
+    except Exception:
+        return ""
+    from collections import deque
+
+    def _has_jy_named_dir(root):
+        try:
+            with os.scandir(root) as it:
+                return any("剪映" in (e.name or "") or "jianying" in (e.name or "").lower()
+                           for e in it)
+        except OSError:
+            return False
+
+    found = ""
+    # 盘根下就有「剪映 / Jianying」目录的盘先扫，通常秒级命中
+    for root in sorted(_fixed_drives(), key=lambda d: 0 if _has_jy_named_dir(d) else 1):
+        deadline = time.time() + budget_s
+        queue = deque([(root, 0)])
+        while queue and time.time() < deadline:
+            path, level = queue.popleft()
+            try:
+                with os.scandir(path) as it:
+                    entries = list(it)
+            except OSError:
+                continue
+            try:
+                if any((e.name or "").lower() == "jianyingpro.exe"
+                       and e.is_file(follow_symlinks=False) for e in entries):
+                    exe = os.path.join(path, "JianyingPro.exe")
+                    try:
+                        version = jl.jianying_version_of(exe)
+                    except Exception:
+                        version = ""
+                    if version == required:
+                        found = path
+                        break
+            except OSError:
+                pass
+            if level >= depth:
+                continue
+            priority, normal = [], []
+            for e in entries:
+                try:
+                    if not e.is_dir(follow_symlinks=False):
+                        continue
+                except OSError:
+                    continue
+                name = (e.name or "").lower()
+                if name in _JY_SCAN_SKIP:
+                    continue
+                (priority if ("剪映" in name or "jianying" in name) else normal).append(
+                    (e.path, level + 1))
+            queue.extendleft(reversed(priority))
+            queue.extend(normal)
+        if found:
+            break
+    _JY_SCAN_CACHE[required] = (time.time(), found)
+    return found
+
+
+def _pick_jianying_dir():
+    """优先正在运行的剪映进程目录，其次候选安装目录，最后限时扫描固定盘。"""
+    try:
+        import jianying_launch as jl
+    except Exception:
+        jl = None
+
+    # 1) 正在运行的剪映最可靠：直接取进程 exe 所在目录
+    running, cands = [], []
+    try:
+        import psutil
+        for proc in psutil.process_iter(["name", "exe"]):
+            if (proc.info.get("name") or "").lower() != "jianyingpro.exe":
+                continue
+            exe = proc.info.get("exe") or ""
+            if exe and os.path.isfile(exe):
+                running.append(os.path.dirname(exe))
+    except Exception:
+        pass
+    # 2) 配置/环境变量/注册表候选，及其下一层版本目录
+    if jl is not None:
+        try:
+            for _src, exe in jl.jianying_candidates():
+                if not exe or not os.path.isfile(exe):
+                    continue
+                base = os.path.dirname(exe)
+                cands.append(base)
+                try:
+                    for name in os.listdir(base):
+                        sub = os.path.join(base, name)
+                        if os.path.isfile(os.path.join(sub, "JianyingPro.exe")):
+                            cands.append(sub)
+                except OSError:
+                    pass
+        except Exception:
+            pass
+
+    def _uniq(paths):
+        seen, out = set(), []
+        for path in paths:
+            key = os.path.normcase(os.path.abspath(path))
+            if key not in seen:
+                seen.add(key)
+                out.append(path)
+        return out
+
+    def _version(path):
+        if jl is None:
+            return ""
+        try:
+            return jl.jianying_version_of(os.path.join(path, "JianyingPro.exe"))
+        except Exception:
+            return ""
+
+    running, cands = _uniq(running), _uniq(cands)
+    for group in (running, cands):
+        for path in group:
+            if _version(path) == REQUIRED_JY_VERSION:
+                return path
+    # 3) 候选里没有目标版本：限时扫描固定盘兜底（命中即停，结果缓存）
+    scanned = _scan_fixed_drives_for_jianying()
+    if scanned:
+        return scanned
+    if running:
+        return running[0]
+    ver_re = re.compile(r"^\d+(?:\.\d+)+")
+    for path in cands:
+        if ver_re.match(os.path.basename(path)):
+            return path
+    return cands[0] if cands else ""
+
+
+def _detect_default_paths(keys=None):
+    """探测「留空自动探测」目录；keys 限定只探测需要的键。"""
+    wanted = set(FILL_PATH_KEYS if keys is None else keys)
+    found = {}
+    if "jianying_dir" in wanted:
+        jianying_dir = _pick_jianying_dir()
+        if jianying_dir:
+            found["jianying_dir"] = jianying_dir
+    try:
+        import export_config as ec
+        for key, getter in (("projects_root", ec.get_projects_root),
+                            ("jy_presets_root", ec.get_presets_root),
+                            ("jianying_log_dir", ec.get_jianying_log_dir)):
+            if key not in wanted:
+                continue
+            try:
+                path = getter()
+            except Exception:
+                continue
+            if path and os.path.isdir(path):
+                found[key] = path
+    except Exception:
+        pass
+    return found
+
+
+def _merge_example_defaults(dst, src, prefix, filled, skip):
+    """把示例配置里的默认值补进 dst：只补缺失/空项，不覆盖已有值。"""
+    for key, value in src.items():
+        if key in skip:
+            continue
+        path = f"{prefix}{key}"
+        if isinstance(value, dict):
+            cur = dst.get(key)
+            if not isinstance(cur, dict):
+                if not _blank_value(cur):
+                    continue
+                cur = dst[key] = {}
+            _merge_example_defaults(cur, value, path + ".", filled, ())
+        elif _blank_value(dst.get(key)) and not _blank_value(value):
+            if dst.get(key) != value:
+                dst[key] = copy.deepcopy(value)
+                filled.append(path)
+
+
+def fill_defaults(cfg):
+    """保存前回填：先探测留空目录，再用 presets.example.json 补默认值。
+
+    规则：
+      - 只补缺失/空值，绝不覆盖用户已填写的内容；
+      - api_key 一律不复制；
+      - 预设组不从示例复制（占位名不是真实预设，交给「检查当前预设」）；
+      - translate.ollama.model 只取本机画像的实测模型，没有记录就留空。
+    """
+    if not isinstance(cfg, dict):
+        raise ValueError("配置必须是 JSON 对象")
+    merged = copy.deepcopy(cfg)
+    filled, warnings = [], []
+
+    # 1) 留空自动探测的目录
+    # 只探测真正留空的键：全部已填时不触发任何探测/磁盘扫描
+    need = [k for k in FILL_PATH_KEYS if _blank_value(merged.get(k))]
+    detected = _detect_default_paths(need) if need else {}
+    for key in need:
+        path = detected.get(key)
+        if path:
+            merged[key] = path
+            filled.append(key)
+        else:
+            warnings.append(f"{key} 未配置，且本机未探测到可用目录，保持留空")
+
+    # 2) 默认预设组：只指向已存在的组；没有任何组就留空（校验仅告警）
+    if _blank_value(merged.get("default_preset_profile")):
+        groups = [k for k in merged
+                  if str(k).lower().startswith("presets_") and isinstance(merged.get(k), list)]
+        if groups:
+            merged["default_preset_profile"] = "presets_a" if "presets_a" in groups else groups[0]
+            filled.append("default_preset_profile")
+        else:
+            warnings.append("未配置任何预设组，default_preset_profile 保持留空")
+
+    # 3) 示例默认值：跳过说明、预设组与翻译段（翻译段单独处理 api_key）
+    example, err = _read_json(PRESETS_EXAMPLE)
+    if not isinstance(example, dict):
+        warnings.append(f"presets.example.json 不可读，跳过默认值回填: {err or '内容不是 JSON 对象'}")
+        example = {}
+    skip = {k for k in example
+            if k == "_说明" or k == "translate" or k == "default_preset_profile"
+            or str(k).lower().startswith("presets")}
+    _merge_example_defaults(merged, example, "", filled, skip)
+
+    # 4) 翻译段：providers 补字段但不补 api_key；ollama.model 取本机画像
+    tr_src = example.get("translate") if isinstance(example.get("translate"), dict) else {}
+    tr = merged.get("translate")
+    if not isinstance(tr, dict):
+        if not _blank_value(tr):
+            tr = None
+        else:
+            tr = merged["translate"] = {}
+    if isinstance(tr, dict):
+        src_providers = tr_src.get("providers") if isinstance(tr_src.get("providers"), list) else []
+        providers = tr.get("providers")
+        if not isinstance(providers, list):
+            if not _blank_value(providers):
+                providers = None
+            else:
+                providers = []
+                tr["providers"] = providers
+        if isinstance(providers, list):
+            by_name = {p.get("name"): p for p in providers if isinstance(p, dict)}
+            for src in src_providers:
+                if not isinstance(src, dict) or not src.get("name"):
+                    continue
+                name = src["name"]
+                cur = by_name.get(name)
+                if not isinstance(cur, dict):
+                    cur = {"name": name, "api_key": ""}
+                    providers.append(cur)
+                    by_name[name] = cur
+                    filled.append(f"translate.providers[{name}]")
+                for k, v in src.items():
+                    if k in ("name", "api_key"):
+                        continue
+                    if _blank_value(cur.get(k)) and not _blank_value(v):
+                        cur[k] = copy.deepcopy(v)
+                        filled.append(f"translate.providers[{name}].{k}")
+
+        src_ollama = tr_src.get("ollama") if isinstance(tr_src.get("ollama"), dict) else {}
+        ollama = tr.get("ollama")
+        if not isinstance(ollama, dict):
+            ollama = tr["ollama"] = {}
+        for k in ("enabled", "host"):
+            if (k not in ollama or ollama[k] is None or _blank_value(ollama[k])) \
+                    and not _blank_value(src_ollama.get(k)):
+                ollama[k] = copy.deepcopy(src_ollama.get(k))
+                filled.append(f"translate.ollama.{k}")
+        if _blank_value(ollama.get("model")):
+            model = _profile_ollama_model()
+            if model:
+                ollama["model"] = model
+                filled.append("translate.ollama.model")
+        if tr.get("reflect") is None:
+            tr["reflect"] = False
+            filled.append("translate.reflect")
+
+    return {"config": merged, "filled": filled, "warnings": warnings}
+
+
 # ── 全量安装 job（管理员 PowerShell，实时输出，可中断）───────────────
 _JOBS = {}
 _JOBS_LOCK = threading.Lock()
@@ -1540,6 +1983,72 @@ try {
   Set-Content -Path $exitFile -Value ('wrapper-error: ' + $_.Exception.Message) -Encoding utf8
 }
 """
+
+# UI 依赖安装：只装 requirements.txt 里的界面自动化基础包，跳过 AI 大包/模型/Chromium
+_UI_REQ_SKIP = {
+    "demucs", "faster-whisper", "funasr-onnx", "videocaptioner",
+    "audio-separator", "pyloudnorm", "silero-vad", "torch", "torchaudio",
+}
+
+_UI_WRAPPER = r"""$ErrorActionPreference = 'Continue'
+$env:PYTHONUTF8 = '0'
+$env:PYTHONIOENCODING = 'gbk:replace'
+$repo = '__REPO__'
+$jobDir = '__JOBDIR__'
+$py = '__PY__'
+$exitFile = Join-Path $jobDir 'exit'
+$stopFlag = Join-Path $jobDir 'stop.flag'
+$out = Join-Path $jobDir 'stdout.log'
+$err = Join-Path $jobDir 'stderr.log'
+$pipArgs = @('-m','pip','install','--no-input','--disable-pip-version-check',__PKGS__)
+try {
+  Write-Host '===== 安装 UI 依赖（不含 torch / demucs 等 AI 大包）====='
+  Write-Host ('解释器: ' + $py)
+  $p = Start-Process -FilePath $py -ArgumentList $pipArgs -WorkingDirectory $repo `
+      -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
+  while (-not $p.HasExited) {
+    if (Test-Path $stopFlag) {
+      & taskkill /PID $p.Id /T /F 2>$null | Out-Null
+      Set-Content -Path $exitFile -Value 'stopped' -Encoding ascii
+      exit 0
+    }
+    Start-Sleep -Seconds 2
+  }
+  $p.Refresh()
+  $code = $p.ExitCode
+  if ($null -eq $code) {
+    $tailTxt = ''
+    if (Test-Path $out) { $tailTxt = Get-Content -Path $out -Raw -Encoding Default -ErrorAction SilentlyContinue }
+    if ($tailTxt -match 'Successfully installed' -or $tailTxt -match 'Requirement already satisfied') { $code = 0 } else { $code = 1 }
+  }
+  Set-Content -Path $exitFile -Value ([string]$code) -Encoding ascii
+} catch {
+  Set-Content -Path $exitFile -Value ('wrapper-error: ' + $_.Exception.Message) -Encoding utf8
+}
+"""
+
+
+def _ui_requirements():
+    """从 requirements.txt 过滤出 UI 自动化所需包（去掉注释、AI 大包与 torch）。"""
+    import re as _re
+    path = os.path.join(paths.REPO, "requirements.txt")
+    try:
+        with open(path, encoding="utf-8") as f:
+            lines = f.readlines()
+    except OSError:
+        raise ValueError("读取 requirements.txt 失败")
+    out = []
+    for raw in lines:
+        spec = raw.split("#", 1)[0].strip()
+        if not spec:
+            continue
+        name = _re.split(r"[<>=!~\[]", spec, 1)[0].strip().lower()
+        if name in _UI_REQ_SKIP:
+            continue
+        out.append(spec)
+    if not out:
+        raise ValueError("requirements.txt 中未找到 UI 依赖")
+    return out
 
 
 def _tail(path, lines=400):
@@ -1629,7 +2138,13 @@ def _latest_finished_job():
     if len(best[1]) >= 15:
         started = (f"{best[1][0:4]}-{best[1][4:6]}-{best[1][6:8]} "
                    f"{best[1][9:11]}:{best[1][11:13]}:{best[1][13:15]}")
-    return {"id": best[1], "kind": "full", "dir": best[2], "started_at": started}
+    kind = "full"
+    try:
+        with open(os.path.join(best[2], "kind"), encoding="utf-8") as f:
+            kind = f.read().strip() or "full"
+    except OSError:
+        pass
+    return {"id": best[1], "kind": kind, "dir": best[2], "started_at": started}
 
 
 def job_status():
@@ -1647,8 +2162,9 @@ def start_install(kind="full"):
 
     提权只发生在 install_deps_admin.ps1（长路径 / VC++ / 缺失 ffmpeg），
     其余 pip / 模型 / Chromium / Ollama 全部在普通权限下完成。
+    kind="ui"：只按 requirements.txt 安装界面自动化基础包，不装 AI 大包/模型。
     """
-    if kind != "full":
+    if kind not in ("full", "ui"):
         raise ValueError("未知的安装类型")
     with _JOBS_LOCK:
         if _JOBS.get("current") and not os.path.isfile(
@@ -1658,10 +2174,23 @@ def start_install(kind="full"):
         d = os.path.join(paths.ENV_JOB_DIR, job_id)
         os.makedirs(d, exist_ok=True)
         wrapper = os.path.join(d, "wrapper.ps1")
-        content = (_WRAPPER.replace("__REPO__", paths.REPO.replace("'", "''"))
-                           .replace("__JOBDIR__", d.replace("'", "''")))
+        if kind == "ui":
+            py = sys.executable or "python"
+            if py.lower().endswith("pythonw.exe"):
+                py = py[:-len("pythonw.exe")] + "python.exe"
+            pkg_args = ",".join("'" + p.replace("'", "''") + "'"
+                                for p in _ui_requirements())
+            content = (_UI_WRAPPER.replace("__REPO__", paths.REPO.replace("'", "''"))
+                                  .replace("__JOBDIR__", d.replace("'", "''"))
+                                  .replace("__PY__", py.replace("'", "''"))
+                                  .replace("__PKGS__", pkg_args))
+        else:
+            content = (_WRAPPER.replace("__REPO__", paths.REPO.replace("'", "''"))
+                               .replace("__JOBDIR__", d.replace("'", "''")))
         with open(wrapper, "w", encoding="utf-8-sig") as f:
             f.write(content)
+        with open(os.path.join(d, "kind"), "w", encoding="utf-8") as f:
+            f.write(kind)
         job = {"id": job_id, "kind": kind, "dir": d,
                "started_at": time.strftime("%Y-%m-%d %H:%M:%S")}
         _JOBS["current"] = job

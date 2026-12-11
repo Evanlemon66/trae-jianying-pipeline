@@ -125,6 +125,19 @@ if ($presetDeps -and ($DepsRoot -ne $presetDeps)) {
 Ok "DepsRoot: $DepsRoot"
 $summary += "DepsRoot: $DepsRoot"
 
+# --- Python 解释器优先用依赖目录里的 venv，避免污染系统 Python ---
+$venvPy = Join-Path $DepsRoot "venv\Scripts\python.exe"
+if (Test-Path $venvPy) {
+    if ($Py -ne $venvPy) {
+        $Py = $venvPy
+        $PyPre = @()
+        Ok "Python: 使用依赖目录 venv ($Py)"
+        $summary += "Python: venv ($Py)"
+    }
+} else {
+    Warn "依赖目录未发现 venv（$venvPy），本次安装会写入系统 Python"
+}
+
 # --- torch channel 决策 ---
 if ($TorchChannel -eq "auto") {
     if     (-not $gpuName)      { $TorchChannel = "cpu" }
