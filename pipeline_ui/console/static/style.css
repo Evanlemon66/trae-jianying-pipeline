@@ -234,7 +234,7 @@ html[data-theme="dark"] .ico-moon { display: block; }
 @keyframes dot-pulse { 50% { opacity: .3; } }
 
 /* ── 内容区 ───────────────────────────────────────────────────── */
-.content { width: 100%; max-width: 1560px; margin: 0 auto; padding: var(--sp-5) var(--sp-6) var(--sp-7); }
+.content { width: 100%; margin: 0 auto; padding: var(--sp-5) var(--sp-6) var(--sp-7); }
 .page { display: none; }
 .page.active { display: block; animation: page-in 180ms ease; }
 @keyframes page-in {
@@ -371,7 +371,7 @@ button:disabled, input:disabled, select:disabled, textarea:disabled { cursor: no
   font-size: var(--fs-sm); font-weight: 600; color: var(--text-2);
 }
 
-input[type="text"], input[type="number"], select {
+input[type="text"], input[type="number"], input[type="password"], select {
   width: 100%; height: 36px; padding: 0 11px;
   background: var(--panel); color: var(--text);
   border: 1px solid var(--border-strong); border-radius: var(--radius-sm);
@@ -1162,6 +1162,9 @@ tr.clickable td:first-child { color: var(--brand); font-weight: 600; }
 body.dialog-open { overflow: hidden; }
 .env-log { max-height: 320px; overflow: auto; background: var(--panel-2); color: var(--text); border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 10px; font-size: var(--fs-sm); line-height: 1.6; white-space: pre-wrap; word-break: break-all; }
 .env-editor-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 var(--sp-4); }
+.path-row { display: flex; align-items: center; gap: 8px; }
+.path-row input { flex: 1 1 auto; min-width: 0; }
+.path-row .btn { flex: none; white-space: nowrap; }
 .pg-toolbar { display: flex; align-items: center; gap: 8px; margin: var(--sp-3) 0 var(--sp-2); }
 .pg-toolbar .sec-title { margin: 0; margin-right: auto; }
 .preset-group { width: 100%; box-sizing: border-box; border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 0; margin-bottom: 8px; background: var(--panel-2); overflow: hidden; }

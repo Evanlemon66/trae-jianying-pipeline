@@ -9,6 +9,13 @@ import time
 
 import paths
 
+# psutil 首次 import 有 1s+ 开销，放在模块加载期（服务启动时）完成，
+# 避免第一次打开历史页时把这段耗时算进请求里。
+try:
+    import psutil
+except ImportError:
+    psutil = None
+
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 MANIFEST_DIR = os.path.join(paths.REPO, "pipeline", "_stream_manifests")
 # watcher 进程心跳：lib/cover_watch.py 的 _WatcherHeartbeat 启动时同步写一次，
@@ -27,6 +34,11 @@ def pid_state(pid):
         pid = 0
     if pid <= 0:
         return "dead"
+    if psutil is not None:
+        try:
+            return "alive" if psutil.pid_exists(pid) else "dead"
+        except Exception:
+            pass
     try:
         res = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/FO", "CSV", "/NH"],
                              capture_output=True, timeout=10,
@@ -394,18 +406,17 @@ def _find_watcher_pids():
     约 2s+，是历史页加载慢的主因）。判定口径不变：进程名含 python 且命令行含
     cover_watch.py。安全路径（清理门禁）仍每次实时检测，只是更快。
     """
-    try:
-        import psutil
-    except ImportError:
-        psutil = None
     if psutil is not None:
         pids = []
         try:
-            for p in psutil.process_iter(["pid", "name", "cmdline"]):
+            # 先只取 pid/name（很快），再对少量 python 进程逐个读命令行。
+            # 直接对全部进程批量取 cmdline 在 Windows 上要 2s+，是历史页卡顿主因。
+            for p in psutil.process_iter(["pid", "name"]):
                 try:
                     if "python" not in (p.info.get("name") or "").lower():
                         continue
-                    if any("cover_watch.py" in str(a) for a in (p.info.get("cmdline") or [])):
+                    cmdline = p.cmdline()
+                    if any("cover_watch.py" in str(a) for a in cmdline):
                         pids.append(p.info["pid"])
                 except Exception:
                     continue

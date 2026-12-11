@@ -692,7 +692,7 @@
       ? `<pre class="env-log" id="env-log">${esc(j.log || "（等待输出…）")}</pre>`
       : `<p class="hint">日志已收起，需要排查时点「查看日志」。</p>`;
     box.innerHTML = `<section class="card">
-      <div class="card-head"><div><h2>依赖安装 · ${esc(stText[j.status] || j.status)}</h2>
+      <div class="card-head"><div><h2>${j.kind === "ui" ? "UI 依赖安装" : "依赖安装"} · ${esc(stText[j.status] || j.status)}</h2>
         <span class="card-sub">${esc(j.id || "")} · ${esc(j.started_at || "")}</span></div>
         <div class="head-actions">${actions}</div></div>
       <div class="card-body" role="status" aria-live="polite">
@@ -726,9 +726,10 @@
         if (state.job && state.job.status === "running") {
           state.timer = setTimeout(tick, 2000);
         } else if (state.job && state.job.status !== "idle") {
-          const jt = state.job.status === "done" ? "依赖安装执行成功"
-            : state.job.status === "stopped" ? "依赖安装已停止"
-            : "依赖安装执行失败（退出码 " + (state.job.exit == null ? "?" : state.job.exit) + "）";
+          const kt = state.job.kind === "ui" ? "UI 依赖" : "依赖";
+          const jt = state.job.status === "done" ? kt + "安装执行成功"
+            : state.job.status === "stopped" ? kt + "安装已停止"
+            : kt + "安装执行失败（退出码 " + (state.job.exit == null ? "?" : state.job.exit) + "）";
           toast(jt, state.job.status === "done" ? "ok" : "err");
           runFullCheck();
         }
@@ -791,7 +792,14 @@
 
     const fieldHtml = ([key, label, req]) => `
       <div class="field"><label>${esc(label)}${req ? ' <em class="req">*</em>' : ""}</label>
-        <input type="text" data-path="${key}" value="${esc(f[key] || "")}" spellcheck="false">
+        <div class="path-row">
+          <input type="text" data-path="${key}" value="${esc(f[key] || "")}" spellcheck="false">
+          <button class="btn btn-secondary btn-sm" data-pick-dir="${key}"
+                  title="浏览本机目录，确认后写入该路径">选择目录</button>
+          ${key === "deps_root"
+            ? '<button class="btn btn-secondary btn-sm" data-mkdir-deps title="在 D 盘新建 D:\\AI_Deps 并写入该路径">新建</button>'
+            : ""}
+        </div>
       </div>`;
     const baseFields = FIELDS_MAIN.map(fieldHtml).join("");
     const moreFields = FIELDS_MORE.map(fieldHtml).join("");
@@ -838,7 +846,8 @@
           <textarea data-path="watch.roots" rows="3" spellcheck="false">${esc((watch.roots || []).join("\n"))}</textarea></div>
         <div class="pg-toolbar">
           <h3 class="sec-title">预设组（presets_a / presets_b …）</h3>
-          <button class="btn btn-secondary btn-sm" id="env-detect-jy">自动探测剪映目录</button>
+          <button class="btn btn-secondary btn-sm" id="env-detect-presets"
+                  title="扫描当前剪映组合预设库，把探测到的全部预设收进一个新预设组">检查当前预设</button>
           <button class="btn btn-secondary btn-sm" id="env-add-group">+ 新增预设组</button>
         </div>
         <div id="env-preset-groups">${groups}</div>
@@ -857,6 +866,11 @@
         setPath(el.dataset.path, el.value);
       });
     });
+    box.querySelectorAll("[data-pick-dir]").forEach((el) => {
+      el.addEventListener("click", () => pickDir(el.dataset.pickDir));
+    });
+    const mkDeps = box.querySelector("[data-mkdir-deps]");
+    if (mkDeps) mkDeps.addEventListener("click", mkDepsDir);
     box.querySelector("[data-special='zhipu_key']").addEventListener("input", (e) => {
       const tr = state.form.translate = state.form.translate || {};
       const providers = tr.providers = tr.providers || [];
@@ -894,7 +908,7 @@
       openEditor();
     });
     box.querySelector("#env-editor-save").addEventListener("click", saveEditor);
-    box.querySelector("#env-detect-jy").addEventListener("click", detectJianying);
+    box.querySelector("#env-detect-presets").addEventListener("click", detectPresets);
     box.querySelector("#env-add-group").addEventListener("click", () => {
       const name = ($("#env-new-group-name") || {}).value || "";
       addGroup(name);
@@ -957,17 +971,56 @@
     }
   }
 
-  async function detectJianying() {
+  // 浏览本机目录：确认后直接写入对应路径字段（不落盘，仍需「校验并保存」）
+  async function pickDir(key) {
+    const input = document.querySelector(`#env-editor [data-path='${key}']`);
     try {
-      const r = await API.envJianying();
-      if (!r.candidates || !r.candidates.length) {
-        toast("未探测到剪映安装，请手工填写 jianying_dir", "warn");
+      const r = await API.envPickDir(input ? input.value : "");
+      if (!r || !r.path) return;
+      if (input) input.value = r.path;
+      setPath(key, r.path);
+      syncDirty();
+      toast("已选择目录: " + r.path, "ok");
+    } catch (err) { toast(err.message || String(err), "err"); }
+  }
+
+  async function mkDepsDir() {
+    try {
+      const r = await API.envMkdirDeps();
+      const input = document.querySelector("#env-editor [data-path='deps_root']");
+      if (input) input.value = r.path;
+      setPath("deps_root", r.path);
+      syncDirty();
+      toast((r.created ? "已新建目录: " : "目录已存在: ") + r.path, "ok");
+    } catch (err) { toast(err.message || String(err), "err"); }
+  }
+
+  function nextGroupKey() {
+    const used = new Set(groupKeys());
+    for (let i = 0; i < 26; i += 1) {
+      const key = "presets_" + String.fromCharCode(97 + i);
+      if (!used.has(key)) return key;
+    }
+    let n = 1;
+    while (used.has("presets_extra" + n)) n += 1;
+    return "presets_extra" + n;
+  }
+
+  // 探测剪映组合预设库，把所有预设装进一个新预设组
+  async function detectPresets() {
+    try {
+      const root = String(state.form.jy_presets_root || "").trim();
+      const r = await API.envDetectPresets(root);
+      if (!r.exists) { toast("预设库目录不存在: " + r.root, "warn"); return; }
+      if (!r.names || !r.names.length) {
+        toast("预设库里没有探测到组合预设: " + r.root, "warn");
         return;
       }
-      const dir = r.candidates[0].dir;
-      const input = document.querySelector("#env-editor [data-path='jianying_dir']");
-      if (input) { input.value = dir; setPath("jianying_dir", dir); }
-      toast("已填入探测结果（未写盘）: " + dir, "ok");
+      const key = nextGroupKey();
+      state.form[key] = r.names.map((name) => ({ name }));
+      renderEditor();
+      syncDirty();
+      toast(`已新建预设组 ${key}，收录 ${r.names.length} 个预设`, "ok");
     } catch (err) { toast(err.message || String(err), "err"); }
   }
 
@@ -983,9 +1036,21 @@
   }
 
   async function saveEditor() {
-    const box = $("#env-validate-result");
-    box.innerHTML = '<p class="hint">正在校验…</p>';
+    let box = $("#env-validate-result");
+    box.innerHTML = '<p class="hint">正在探测并回填留空项…</p>';
     try {
+      // 保存前回填：留空自动探测的目录 + 示例默认值（只补空，不覆盖）
+      const fill = await API.envFillDefaults({ config: state.form });
+      if (fill.config) state.form = fill.config;
+      const filledKeys = fill.filled || [];
+      if (filledKeys.length) {
+        renderEditor();
+        syncDirty();
+        toast("已自动回填 " + filledKeys.length + " 项：" + filledKeys.slice(0, 4).join("、")
+              + (filledKeys.length > 4 ? " 等" : ""), "ok");
+      }
+      box = $("#env-validate-result");
+      box.innerHTML = '<p class="hint">正在校验…</p>';
       const rep = await API.envValidate({ config: state.form });
       if (rep.errors && rep.errors.length) {
         box.innerHTML = `<div class="notice fail"><b>校验未通过，未写入任何内容：</b><ul>${
@@ -996,7 +1061,8 @@
       const changed = diffKeys();
       const details = [
         "变更的顶层键：" + (changed.length ? changed.join("、") : "（无变化）")
-      ].concat((rep.warnings || []).map((w) => "警告（不阻断）：" + w));
+      ].concat((fill.warnings || []).map((w) => "回填提示：" + w))
+        .concat((rep.warnings || []).map((w) => "警告（不阻断）：" + w));
       const r = await window.Dialog.confirm({
         title: "确认写入 presets.json",
         subtitle: "将写入真实配置文件 pipeline/presets.json",
@@ -1069,5 +1135,5 @@
     }).catch(() => {});
   }
 
-  window.Env = { show, openService, _state: state, _toast: toast, _esc: esc, _tag: tag, _runFullCheck: runFullCheck };
+  window.Env = { show, openService, gotoGroup, _state: state, _toast: toast, _esc: esc, _tag: tag, _runFullCheck: runFullCheck };
 })();

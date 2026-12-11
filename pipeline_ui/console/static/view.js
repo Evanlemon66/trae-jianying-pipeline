@@ -2089,6 +2089,7 @@
       <div class="card-head"><div><h2>UI 准入检测</h2>
         <p class="card-sub">判定依据：准入脚本是否成功执行 + 是否生成本环境的校准 json。独立于环境初始化页。</p></div>
         <div>
+          <button class="btn btn-secondary" data-ui-deps>安装 UI 依赖</button>
           <button class="btn btn-secondary" data-ui-refresh>重新检测</button>
           <button class="btn btn-primary" data-ui-run ${run ? "disabled" : ""}>运行准入校准</button>
         </div></div>

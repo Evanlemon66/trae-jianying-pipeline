@@ -222,6 +222,128 @@ def _real_click_ctrl(ctrl):
     u32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
 
 
+def _window_rect_now():
+    """当前剪映顶层窗口的真实矩形（Win32 虚拟屏坐标）。
+
+    UIA 的窗口矩形在窗口被挪屏/最大化后会短暂滞后，不能作为点击校验基准。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    class _RECT(ctypes.Structure):
+        _fields_ = [('left', wintypes.LONG), ('top', wintypes.LONG),
+                    ('right', wintypes.LONG), ('bottom', wintypes.LONG)]
+
+    wins = enum_jianying_windows()
+    if not wins:
+        return None
+    r = _RECT()
+    if not ctypes.windll.user32.GetWindowRect(wins[0][0], ctypes.byref(r)):
+        return None
+    return (r.left, r.top, r.right, r.bottom)
+
+
+def _window_hwnd_now():
+    wins = enum_jianying_windows()
+    return wins[0][0] if wins else 0
+
+
+def _top_hwnd_at(x, y):
+    """该点最上层窗口的顶层 HWND（用于识别云电脑/桌面围栏等遮挡）。"""
+    import ctypes
+    from ctypes import wintypes
+
+    class _POINT(ctypes.Structure):
+        _fields_ = [('x', wintypes.LONG), ('y', wintypes.LONG)]
+
+    u32 = ctypes.windll.user32
+    h = u32.WindowFromPoint(_POINT(x, y))
+    if not h:
+        return 0
+    return int(u32.GetAncestor(h, 2) or h)   # GA_ROOT
+
+
+def _set_topmost(hwnd, on):
+    if not hwnd:
+        return
+    import ctypes
+    insert_after = -1 if on else -2   # HWND_TOPMOST / HWND_NOTOPMOST
+    ctypes.windll.user32.SetWindowPos(hwnd, insert_after, 0, 0, 0, 0, 0x0003)  # NOSIZE|NOMOVE
+
+
+def _click_card(target):
+    """置顶→点击→恢复，避免副屏桌面围栏/云电脑窗口抢走点击。"""
+    hwnd = _window_hwnd_now()
+    _set_topmost(hwnd, True)
+    try:
+        time.sleep(0.15)
+        _real_click_ctrl(target)
+    finally:
+        time.sleep(0.2)
+        _set_topmost(hwnd, False)
+
+
+def _click_card_and_confirm(name, ctrl, confirm_s=6.0, attempts=3):
+    """点击卡片并短确认进入编辑页；没进去就重定位再点，避免偶发点击丢失。"""
+    for i in range(attempts):
+        if i:
+            fresh = _find_draft_ctrl_any(name)
+            if fresh:
+                ctrl = fresh
+            time.sleep(0.5)
+        target = _wait_card_clickable(ctrl, name)
+        _click_card(target)
+        t_end = time.time() + confirm_s
+        while time.time() < t_end:
+            time.sleep(0.8)
+            try:
+                _win, pt = connect_jianying(retry=False)
+            except Exception:
+                pt = None
+            if pt == 'edit':
+                return True
+    return False
+
+
+def _wait_card_clickable(ctrl, name, timeout=8.0):
+    """等草稿卡片坐标与当前窗口对齐、且点击点确实被剪映窗口接收后再返回控件。
+
+    窗口放置（挪主屏 + 最大化）后，UIA 子控件坐标会残留旧屏位置约 1-2 秒；
+    直接点击会把鼠标打到副屏的桌面围栏/云电脑窗口上，剪映停留首页直到 90s 超时。
+    """
+    deadline = time.time() + timeout
+    stale_logged = False
+    while True:
+        target = ctrl.GetParentControl() or ctrl
+        rect = _window_rect_now()
+        hwnd = _window_hwnd_now()
+        if rect:
+            r = target.BoundingRectangle
+            cx, cy = int((r.left + r.right) / 2), int((r.top + r.bottom) / 2)
+            if rect[0] <= cx <= rect[2] and rect[1] <= cy <= rect[3]:
+                hit = _top_hwnd_at(cx, cy)
+                if not hwnd or hit == hwnd:
+                    if stale_logged:
+                        dprint('  [open_draft] 卡片坐标/层叠已就绪')
+                    return target
+                if not stale_logged:
+                    stale_logged = True
+                    dprint(f'  [open_draft] 点击点 {cx},{cy} 被其他窗口遮挡'
+                           f'（hit={hit}，剪映={hwnd}），置顶后重试…')
+                    _set_topmost(hwnd, True)
+            elif not stale_logged:
+                stale_logged = True
+                dprint(f'  [open_draft] 卡片坐标滞后（点击点 {cx},{cy} 不在窗口 {rect} 内），'
+                       f'等待重定位…')
+        if time.time() >= deadline:
+            dprint('  [open_draft] 卡片坐标仍未同步，按最新坐标置顶点击')
+            return target
+        time.sleep(0.5)
+        fresh = _find_draft_ctrl_any(name)
+        if fresh:
+            ctrl = fresh
+
+
 def open_draft(name, timeout=60, hot_wait=30, cold_wait=90, max_launch=2,
                allow_cold_restart=True, ready_timeout=120.0):
     """打开指定草稿。
@@ -254,7 +376,8 @@ def open_draft(name, timeout=60, hot_wait=30, cold_wait=90, max_launch=2,
         if ctrl:
             dprint(f'[open_draft] 卡片出现于 +{time.time()-t_open:.1f}s → 点击')
             op_mark('点击', f'草稿卡片「{name}」')
-            _real_click_ctrl(ctrl.GetParentControl())
+            if not _click_card_and_confirm(name, ctrl):
+                dprint('  [open_draft] 点击后短确认未进入编辑页，继续轮询…')
             dprint(f'点击草稿: {name}')
             break
         # 启动即死：进程已退出时不要再空等剩余时间，直接转冷启动重试
@@ -288,7 +411,8 @@ def open_draft(name, timeout=60, hot_wait=30, cold_wait=90, max_launch=2,
         if ctrl:
             dprint(f'[open_draft] 冷启动后卡片出现于 +{time.time()-t_open:.1f}s → 点击')
             op_mark('点击', f'草稿卡片「{name}」（冷启动重载后）')
-            _real_click_ctrl(ctrl.GetParentControl())
+            if not _click_card_and_confirm(name, ctrl):
+                dprint('  [open_draft] 点击后短确认未进入编辑页，继续轮询…')
             dprint(f'点击草稿: {name}（冷启动重载后）')
         else:
             raise RuntimeError(

@@ -16,6 +16,7 @@
 import json
 import os
 import re
+import shutil
 import sys
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -535,12 +536,21 @@ def parse_preset_profiles(value):
     return out
 
 
+def _resolve_tool(configured, name):
+    """优先用 deps_root 下的工具；不存在时回退到 PATH（新用户常只装了系统 ffmpeg）。"""
+    if configured and os.path.isfile(configured):
+        return configured
+    return shutil.which(name) or configured
+
+
 def get_ffmpeg():
-    return os.path.join(get_deps_root(), "tools", "ffmpeg", "bin", "ffmpeg.exe")
+    return _resolve_tool(
+        os.path.join(get_deps_root(), "tools", "ffmpeg", "bin", "ffmpeg.exe"), "ffmpeg")
 
 
 def get_ffprobe():
-    return os.path.join(get_deps_root(), "tools", "ffmpeg", "bin", "ffprobe.exe")
+    return _resolve_tool(
+        os.path.join(get_deps_root(), "tools", "ffmpeg", "bin", "ffprobe.exe"), "ffprobe")
 
 
 def get_font_path():

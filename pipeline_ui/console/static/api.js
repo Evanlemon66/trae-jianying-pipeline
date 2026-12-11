@@ -80,8 +80,12 @@
     envDeps: () => get("/api/env/deps"),
     envJob: () => get("/api/env/job"),
     envPresets: () => get("/api/env/presets"),
-    envJianying: () => get("/api/env/jianying"),
+    envDetectPresets: (root) => get("/api/env/presets/detect"
+      + (root ? "?root=" + encodeURIComponent(root) : "")),
+    envPickDir: (initial) => post("/api/env/pick-dir", { initial: initial || "" }),
+    envMkdirDeps: () => post("/api/env/mkdir-deps", {}),
     envAction: (payload) => post("/api/env/action", payload),
+    envFillDefaults: (payload) => post("/api/env/presets/fill", payload),
     envValidate: (payload) => post("/api/env/presets/validate", payload),
     envSave: (payload) => post("/api/env/presets/save", payload),
     consoleAutostart: () => get("/api/console/autostart"),

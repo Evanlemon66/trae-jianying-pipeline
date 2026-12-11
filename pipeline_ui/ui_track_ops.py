@@ -460,6 +460,41 @@ def _eye_click_xs(img, WL, WT, WW, ymid):
     return xs or [model]
 
 
+def _click_icon(win, x, y) -> bool:
+    """点击轨道头图标前先确保剪映在前台，且点击点确实属于剪映窗口。
+
+    准入实测事故：恢复到最后一两行时前台被其他应用抢走，pyautogui 的点击
+    打到了别的窗口，轨道状态不翻转，被误判为「该行不响应锁列/眼睛点击」。
+    """
+    from ctypes import wintypes
+    u = ctypes.windll.user32
+    try:
+        hwnd = int(getattr(win, 'NativeWindowHandle', 0) or 0)
+    except Exception:
+        hwnd = 0
+    if hwnd:
+        if u.GetForegroundWindow() != hwnd:
+            u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0003)   # HWND_TOPMOST, NOSIZE|NOMOVE
+            u.BringWindowToTop(hwnd)
+            u.SetForegroundWindow(hwnd)
+            time.sleep(0.15)
+        class _POINT(ctypes.Structure):
+            _fields_ = [('x', wintypes.LONG), ('y', wintypes.LONG)]
+        h = u.WindowFromPoint(_POINT(int(x), int(y)))
+        root = int(u.GetAncestor(h, 2) or h) if h else 0
+        if root != hwnd:
+            dprint(f'  ⚠️ 图标点击点 ({x},{y}) 不在剪映窗口（hit={root}），重新激活后重试')
+            u.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0003)
+            return False
+    try:
+        pyautogui.click(x, y)
+    finally:
+        if hwnd:
+            time.sleep(0.15)
+            u.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0003)   # 取消置顶
+    return True
+
+
 def _set_row_hidden(win, eye_x, ymid, want_hidden: bool, label="", max_retry=10) -> bool:
     """
     把指定行设置为目标状态：读状态→不符才点→点完验证。
@@ -482,7 +517,9 @@ def _set_row_hidden(win, eye_x, ymid, want_hidden: bool, label="", max_retry=10)
                 f'ymid={ymid} → {"隐藏" if want_hidden else "显示"} {label} '
                 f'@({x},{ymid}) 尝试{attempt + 1}')
         dprint(f"  点击眼睛 @ ({x}, {ymid}) {label} (尝试{attempt+1}, x偏移{off})")
-        pyautogui.click(x, ymid)
+        if not _click_icon(win, x, ymid):
+            time.sleep(0.3)
+            continue
         time.sleep(0.7)   # 等隐藏/显示动画完成再检测
         # 立即验证是否翻转，翻转则缓存该偏移
         img2 = np.array(capture_region(WL, WT, WW, WH))
@@ -1413,7 +1450,10 @@ def _restore_dirty_row(win, kind, y_prev, rows_hint, lock_x, eye_x,
                 f'@({x},{target}) 尝试{res["attempts"]}（点击前重扫）')
         dprint(f"  点击{'锁定' if kind == 'lock' else '眼睛'} @({x},{target}) "
                f"尝试{res['attempts']}（点击前重扫命中 ymid={target}）")
-        pyautogui.click(x, target)
+        if not _click_icon(win, x, target):
+            res['reason'] = 'not_foreground'
+            return res
+
         time.sleep(0.5 if kind == 'lock' else 0.7)
         img2 = np.array(capture_region(WL, WT, WW, WH))
         if _row_target_state(img2, WL, WT, WW, kind, target):
@@ -1985,7 +2025,9 @@ def lock_track(win, ymid, want_locked=True, max_retry=3) -> bool:
         op_mark('点击锁定',
                 f'ymid={ymid} → {"锁定" if want_locked else "解锁"} '
                 f'@({lx},{ymid}) 尝试{attempt + 1}')
-        pyautogui.click(lx, ymid)
+        if not _click_icon(win, lx, ymid):
+            time.sleep(0.3)
+            continue
         time.sleep(0.5)
         img2 = np.array(capture_region(WL, WT, WW, WH))
         after = _strip_mean(img2, WT, ymid, strip)
