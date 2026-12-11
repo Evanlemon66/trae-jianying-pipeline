@@ -504,6 +504,53 @@ def test_scroll_all_modes_fail_is_reported(monkeypatch):
     assert [t['mode'] for t in r2['tried']] == ['scrollbar', 'wheel']
 
 
+def test_scroll_waits_and_retries_cursor_move(monkeypatch):
+    moves, sleeps, wheels = [], [], []
+    checks = iter([False, False, True])
+    monkeypatch.setattr(ui_track_ops, '_scroll_anchor', lambda _tr: (100, 120))
+    monkeypatch.setattr(ui_track_ops, '_timeline_top_bands', lambda *_a: {'ok': False})
+    monkeypatch.setattr(ui_track_ops, '_scroll_delivery_problem', lambda *_a: '')
+    monkeypatch.setattr(ui_track_ops, '_cursor_at', lambda *_a: next(checks))
+    monkeypatch.setattr(ui_track_ops, '_cursor_pos', lambda: (90, 95))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'moveTo',
+                        lambda x, y: moves.append((x, y)))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'scroll',
+                        lambda *a, **k: wheels.append((a, k)))
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda s: sleeps.append(s))
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+
+    result = ui_track_ops._scroll_once(object(), 'down', 'wheel', (0, 0, 500, 300))
+
+    assert result['sent'] is True
+    assert moves == [(100, 120)] * 3
+    assert sleeps == [0.15] * 3
+    assert len(wheels) == 1
+
+
+def test_scroll_cursor_failure_reports_target_and_actual(monkeypatch):
+    moves, wheels = [], []
+    monkeypatch.setattr(ui_track_ops, '_scroll_anchor', lambda _tr: (100, 120))
+    monkeypatch.setattr(ui_track_ops, '_timeline_top_bands', lambda *_a: {'ok': False})
+    monkeypatch.setattr(ui_track_ops, '_scroll_delivery_problem', lambda *_a: '')
+    monkeypatch.setattr(ui_track_ops, '_cursor_at', lambda *_a: False)
+    monkeypatch.setattr(ui_track_ops, '_cursor_pos', lambda: (90, 95))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'moveTo',
+                        lambda x, y: moves.append((x, y)))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'scroll',
+                        lambda *a, **k: wheels.append((a, k)))
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+
+    result = ui_track_ops._scroll_once(object(), 'down', 'wheel', (0, 0, 500, 300))
+
+    assert result['sent'] is False
+    assert result['actual'] == (90, 95)
+    assert 'target=(100,120)' in result['reason']
+    assert 'actual=(90, 95)' in result['reason']
+    assert len(moves) == 3
+    assert wheels == []
+
+
 def test_restore_marks_scroll_unavailable_instead_of_still_locked(monkeypatch):
     win = object()
     row = {'type': 'video', 'ymid': 100, 'hidden': False}
@@ -531,6 +578,43 @@ def test_restore_marks_scroll_unavailable_instead_of_still_locked(monkeypatch):
     assert r['reason'] == 'scroll_unavailable'
     assert r['scroll_unavailable'] is True
     assert r['still_locked'] == []          # 不能报成"仍锁定"
+    assert r['prescan']['attempts'] == 3     # 持续失败才收口，不因单轮抖动终止
+
+
+def test_restore_retries_whole_prescan_before_clicking(monkeypatch):
+    win = object()
+    row = {'type': 'video', 'ymid': 100, 'hidden': False}
+    img = np.zeros((300, 200, 3), dtype=np.uint8)
+    prescans = []
+
+    def fake_prescan(_win, expected):
+        prescans.append(expected)
+        if len(prescans) == 1:
+            return {'ok': False, 'count': 0, 'steps': 1, 'ambiguous': False,
+                    'reason': 'scroll_not_delivered', 'scroll_dead': False}
+        return {'ok': True, 'count': 1, 'steps': 0, 'ambiguous': False,
+                'reason': 'ok', 'scroll_dead': False}
+
+    monkeypatch.setattr(ui_track_ops, '_prescan_track_coverage', fake_prescan)
+    monkeypatch.setattr(ui_track_ops, 'get_window_rect', lambda _w: (0, 0, 200, 300))
+    monkeypatch.setattr(ui_track_ops, '_ensure_geom', lambda *a: None)
+    monkeypatch.setattr(ui_track_ops, '_hdr_x', lambda v: v)
+    monkeypatch.setattr(ui_track_ops, '_draft_track_ledger', lambda: [])
+    monkeypatch.setattr(ui_track_ops, 'scan_tracks',
+                        lambda _w: ([dict(row)], img, 0, 0, 200, 300))
+    monkeypatch.setattr(ui_track_ops, '_light_scan',
+                        lambda _w: ([dict(row)], (0, 0, 200, 300), img, 0, 0))
+    monkeypatch.setattr(ui_track_ops, 'is_row_locked', lambda *a: False)
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+    monkeypatch.setattr(ui_calibration, 'get_param',
+                        lambda _s, key, default=None: 50 if key == 'lock_x' else default)
+
+    result = ui_track_ops.restore_all_tracks(win, max_rounds=1, expected_tracks=1)
+
+    assert prescans == [1, 1]
+    assert result['prescan']['attempts'] == 2
+    assert result['ok'] is True
 
 
 def test_restore_reflows_stale_hint_before_unlock(monkeypatch):
