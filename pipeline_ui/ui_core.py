@@ -1876,9 +1876,10 @@ def _main_track_content_bounds(win, ymid, half_h=40):
 
     思路：未选中时轨道底是均匀深灰（实测极差=4、亮度中位数 50.3），素材缩略图
     既有色彩离散（极差 >40）也更亮（80~190）。按列判「极差 ≥24 或 亮度中位数
-    ≥65」= 有素材，再按 ≤24px 间隙聚成区段，取**最右且宽 ≥40px** 的区段。
-    返回 (cx0, cx1, 说明)，cx0/cx1 是绝对屏幕坐标（px）。退化时返回
-    (None, None, 原因)。
+    ≥65」= 有素材，再按 ≤24px 间隙聚成区段，取**最右且宽 ≥40px** 的区段作为
+    cx0/cx1，并返回全部宽 ≥40px 的区段供漏选判定。
+    返回 (cx0, cx1, 说明, segs)，cx0/cx1/segs 均为绝对屏幕坐标（px）。
+    退化时返回 (None, None, 原因, None)。
 
     设计约束：
       - 必须在 Ctrl+A **之前**截屏（选中后轨道底变高亮条，离散度基准漂移）；
@@ -1888,12 +1889,15 @@ def _main_track_content_bounds(win, ymid, half_h=40):
         实测 cx0 恒偏左 ~49px。调用方只应使用 cx1；
       - 取"最右可信段"而不是"最长段"：暗场缩略图列会把素材切成多段，
         实测最长段会停在素材中间（1482），而最右可信段才是真实右端（1970）；
-      - 条带最右缘重绘假命中只有 5 列宽，被 ≥40px 门槛滤掉（它会把右端拉到 2536）。
+      - 条带最右缘重绘假命中只有 5 列宽，被 ≥40px 门槛滤掉（它会把右端拉到 2536）；
+      - 素材未填满视图时，最右可信段可能是视图右端的固定 UI 元素（实测 40px 恰好
+        过门槛）。这里不做剔除（按宽度比例剔试过，会误杀真实右端），改由
+        _borders_hug_content 用「白线右端以右是否还有宽 ≥100px 的素材段」判定。
     """
     import numpy as np
     tr = _find_timeline_rect(win)
     if not tr:
-        return None, None, '取不到时间线矩形'
+        return None, None, '取不到时间线矩形', None
     _wl, _wt, ww, _wh = get_window_rect(win)
     y0, y1 = int(ymid) - int(half_h), int(ymid) + int(half_h) + 1
     x0 = int(tr[0]) + int(0.075 * ww)
@@ -1902,19 +1906,23 @@ def _main_track_content_bounds(win, ymid, half_h=40):
     try:
         img = np.array(capture_region(x0, y0, max(1, x1 - x0), max(1, y1 - y0)))
     except Exception as e:
-        return None, None, f'条带截图失败 {type(e).__name__}: {e}'
+        return None, None, f'条带截图失败 {type(e).__name__}: {e}', None
     if img.ndim != 3 or img.shape[2] < 3:
-        return None, None, f'条带截图通道异常 shape={tuple(img.shape)}'
+        return None, None, f'条带截图通道异常 shape={tuple(img.shape)}', None
     band = img[:, :, :3].astype(int)
     # 列判据 = 「色彩离散」或「够亮」：
     #   空轨道底实测 极差=4、亮度中位数≈50.3；素材列极差普遍 >40、亮度 80~190；
-    #   但暗场缩略图列可能出现极差 <24（会被误判成空隙）→ 用亮度兜住。
+    #   暗场缩略图列可能极差 <24 → 用亮度兜住。
+    #   注：试过改成「垂直覆盖率 ≥0.6」区分素材与 UI 元素，实测反而更差——
+    #   素材占条带大部时 np.median 估出的"底色"偏向素材色，右侧空白轨道被判成素材，
+    #   右端从 1970 拉到 2450。故保留本判据，漏选判定交给 _borders_hug_content。
     col_range = band.max(axis=(0, 2)) - band.min(axis=(0, 2))   # [width]
     col_lum = np.median(band.mean(axis=2), axis=0)              # [width]
     hits = (col_range >= 24) | (col_lum >= 65)
+    basis = '极差≥24或亮度≥65'
     cols = [x for x in range(band.shape[1]) if hits[x]]
     if not cols:
-        return None, None, '无素材列（极差<24 且亮度<65）'
+        return None, None, '无素材列（极差<24 且亮度<65）', None
     # 区段合并：允许 ≤24px 间隙（一个缩略图宽度），把内部暗帧/白描边切断的段接回来。
     runs = []
     start = prev = cols[0]
@@ -1925,39 +1933,44 @@ def _main_track_content_bounds(win, ymid, half_h=40):
         runs.append((start, prev))
         start = prev = x
     runs.append((start, prev))
-    # 取**最靠右**且宽度 ≥40px 的区段：素材本体在最右；条带最右缘重绘假命中
-    # （实测 5 列、极差 60、宽 <40）会被宽度门槛滤掉。
-    solid = [r for r in runs if r[1] - r[0] >= 40]
-    if not solid:
-        return None, None, f'无可信素材段（区段 {runs}）'
-    cx0_rel, cx1_rel = solid[-1]
-    cx0 = x0 + cx0_rel
-    cx1 = x0 + cx1_rel
+    # 全部可信素材段（绝对坐标）交给 _borders_hug_content 做"漏选"判定；
+    # 这里不再剔除右缘窄段 —— 是否算漏选由段宽 ≥100px 的语义判据决定。
+    segs = [(x0 + a, x0 + b) for a, b in runs if b - a >= 40]
+    if not segs:
+        return None, None, f'无可信素材段（区段 {runs}）', None
+    cx0, cx1 = segs[-1]
     return cx0, cx1, (f'内容 x=[{cx0},{cx1}] 宽 {cx1 - cx0}px '
-                      f'（段 {runs}，取最右可信段）')
+                      f'（{basis}，段 {runs}）'), segs
 
 
 def _borders_hug_content(line_xs, bounds, right_tol=16):
-    """判断白描边右端点是否贴住主轨素材右端。
+    """判断 Ctrl+A 是否真把主轨素材选全了。
 
-    line_xs 是 Ctrl+A 后 _main_outline_segments 返回的竖线 x 列表；
-    bounds = (cx0, cx1, _why) 是 Ctrl+A 前 _main_track_content_bounds 返回的
-    主轨素材端点（绝对 px）。返回 (ok, detail)。
+    判据 B（语义判定）：**白描边右端以右，是否还存在"像样的素材段"**。
+    有 → 有素材没被选中（漏选）；没有 → 全选成立。
 
-    **只看右端**：cx1 - max(line_xs) ≤ right_tol。
-    左端不参与判定 —— 2026-12-01 在 60 集真实草稿上实测，x0（= tr0+0.075*ww）
-    落在轨道头图标列，列极差同样很高，被误测成"素材左端 205"，而真实素材从 254
-    开始，左差恒为 +49px。左端既不可靠也不必要：Ctrl+A 只会"全选/不选"，
-    部分选中一定体现在右端（只选前几段 → 右差几百上千 px）。
+    相比旧版「内容右端 - 白线右端 ≤ 容差」：
+      - 不再需要精确的内容右端，边界噪声不会把右差拉飞（实测 +534px 误杀）；
+      - 窄小 UI 元素段（宽 <100px）天然不算素材，无需额外的剔除规则。
 
-    允许 dR 为负（选中描边比素材略外扩 1-2px 是正常的）。
+    bounds = (cx0, cx1, why, segs)，segs 为绝对坐标素材段列表；
+    缺 segs 时回退旧的右差判据。左端不参与判定（轨道头图标列不可信）。
     """
     if not line_xs:
         return False, '无白描边线'
-    if bounds is None or bounds[0] is None or bounds[1] is None:
+    if not bounds or bounds[0] is None or bounds[1] is None:
         return False, '内容端点不可用（无 bounds）'
-    cx0, cx1, _why = bounds
+    cx0, cx1 = bounds[0], bounds[1]
+    segs = bounds[3] if len(bounds) > 3 else None
     hi = max(line_xs)
+    if segs:
+        beyond = [(l, r) for (l, r) in segs if r > hi + right_tol]
+        leaked = [(l, r) for (l, r) in beyond if (r - l) >= 100]
+        if not leaked:
+            extra = f'（右缘窄段 {beyond} 不计为素材）' if beyond else ''
+            return True, (f'白线右端 {hi} 以右无漏选素材段{extra}；'
+                          f'素材段 {segs}；左端 {min(line_xs)}（仅日志）')
+        return False, (f'白线右端 {hi} 以右仍有素材段 {leaked}（宽≥100px）→ 存在漏选')
     dR = cx1 - hi
     ok = dR <= right_tol
     return ok, (f'白线右端 {hi} vs 内容右端 {cx1} → 右差 {dR:+d}px (tol={right_tol})'
