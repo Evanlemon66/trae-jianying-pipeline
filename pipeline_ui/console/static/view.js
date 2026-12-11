@@ -915,7 +915,10 @@
     const pct = run.percent == null ? null : Math.max(0, Math.min(100, run.percent));
     const children = jobs.map(function (child, i) {
       const current = child.id === run.current_job_id || child.status === "running";
-      const reason = failureReason(child);
+      // 运行中/排队时 error_line 为空，failureReason 会回退到 last_line，
+      // 把正常日志（如「🎥 第1集…1920x1080」）误标成错误，因此只在失败/停止时取值。
+      const isFailed = child.status === "failed" || child.status === "stopped";
+      const reason = isFailed ? failureReason(child) : "";
       return `<details class="acc batch-child${current ? " current" : ""}" data-status-fold="${esc(child.id)}"${current ? " open" : ""}>
         <summary><h2>${esc(child.title || `${String(i + 1).padStart(2, "0")} · ${baseName(child.series_dir)}`)}</h2>
           <span class="acc-hint">${esc(child.stage ? child.stage.label : (child.not_started ? "未执行" : "等待执行"))}</span>${badge(child.status || "queued")}</summary>
@@ -1924,7 +1927,7 @@
   function batchDetailJobs(r) {
     if (r.schema_version !== 2) return "";
     return `<div class="batch-detail-jobs"><h3>子任务（执行顺序）</h3>${(r.jobs || []).map((j, i) => {
-      const reason = failureReason(j);
+      const reason = (j.status === "failed" || j.status === "stopped") ? failureReason(j) : "";
       return `<details class="acc batch-detail-job" data-batch-child="${esc(j.id)}" data-parent-run="${esc(r.id)}">
         <summary><h2>${esc(j.title || `${String(i + 1).padStart(2, "0")} · ${baseName(j.series_dir)}`)}</h2>
           <span class="acc-hint">${esc(j.stage ? j.stage.label : "—")}</span>${badge(j.status || "queued")}</summary>
@@ -1943,7 +1946,8 @@
   function historyDetail(d) {
     if (!d) return "";
     const r = d.run || {};
-    const failReason = bestFailureReason(r, d);
+    // 成功任务的 error_line 为空，bestFailureReason 会回退到日志末行，误标成失败原因。
+    const failReason = (r.status === "failed" || r.status === "stopped") ? bestFailureReason(r, d) : "";
     const failedJobs = (r.jobs || []).filter((j) => j.status === "failed" || j.status === "stopped");
     function kv(k, v, mono) {
       return `<div class="kv-item"><span class="k">${esc(k)}</span>
