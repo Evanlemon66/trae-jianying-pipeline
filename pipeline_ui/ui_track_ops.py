@@ -758,16 +758,24 @@ def _root_hwnd(h) -> int:
         return 0
 
 
-def _cursor_at(x, y, tol=3) -> bool:
-    """系统光标是否已落在 (x, y)（±tol）；用于确认 moveTo 真的生效。"""
+def _cursor_pos():
+    """读取系统光标坐标；API 异常返回 None（由调用方决定是否放行）。"""
     try:
         class POINT(ctypes.Structure):
             _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
         p = POINT()
         ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
-        return abs(int(p.x) - int(x)) <= tol and abs(int(p.y) - int(y)) <= tol
+        return int(p.x), int(p.y)
     except Exception:
+        return None
+
+
+def _cursor_at(x, y, tol=3) -> bool:
+    """系统光标是否已落在 (x, y)（±tol）；用于确认 moveTo 真的生效。"""
+    pos = _cursor_pos()
+    if pos is None:
         return True     # API 异常时不误判为未送达
+    return abs(pos[0] - int(x)) <= tol and abs(pos[1] - int(y)) <= tol
 
 
 def _scroll_delivery_problem(win, x, y, tr) -> str:
@@ -833,10 +841,17 @@ def _scroll_once(win, direction, mode, tr):
     why = _scroll_delivery_problem(win, x, y, tr)
     if why:
         return {'sent': False, 'reason': why, 'x': x, 'y': y}
-    pyautogui.moveTo(x, y)
-    if not _cursor_at(x, y):
-        return {'sent': False, 'reason': f'cursor_not_at_anchor({x},{y})',
-                'x': x, 'y': y}
+    actual = None
+    for attempt in range(1, 4):
+        pyautogui.moveTo(x, y)
+        time.sleep(0.15)   # 等 Windows 完成异步光标移动，再读取位置
+        if _cursor_at(x, y):
+            break
+        actual = _cursor_pos()
+        dprint(f"  ⚠️ 光标未到位（第 {attempt}/3 次）：目标=({x},{y})，实际={actual}")
+    else:
+        reason = f'cursor_not_at_anchor(target=({x},{y}), actual={actual}, attempts=3)'
+        return {'sent': False, 'reason': reason, 'x': x, 'y': y, 'actual': actual}
 
     if mode == 'wheel':
         pyautogui.scroll(-600 if down else 600, x=x, y=y)
@@ -1675,7 +1690,17 @@ def restore_all_tracks(win, max_rounds=6, scan_hint=None, expected_tracks=None) 
     prescan = {'ok': True, 'count': 0, 'steps': 0, 'ambiguous': False,
                'reason': 'skipped'}
     if expected_tracks:
-        prescan = _prescan_track_coverage(win, expected_tracks)
+        # 光标异步移动/窗口焦点抖动会偶发中断预扫。每次从头重扫，而不是沿用
+        # 失败轮次的坐标；仍失败才上报，绝不降级成未覆盖也硬点。
+        prescan_attempts = max(1, int(get_param('track_restore', 'prescan_attempts', 3)))
+        for attempt in range(1, prescan_attempts + 1):
+            prescan = _prescan_track_coverage(win, expected_tracks)
+            prescan['attempts'] = attempt
+            if prescan.get('ok') or attempt >= prescan_attempts:
+                break
+            dprint(f"  ⚠️ 覆盖预扫第 {attempt}/{prescan_attempts} 轮失败"
+                   f"（{prescan.get('reason')}）→ 重新扫描整段，本轮尚未点击任何轨道")
+            time.sleep(0.5)
         dprint(f"  覆盖预扫结果: {prescan}")
         if not prescan.get('ok'):
             # 区分「滚不动」与「能滚但覆盖不够」：前者是视野拿不到（看不见 ≠ 锁着），
