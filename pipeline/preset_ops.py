@@ -25,7 +25,9 @@ if _HERE not in sys.path:
 from pipeline import (  # noqa: E402
     DRAFT_ROOT,
     _STAGING_ROOT,
+    _preset_parts,
     _write_pipeline_backup,
+    canvas_orientation,
     find_draft_by_name,
     find_preset_by_name,
     gen_uuid,
@@ -332,11 +334,7 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     （台账记 cover.source=source_draft）。返回统计 dict。
     """
     src_dir, _src_content, src_name = _resolve_source(source)
-    if presets is None:
-        presets, src_desc = resolve_presets(preset_profile)
-        print(f"🧩 B 预设来源: {src_desc or '无（不合并预设）'}")
-    else:
-        src_desc = "显式传入"
+    src_desc = "显式传入" if presets is not None else ""
 
     if not target_name:
         # 组名归一化（presets_b / Presets_B → b），保证与 watcher 推导的克隆名一致
@@ -360,6 +358,10 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     # 不影响复制）。先读源草稿并做完校验，再复制文件：避免白复制一份，也避免把自动
     # 保存写到一半的 JSON 复制进新草稿。
     src_draft = _read_stable_source(_src_content)
+    if presets is None:
+        presets, src_desc = resolve_presets(
+            preset_profile, orientation=canvas_orientation(src_draft))
+        print(f"🧩 B 预设来源: {src_desc or '无（不合并预设）'}")
     missing = _missing_media_paths(src_draft)
     if missing:
         raise RuntimeError(
@@ -403,7 +405,8 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
         "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     main_dur = get_main_video_duration(draft)
-    for name, alpha in presets:
+    for preset_item in presets:
+        name, alpha, layout = _preset_parts(preset_item)
         pp = find_preset_by_name(name)
         if not pp:
             print(f"  ⚠️ 找不到预设目录，跳过: {name}")
@@ -411,8 +414,8 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
         one = {}
         nt, nm = merge_preset_into_draft(
             draft, pp, offset_us=0, stretch_to_duration_us=main_dur,
-            clip_alpha=alpha, out_manifest=one)
-        new_manifest["presets"].append({"name": name, "alpha": alpha})
+            clip_alpha=alpha, out_manifest=one, layout=layout)
+        new_manifest["presets"].append({"name": name, "alpha": alpha, **layout})
         new_manifest["tracks"].extend(one.get("tracks") or [])
         for mk, ids in (one.get("materials") or {}).items():
             new_manifest["materials"].setdefault(mk, []).extend(ids)

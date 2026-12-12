@@ -25,6 +25,7 @@
     "watch.new_job_grace_min: 新剧宽限期分钟数（默认 10，设 0 关闭）。仅对「首次被发现、history 里还没有任何执行记录」的新剧生效：距 job.json 创建时间不足该分钟数则本轮跳过；期间 job.json 被改过（mtime 变新，说明有人在配裁剪）视为放行，直接走原有静默防抖逻辑。已在队列中的剧不受影响。",
     "watch.stall_heartbeat_s: watcher 心跳停滞判定卡死的秒数（默认 900）。watcher 每 30s 原子写 pipeline/_work/watcher_heartbeat.json；supervisor 发现进程在跑但心跳超过该秒数未更新，判定卡死并杀进程树后重新拉起。心跳缺失、不可解析、pid 不一致或进程刚启动（180s 内）都不判卡死，避免误杀。",
     "presets_a / presets_b: 【必需】预设组数组，元素 {\"name\": \"预设名\", \"alpha\": 0.03(可选，仅滤镜)}；必须与预设库完全一致（可用 pipeline.py --list-presets 查看）。default_preset_profile 指向哪组就用哪组。预设名不存在只告警跳过（成片会少素材）；default_preset_profile 指向的组键不存在时构建直接报错。",
+    "横竖屏混合适配: 预设元素可写 anchor（top-left/top-center/top-right/center-left/center/center-right/bottom-left/bottom-center/bottom-right）+ reference_width/reference_height（制作该预设时的画布分辨率）；合并时保持到该锚点的间距，尺寸按短边等比缩放。reference_* 不写时读预设自带 canvas_config；不写 anchor 的元素完全保持旧坐标。另可配置 presets_<组>_landscape 横屏专用组，横屏优先、未配置时回落 presets_<组>；竖屏始终使用原组。",
     "presets: 旧版裸键，已弃用。保留时视同 presets_a（只在未设 default_preset_profile 时兜底）；新配置请只写 presets_a / presets_b，避免与 presets_a 重复维护。",
     "default_preset_profile: 未传 --profile 时默认使用哪一组，写完整键名，如 \"presets_a\"（也兼容 \"a\"）。watch.preset_profile / job.json workflow.preset_profile 仅供命令行/单次构建使用；watcher 的版本判定 job 优先、prompts 兜底：先读 job.json 的 titles.selected_groups / prompts.items / workflow.preset_profile，job 没有或不完整才回落 03_prompts/prompts.json 的标题组。",
     "多预设组: 每个版本组应有 presets_<组>（A 为 presets_a，B 为 presets_b）。某组缺 presets_<组> 时只把该组标 blocked 并写进 job.json 的 video.outputs.<组>（state=blocked, reason=missing_presets），计划/日志显示缺失；基础版 A 照常生成导出，不会静默降级，也不会伪装成功。--profile a,b 的逗号分隔仅 cover_watch.py 与 batch_runner.py 支持（batch_runner 为每组各生成一份草稿）；pipeline.py 单次只取一组（--profile a 或 --profile presets_a）。",
@@ -46,8 +47,12 @@
   "jianying_log_dir": "",
   "default_preset_profile": "presets_a",
   "presets_a": [
-    { "name": "我的logo" },
+    { "name": "我的logo", "anchor": "top-right", "reference_width": 1080, "reference_height": 1920 },
     { "name": "我的角标贴纸" },
+    { "name": "我的滤镜", "alpha": 0.03 }
+  ],
+  "presets_a_landscape": [
+    { "name": "我的横屏logo", "anchor": "top-right", "reference_width": 1920, "reference_height": 1080 },
     { "name": "我的滤镜", "alpha": 0.03 }
   ],
   "presets_b": [

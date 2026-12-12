@@ -875,10 +875,90 @@ def _collect_inner_materials(inner_draft, new_materials, id_map):
             new_materials[mat_key].append(new_mat)
 
 
+_PRESET_ANCHORS = {
+    "top-left": (-1.0, 1.0), "top-center": (0.0, 1.0), "top-right": (1.0, 1.0),
+    "center-left": (-1.0, 0.0), "center": (0.0, 0.0), "center-right": (1.0, 0.0),
+    "bottom-left": (-1.0, -1.0), "bottom-center": (0.0, -1.0),
+    "bottom-right": (1.0, -1.0),
+}
+
+
+def _canvas_size(draft):
+    canvas = (draft or {}).get("canvas_config") or {}
+    try:
+        width, height = float(canvas.get("width")), float(canvas.get("height"))
+    except (TypeError, ValueError):
+        return None
+    return (width, height) if width > 0 and height > 0 else None
+
+
+def canvas_orientation(draft):
+    """按草稿实际画布判定方向；读不到有效尺寸时返回 None。"""
+    size = _canvas_size(draft)
+    if not size:
+        return None
+    return "landscape" if size[0] > size[1] else "portrait"
+
+
+def _anchor_layout(draft, preset, layout):
+    """解析锚点适配参数；未配置 anchor 时返回 None，旧预设坐标完全不动。"""
+    layout = layout or {}
+    if not layout.get("anchor"):
+        return None
+    anchor = str(layout["anchor"]).strip().lower().replace("_", "-")
+    if anchor not in _PRESET_ANCHORS:
+        raise ValueError(f"未知预设锚点 '{layout['anchor']}'；可选: {sorted(_PRESET_ANCHORS)}")
+    source = None
+    if layout.get("reference_width") is not None or layout.get("reference_height") is not None:
+        try:
+            source = (float(layout["reference_width"]), float(layout["reference_height"]))
+        except (KeyError, TypeError, ValueError) as e:
+            raise ValueError("anchor 的 reference_width/reference_height 必须同时填写为正数") from e
+        if source[0] <= 0 or source[1] <= 0:
+            raise ValueError("anchor 的 reference_width/reference_height 必须同时填写为正数")
+    else:
+        source = _canvas_size(preset)
+    target = _canvas_size(draft)
+    if not source or not target:
+        raise ValueError("anchor 适配需要目标草稿 canvas_config，以及预设制作时的 "
+                         "reference_width/reference_height（或预设自带 canvas_config）")
+    ratio = min(target) / min(source)
+    print(f"  📐 锚点适配: {anchor}，参考画布 {int(source[0])}x{int(source[1])} → "
+          f"{int(target[0])}x{int(target[1])}，短边缩放 {ratio:.4f}")
+    return anchor, source, target, ratio
+
+
+def _adapt_tracks_to_anchor(tracks, spec):
+    """保持元素到指定画布边的物理间距，尺寸按画布短边等比缩放。"""
+    if not spec:
+        return
+    anchor, (sw, sh), (tw, th), ratio = spec
+    ax, ay = _PRESET_ANCHORS[anchor]
+    for track in tracks:
+        for seg in track.get("segments") or []:
+            clip = seg.get("clip")
+            if not isinstance(clip, dict) or not isinstance(clip.get("transform"), dict):
+                continue
+            tf = clip["transform"]
+            x = float(tf.get("x", 0.0) or 0.0)
+            y = float(tf.get("y", 0.0) or 0.0)
+            tf["x"] = ax + (x - ax) * (sw / tw) * ratio
+            tf["y"] = ay + (y - ay) * (sh / th) * ratio
+            scale = clip.get("scale")
+            if not isinstance(scale, dict):
+                scale = {}
+                clip["scale"] = scale
+            sx = scale.get("x", 1.0)
+            sy = scale.get("y", 1.0)
+            scale["x"] = (1.0 if sx is None else float(sx)) * ratio
+            scale["y"] = (1.0 if sy is None else float(sy)) * ratio
+
+
 def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration_us=None,
-                            clip_alpha=None, out_manifest=None):
+                            clip_alpha=None, out_manifest=None, layout=None):
     """把组合预设合并进草稿。
 
+    layout 可配 anchor 与制作时 reference_width/reference_height；不配 anchor 保持旧行为。
     out_manifest 传入 dict 时，会把本次新增的轨道 ID / 素材 ID 追加进去，
     供「克隆草稿换预设」时精确剥离旧预设层（见 preset_ops.strip_preset_layers）。
     """
@@ -891,6 +971,7 @@ def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration
         _preset_dir = os.path.dirname(_preset_dir)
     assert_draft_invariants(
         preset, where=f"预设源文件「{os.path.basename(_preset_dir)}」({preset_path})")
+    anchor_spec = _anchor_layout(draft, preset, layout)
 
     id_map = {}
     new_flat_tracks = []
@@ -1035,6 +1116,11 @@ def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration
             new_flat_tracks.append(new_track)
 
         _collect_inner_materials(preset, new_materials, id_map)
+
+    if anchor_spec:
+        _adapt_tracks_to_anchor(new_flat_tracks, anchor_spec)
+        for inner in new_nested_drafts:
+            _adapt_tracks_to_anchor((inner.get("draft") or {}).get("tracks") or [], anchor_spec)
 
     for t in new_flat_tracks:
         _rewrite_id_refs(t, id_map)
@@ -2654,11 +2740,33 @@ def parse_presets_arg(s):
 
 
 def _preset_items(items):
-    """把预设组配置规范化为 [(name, alpha), ...]，忽略无名项。"""
+    """规范化预设组；只有配置了布局参数的项才带第三个 layout 字典。"""
     if not isinstance(items, list):
         return []
-    return [(it["name"], it.get("alpha")) for it in items
-            if isinstance(it, dict) and it.get("name")]
+    out = []
+    for it in items:
+        if not isinstance(it, dict) or not it.get("name"):
+            continue
+        layout = {k: it[k] for k in ("anchor", "reference_width", "reference_height")
+                  if k in it}
+        item = (it["name"], it.get("alpha"))
+        out.append(item + (layout,) if layout else item)
+    return out
+
+
+def _preset_parts(item):
+    """兼容旧二元组与带布局的三元组，返回 (name, alpha, layout)。"""
+    return item[0], item[1], (item[2] if len(item) > 2 else {})
+
+
+def _profile_items_for_orientation(cfg, name, orientation):
+    """横屏优先 presets_<组>_landscape；未配置该键时回落原预设组。"""
+    items = _find_profile_presets(cfg, name)
+    if str(orientation or "").lower() == "landscape":
+        override = _find_profile_presets(cfg, f"{name}_landscape")
+        if override is not None:
+            return override, True
+    return items, False
 
 
 def _find_profile_presets(cfg, profile):
@@ -2674,11 +2782,12 @@ def _find_profile_presets(cfg, profile):
     return None
 
 
-def resolve_presets(profile=None):
-    """返回 (presets, 来源描述)。presets 为 [(name, alpha), ...]，可能为空列表。
+def resolve_presets(profile=None, orientation=None):
+    """返回 (presets, 来源描述)。旧项保持二元组，布局项为 (name, alpha, layout)。
 
     多账号预设组：
       presets_<组名>           每个账号/渠道一组，如 presets_a / presets_b
+      presets_<组名>_landscape 可选横屏覆盖；orientation=landscape 时优先，缺省回落原组
       default_preset_profile   未显式指定组时用哪一组，写成完整键名如 "presets_a"（也兼容 "a"）
       presets                  兼容旧配置：默认预设组（未配置分组时使用）
     profile 显式指定但配置里没有该组时抛 RuntimeError（避免静默用错品牌物料）。
@@ -2693,21 +2802,25 @@ def resolve_presets(profile=None):
         if isinstance(cfg, dict):
             if profile:
                 name = preset_profile_name(profile)
-                items = _find_profile_presets(cfg, name)
+                items, overridden = _profile_items_for_orientation(cfg, name, orientation)
                 if items is None:
                     raise RuntimeError(
                         f"presets.json 中未找到预设组 'presets_{name}'；"
                         f"可用: {sorted(k for k, v in cfg.items() if isinstance(v, list) and str(k).lower().startswith('presets_'))}")
-                return _preset_items(items), f"配置文件 {os.path.basename(PRESETS_JSON)} / 预设组 {name}"
+                suffix = " / 横屏覆盖" if overridden else ""
+                return (_preset_items(items),
+                        f"配置文件 {os.path.basename(PRESETS_JSON)} / 预设组 {name}{suffix}")
             default_profile = preset_profile_name(cfg.get("default_preset_profile"))
             if default_profile:
-                items = _find_profile_presets(cfg, default_profile)
+                items, overridden = _profile_items_for_orientation(
+                    cfg, default_profile, orientation)
                 if items is None:
                     raise RuntimeError(
                         f"default_preset_profile='{cfg.get('default_preset_profile')}' 未在 presets.json 中定义；"
                         f"应写 presets_<组名>，如 presets_{default_profile}")
+                suffix = " / 横屏覆盖" if overridden else ""
                 return (_preset_items(items),
-                        f"配置文件 {os.path.basename(PRESETS_JSON)} / 默认预设组 {default_profile}")
+                        f"配置文件 {os.path.basename(PRESETS_JSON)} / 默认预设组 {default_profile}{suffix}")
             out = _preset_items(cfg.get("presets"))
             if out:
                 return out, f"配置文件 {os.path.basename(PRESETS_JSON)}"
@@ -2720,7 +2833,7 @@ def resolve_presets(profile=None):
 def warn_missing_presets(presets):
     """校验解析出的预设在预设库中真实存在，缺失项给出醒目告警。"""
     avail = set(list_available_presets())
-    missing = [n for n, _ in presets if n not in avail]
+    missing = [p[0] for p in presets if p[0] not in avail]
     for n in missing:
         print(f"  ⚠️ 预设 '{n}' 在本机剪映预设库中不存在，合并时将被跳过")
         print(f"     可用预设: {sorted(avail) or '(空)'}")
@@ -2896,14 +3009,12 @@ def run_pipeline(draft_name_or_path, video_paths=None,
     _TIMINGS.clear()  # 每次运行重新计时
     _RUN_STARTED_TS = time.time()
 
-    if presets is None:
+    presets_from_config = presets is None
+    if presets_from_config:
+        # 先校验配置；真正选择横屏覆盖组要等视频注入、目标画布确定后再做一次。
         presets, _preset_src = resolve_presets(preset_profile)
         if _preset_src:
             print(f"  🧩 预设来源: {_preset_src}")
-        if do_presets and not presets:
-            print("  ⚠️ 未解析到任何预设（无 presets.json 且无 pipeline_* 前缀预设），本次不使用预设")
-        elif do_presets:
-            warn_missing_presets(presets)
     PRESETS = presets
     # 重建某个账号版本（B/C…）时，封面必须取该组的竖版图；A 组/未指定组保持调用方传参
     # 或抽帧行为不变。组封面缺失时绝不沿用源草稿封面：先用本组成片抽帧兜底，没有
@@ -3158,9 +3269,20 @@ def run_pipeline(draft_name_or_path, video_paths=None,
 
     # ━━━━ Step 2-5: 四个预设（自动拉伸对齐主轨） ━━━━
     if do_presets:
+        if presets_from_config:
+            presets, _preset_src = resolve_presets(
+                preset_profile, orientation=canvas_orientation(draft))
+            PRESETS = presets
+            if _preset_src:
+                print(f"  🧩 按目标画布解析预设: {_preset_src}")
+            if not presets:
+                print("  ⚠️ 未解析到任何预设（无 presets.json 且无 pipeline_* 前缀预设），本次不使用预设")
+            else:
+                warn_missing_presets(presets)
         _write_progress(workdir, "presets_cut", "预设合并 + 裁剪", 0, 0)
         _t_presets = time.time()
-        for idx, (preset_name, alpha_override) in enumerate(PRESETS, start=2):
+        for idx, preset_item in enumerate(PRESETS, start=2):
+            preset_name, alpha_override, layout = _preset_parts(preset_item)
             print(f"━ [{idx}] 加预设: {preset_name} ━━━━━━━━━━━━━━━━━━━━━━━")
             pp = find_preset_by_name(preset_name)
             if not pp:
@@ -3174,8 +3296,10 @@ def run_pipeline(draft_name_or_path, video_paths=None,
                     stretch_to_duration_us=main_dur,
                     clip_alpha=alpha_override,
                     out_manifest=one,
+                    layout=layout,
                 )
-                preset_manifest["presets"].append({"name": preset_name, "alpha": alpha_override})
+                preset_entry = {"name": preset_name, "alpha": alpha_override, **layout}
+                preset_manifest["presets"].append(preset_entry)
                 preset_manifest["tracks"].extend(one.get("tracks") or [])
                 for _mk, _ids in (one.get("materials") or {}).items():
                     preset_manifest["materials"].setdefault(_mk, []).extend(_ids)
@@ -3881,7 +4005,7 @@ if __name__ == "__main__":
         except RuntimeError as e:
             print(f"❌ {e}")
             sys.exit(2)
-        resolved_names = {n for n, _ in resolved}
+        resolved_names = {p[0] for p in resolved}
         print("本机剪映组合预设库:")
         for n in avail:
             marks = []
@@ -3904,7 +4028,7 @@ if __name__ == "__main__":
             except Exception:
                 pass
         print(f"\n当前解析来源: {src or '无（本次将不使用预设）'}")
-        print(f"生效预设: {[n for n, _ in resolved] or '无'}")
+        print(f"生效预设: {[p[0] for p in resolved] or '无'}")
         print("提示: --profile a 选预设组（配置里写 presets_a）；--presets '名1,名2:0.03' 可临时覆盖; "
               "多组批量见 batch_runner.py --profile a,b; 个人固定配置写 pipeline/presets.json")
         sys.exit(0)

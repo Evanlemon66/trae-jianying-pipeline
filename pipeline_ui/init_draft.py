@@ -249,7 +249,8 @@ def init_draft(draft_name: str = None,
                     'error': f'无法从 presets.json 的 admission 段推导默认值: {e}'}
         draft_name = draft_name or _d['draft_name']
         video_dir = video_dir or _d['video_dir']
-    if presets is None:
+    presets_from_config = presets is None
+    if presets_from_config:
         try:
             presets, _src = resolve_presets(preset_profile)
         except RuntimeError as e:
@@ -300,17 +301,26 @@ def init_draft(draft_name: str = None,
     print(f"\n🎬 注入视频")
     episodes_info = inject_videos_into_draft(draft, episodes, normalize=normalize)
     _phase(f'注入视频（ffprobe {len(episodes)} 集）')
-    if not normalize:
-        # 直接引用原始视频时素材尺寸混杂（如 540×960 与 1080×1920），
-        # 与手动导入对齐：画布固定 1080×1920，剪映对 scale=1.0 的素材自动适配。
-        draft['canvas_config'] = {'height': 1920, 'ratio': 'original', 'width': 1080}
-        print(f"   画布: 1080x1920（对齐手动导入）")
+    if presets_from_config:
+        # 注入后画布已取首集真实分辨率，此时再决定 presets_<组>_landscape 是否生效。
+        canvas = draft.get('canvas_config') or {}
+        orientation = ('landscape' if float(canvas.get('width') or 0) >
+                       float(canvas.get('height') or 0) else 'portrait')
+        try:
+            presets, _src = resolve_presets(preset_profile, orientation=orientation)
+        except RuntimeError as e:
+            print(f"❌ {e}")
+            return {'ok': False, 'episodes': 0, 'duration_s': 0, 'error': str(e)}
+        if _src:
+            print(f"🧩 按目标画布解析预设: {_src}")
     total_us = draft.get("duration", 0)
     print(f"   总时长: {total_us/1e6:.1f}s")
 
     preset_manifest = {"profile": preset_profile, "presets": [], "tracks": [], "materials": {},
                        "built_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    for pn, alpha in presets:
+    for preset_item in presets:
+        pn, alpha = preset_item[:2]
+        layout = preset_item[2] if len(preset_item) > 2 else {}
         pp = find_preset_by_name(pn)
         if not pp:
             print(f"  ⚠️ 未找到预设: {pn}，跳过")
@@ -318,8 +328,8 @@ def init_draft(draft_name: str = None,
         print(f"\n🎨 合并预设: {pn}" + (f" (clip.alpha={alpha})" if alpha is not None else ""))
         one = {}
         merge_preset_into_draft(draft, pp, stretch_to_duration_us=total_us,
-                                clip_alpha=alpha, out_manifest=one)
-        preset_manifest["presets"].append({"name": pn, "alpha": alpha})
+                                clip_alpha=alpha, out_manifest=one, layout=layout)
+        preset_manifest["presets"].append({"name": pn, "alpha": alpha, **layout})
         preset_manifest["tracks"].extend(one.get("tracks") or [])
         for _mk, _ids in (one.get("materials") or {}).items():
             preset_manifest["materials"].setdefault(_mk, []).extend(_ids)

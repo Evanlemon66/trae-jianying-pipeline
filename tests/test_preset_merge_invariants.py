@@ -85,6 +85,43 @@ def test_text_preset_syncs_inner_and_wrapper_duration(tmp_path):
     pl.assert_draft_invariants(draft)
 
 
+def _positioned_text_preset():
+    preset = _text_preset(1_000_000)
+    clip = {"transform": {"x": 0.8, "y": 0.8},
+            "scale": {"x": 1.2, "y": 1.2}}
+    preset["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"] = clip
+    preset["tracks"][0]["segments"][0]["clip"] = json.loads(json.dumps(clip))
+    return preset
+
+
+def test_anchor_adapts_flat_and_nested_tracks_to_landscape(tmp_path):
+    """1080×1920 的右上角元素到 1920×1080：像素边距不变，短边相同故尺寸不变。"""
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(_positioned_text_preset()), encoding="utf-8")
+    draft = {"id": "draft", "fps": 30.0, "materials": {}, "tracks": [],
+             "canvas_config": {"width": 1920, "height": 1080}}
+    layout = {"anchor": "top-right", "reference_width": 1080, "reference_height": 1920}
+    pl.merge_preset_into_draft(draft, str(p), layout=layout)
+
+    inner = draft["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"]
+    flat = draft["tracks"][-1]["segments"][0]["clip"]
+    for clip in (inner, flat):
+        assert clip["transform"]["x"] == pytest.approx(0.8875)
+        assert clip["transform"]["y"] == pytest.approx(0.6444444444)
+        assert clip["scale"] == {"x": pytest.approx(1.2), "y": pytest.approx(1.2)}
+
+
+def test_no_anchor_preserves_original_coordinates(tmp_path):
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(_positioned_text_preset()), encoding="utf-8")
+    draft = {"id": "draft", "fps": 30.0, "materials": {}, "tracks": [],
+             "canvas_config": {"width": 1920, "height": 1080}}
+    pl.merge_preset_into_draft(draft, str(p))
+    inner = draft["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"]
+    assert inner == {"transform": {"x": 0.8, "y": 0.8},
+                     "scale": {"x": 1.2, "y": 1.2}}
+
+
 def test_text_preset_does_not_shrink_long_inner(tmp_path):
     """logo文字 场景：内层 12101.467s 已长于时间线，保持原值。"""
     draft = _merge(tmp_path, _text_preset(12101466666))
