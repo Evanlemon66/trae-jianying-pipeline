@@ -85,6 +85,22 @@ def _make(backend, clk, **kw):
                          log=lambda *_a: None, **kw)
 
 
+@pytest.fixture(autouse=True)
+def isolated_launch_env(monkeypatch):
+    """把启动层的「桌面环境探测」钉成空，让本文件的替身后端不依赖真实剪映。
+
+    ensure_jianying 会读真实环境：崩溃框（命中 → 判 died 并重拉）、环境检测窗
+    （命中 → 永不判 ready）、检测器/主进程日志（命中停滞 → 判死）。这些在
+    「机器上正好有剪映在跑 / 有崩溃框 / 日志还在增长」时会走另一条分支，
+    全量跑里就表现成时好时坏的随机失败（单跑却一直绿）。本文件测的是
+    died_late 止血层，与环境取证无关，故一律给空实现。
+    """
+    monkeypatch.setattr(ji.jl, 'crash_dialogs', lambda: [])
+    monkeypatch.setattr(ji.jl, 'env_check_windows', lambda: [])
+    monkeypatch.setattr(ji.jl, 'latest_detector_log_stat', lambda *_a, **_k: None)
+    monkeypatch.setattr(ji.jl, 'jianying_log_snapshot', lambda *_a, **_k: (None, None))
+
+
 class _FakeExporter:
     """只承载 _get_manager 需要的字段（backend 可注入）。"""
 

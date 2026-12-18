@@ -1992,6 +1992,112 @@ def _read_draft_main_segments():
         return None
 
 
+# ================= 主轨选中态「颜色判据」（2026-12-16 新方案） =================
+# 实测依据（本机 2560x1368，破庙 268 集草稿）：
+#   全选后主轨整条被高亮覆盖：RGB=(248,248,248)，三通道差 ≈0（中性白）
+#   未选中素材：缩略图本色，三通道差 >14（青绿/彩色）
+#   时间线末尾空白：中性深灰 RGB=(49,49,53)，三通道差 ≈0
+# 所以只要主轨行内出现「成片彩色列」，就说明有片段没被选中；
+# 空白与选中色同属中性，天然不会误判（此前用几何右端对齐，
+# 会把末尾空白/边缘重绘当成素材右端，268 集下误报"存在漏选"）。
+# 基准亮度按当前画面**自适应采样**，不写死 248，浅色/深色主题都适用。
+_SEL_NEUTRAL_CHROMA = 14     # 三通道最大差 ≤ 此值视为中性（选中白 / 空轨灰）
+_SEL_MIN_RUN_PX = 30         # 连续多少列才算「成片未选中」
+
+
+def _judge_selection_by_color(band, header_skip=0, seg_width=None):
+    """纯像素判定：主轨条带里是否存在成片「未选中素材」。
+
+    band: np.ndarray (h, w, 3+) —— 主轨行条带
+    header_skip: 左侧要跳过的像素列数（调用方已用 x0=tr0+0.075*ww 排除轨道头时为 0）
+    返回 (ok, detail, meta)，meta 供日志与调参用；不依赖任何 UI 句柄，可离线单测。
+    """
+    import numpy as np
+    a = np.asarray(band)
+    skip = max(0, int(header_skip))
+    if a.ndim != 3 or a.shape[2] < 3 or a.shape[1] < (skip + 240):
+        return False, '条带不可用（尺寸/通道不足）', {}
+    a = a[:, skip:, :3].astype(int)
+    col = a.mean(axis=0)                        # (w,3) 逐列均值
+    lum = col.mean(axis=1)
+    chroma = col.max(axis=1) - col.min(axis=1)
+    neutral = chroma <= _SEL_NEUTRAL_CHROMA
+    colored = ~neutral
+
+    # 2026-12-18 段密度联动：剪映选中态是「白描边 + 缩略图仍可见」，每段只有 ~14px 时
+    # 边框与缩略图混叠，会出现 40~80px 的窄彩色条（五灵根废体 121 段实测 70px，
+    # 中性占比 61% 被判"1 段未选中"，而几何证据是 122 条白描边 = 121 段、右端对齐）。
+    # 故最小彩色 run 宽度随段宽放大：min_run = max(40, 3×段宽)。
+    _min_px = max(int(_SEL_MIN_RUN_PX), int(round(3.0 * float(seg_width or 0))))
+
+    def _runs(mask, min_px=_min_px):
+        out, i, n = [], 0, len(mask)
+        while i < n:
+            if mask[i]:
+                j = i
+                while j < n and mask[j]:
+                    j += 1
+                if j - i >= min_px:
+                    out.append((i, j, j - i))
+                i = j
+            else:
+                i += 1
+        return out
+
+    # 选中基准亮度：中性列里的高分位（选中块是画面中最亮的中性区域）。
+    # 不写死 248 —— 浅色主题下空轨底色也可能偏亮，但选中块始终是最高分位，
+    # 因此两套主题共用同一套采样口径，只把推断出的主题写进日志便于核对。
+    sel_ref = float(np.percentile(lum[neutral], 90)) if neutral.any() else float(np.percentile(lum, 90))
+    theme = 'light' if float(np.median(lum)) > 150 else 'dark'
+    runs = _runs(colored)
+    # 灰白素材保护：中性但亮度明显低于选中基准的成片列，可能是黑白缩略图
+    # （未选中却不带色相）。只记 warn 不判失败——空轨道同为中性暗灰，
+    # 判失败会把"内容比视口短"的正常情况误杀。
+    dim_runs = _runs(neutral & (lum < sel_ref - 40))
+    sel_ratio = float(neutral.mean())
+    meta = {'sel_ref_lum': round(sel_ref, 1),
+            'neutral_ratio': round(sel_ratio, 3),
+            'theme_guess': theme,
+            'colored_runs': runs[:5],
+            'dim_neutral_runs': dim_runs[:5],
+            'min_run_px': int(_min_px),
+            'worst_run_px': int(max([w for _s, _e, w in runs], default=0)),
+            'width': int(len(col))}
+    if runs:
+        desc = '，'.join('x%d-%d(%dpx)' % (s, e, w) for s, e, w in runs[:3])
+        return False, (f'主轨有 {len(runs)} 段未选中素材色（{desc}），'
+                       f'中性占比 {sel_ratio:.0%}，选中基准亮度 {sel_ref:.0f}，'
+                       f'主题推断={theme}'), meta
+    warn = ''
+    if dim_runs:
+        w0, w1, ww_ = dim_runs[0]
+        warn = (f'；⚠️另有 {len(dim_runs)} 段中性偏暗区（x{w0}-{w1} {ww_}px）'
+                f'可能是灰白素材或内容末尾空白，未判失败')
+    return True, (f'主轨整条均为选中色（中性占比 {sel_ratio:.0%}，'
+                  f'选中基准亮度 {sel_ref:.0f}，主题推断={theme}），无色块残留{warn}'), meta
+
+
+def _main_track_selection_state(win, ymid, half_h=18, seg_width=None):
+    """截主轨行条带 → 颜色判定。返回 (ok, detail, meta)。
+
+    seg_width：主轨平均段宽（内容宽/段数），用于把"最小彩色 run 宽度"与段密度
+    联动（见 _judge_selection_by_color）；None 时退回固定 40px（旧行为）。
+    """
+    import numpy as np
+    tr = _find_timeline_rect(win)
+    if not tr:
+        return False, '取不到时间线矩形', {}
+    _wl, _wt, ww, _wh = get_window_rect(win)
+    x0 = int(tr[0]) + int(0.075 * ww)
+    x1 = int(tr[2]) - 4
+    y0, y1 = int(ymid) - int(half_h), int(ymid) + int(half_h) + 1
+    try:
+        band = np.array(capture_region(x0, y0, max(1, x1 - x0), max(1, y1 - y0)))
+    except Exception as e:
+        return False, f'条带截图失败 {type(e).__name__}: {e}', {}
+    return _judge_selection_by_color(band, seg_width=seg_width)
+
+
 def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None):
     """Home 回时间线首 → Ctrl+A 全选主轨片段，并用分层取证判定选中是否成立。
 
@@ -2092,15 +2198,49 @@ def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None)
         exp = int(expect_segments)
         seg_ok, seg_why = _grade_borders(segs, line_xs, exp, bounds, draft_n, win)
 
-    ok = tc_ok and seg_ok
+    # ===== 放行判据：时间码 + 主轨整条是否为「选中色」（+ 窄条噪声时几何兜底）=====
+    # 段宽 = 内容宽 / 期望段数；喂给颜色判据把"最小彩色 run"与段密度联动
+    seg_w = None
+    try:
+        if exp > 0 and bounds and bounds[0] is not None and bounds[1] is not None:
+            seg_w = max(1.0, (float(bounds[1]) - float(bounds[0])) / float(exp))
+    except Exception:
+        seg_w = None
+    sel_ok, sel_why, sel_meta = _main_track_selection_state(win, ymid, seg_width=seg_w)
+    ok = tc_ok and sel_ok
+
+    # 几何兜底放行（2026-12-18 方案 B）：仅当颜色失败属于「窄条噪声」时才用几何证据
+    # 放行，两个条件必须同时成立：
+    #   ① 几何自身通过（白描边数 == 期望段数 + 右端对齐，_grade_borders）；
+    #   ② 颜色失败是窄条性质：中性占比 ≥50%，且最宽彩色条 ≤ 视宽 10%。
+    # 真漏选（整条青绿，中性≈0）或大片漏选（彩色条 >10% 视宽）仍然判失败。
+    narrow_only = ((not sel_ok)
+                   and float(sel_meta.get('neutral_ratio') or 0) >= 0.5
+                   and int(sel_meta.get('worst_run_px') or 0)
+                   <= max(80, int(0.10 * int(sel_meta.get('width') or 0))))
+    geom_ok = bool(seg_ok) and len(line_xs) >= 2
+    if (not ok) and narrow_only and geom_ok:
+        # 段宽只在 bounds 可用时才算得出（exp=61 且 bounds=None 时 seg_w 为 None），
+        # 不能直接按浮点格式打印，否则兜底放行这一行会 TypeError 打断整轮选中判定。
+        dprint(f"  ✅ 几何兜底放行：段宽≈{seg_w if seg_w is None else round(seg_w, 1)}px "
+               f"时颜色判据把段边界当漏选"
+               f"（min_run={sel_meta.get('min_run_px')}px，最宽彩色条="
+               f"{sel_meta.get('worst_run_px')}px，中性占比={sel_meta.get('neutral_ratio')}）；"
+               f"几何证据=白描边 {len(line_xs)} 条 / exp={exp} 右端对齐通过")
+        ok = True
+
+    # ---- 旧几何判据：只保留作对照日志，不再参与放行（证实新方案后可整段删除）----
     bounds_why = bounds[2] if bounds else 'bounds=None'
     cover_ok, cover_detail = _outline_covers_view(win, line_xs) if len(line_xs) >= 2 else (False, '白线不足')
-    dprint(f"  {'✅' if ok else '⚠️'} 选中取证: 时间码={tc_text or '未读到'}（{tc_why}）；"
-           f"主轨白描边 {len(line_xs)} 条 → {segs} 段；"
-           f"内容端点 {bounds_why}；"
-           f"覆盖视图 {cover_ok} {cover_detail}；"
-           f"分段判据={seg_why}；"
-           f"键盘焦点={focus_ok}")
+    dprint(f"  {'✅' if ok else '⚠️'} 选中取证(颜色): 时间码={tc_text or '未读到'}（{tc_why}）；"
+           f"{sel_why}；基准亮度={sel_meta.get('sel_ref_lum')} "
+           f"中性占比={sel_meta.get('neutral_ratio')} "
+           f"段宽≈{seg_w if seg_w is None else round(seg_w, 1)}px "
+           f"min_run={sel_meta.get('min_run_px')}px "
+           f"最宽彩色条={sel_meta.get('worst_run_px')}px")
+    dprint(f"  ℹ️ 对照(几何·不参与放行): 主轨白描边 {len(line_xs)} 条 → {segs} 段；"
+           f"内容端点 {bounds_why}；覆盖视图 {cover_ok} {cover_detail}；"
+           f"分段判据={seg_why}；键盘焦点={focus_ok}")
     return ok
 
 
@@ -2130,15 +2270,22 @@ def _grade_borders(segs, line_xs, exp, bounds, draft_n, win):
     # 右端对齐作为主判据
     if bounds is not None:
         if hug_ok:
-            # 右端对齐通过，合并比保险（防伪通过：内容端误测得窄 + 白线又少）
+            # 合并比保险（防伪通过：内容端误测得窄 + 白线又少）。
+            # 但大集数草稿缩放后会视觉合并：268 段在 ~1700px 里每段仅 ~6px，
+            # 段间白描边低于 55% 高度阈值，_main_outline_segments 只数到 5~6 段，
+            # exp/segs 可达 50+ —— 这是已知缩放假象，不是漏选。
+            # 故仅当 draft JSON 地面真值（_draft_video_segment_count）与 exp 不一致
+            # 时才硬拦截；一致时像素漏数不可信，合并比降为 ⚠️ 日志，仍放行。
             ratio = exp / segs
-            if ratio > 3.0:
+            draft_ok = draft_n is not None and draft_n == exp
+            if ratio > 3.0 and not draft_ok:
                 return False, (f'exp={exp} segs={segs} 合并比 {ratio:.2f}>3.0 → '
                                f'疑似内容端测窄或白描边过少，不放行')
-            draft_ok = draft_n is not None and draft_n == exp
             extra = '' if draft_ok else f'（draft 段数 {draft_n} != {exp}）'
+            warn = (f' ⚠️合并比 {ratio:.2f}>3.0（大集数缩放漏数），'
+                    f'靠 draft={draft_n}=={exp} 真值兜底放行') if (ratio > 3.0 and draft_ok) else ''
             return True, (f'exp={exp} segs={segs} 右端对齐通过 ({hug_detail}) '
-                          f'合并比 {ratio:.2f}{extra}')
+                          f'合并比 {ratio:.2f}{extra}{warn}')
         return False, f'exp={exp} 右端对齐未通过 ({hug_detail})'
     # bounds is None → 降级：只看 segs≥min_segs + draft 对得上
     draft_ok = draft_n is not None and draft_n == exp

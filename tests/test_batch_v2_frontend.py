@@ -9,6 +9,7 @@ STATIC = ROOT / "pipeline_ui" / "console" / "static"
 APP = (STATIC / "app.js").read_text(encoding="utf-8")
 VIEW = (STATIC / "view.js").read_text(encoding="utf-8")
 API = (STATIC / "api.js").read_text(encoding="utf-8")
+STYLE = (STATIC / "style.css").read_text(encoding="utf-8")
 
 
 def test_payload_is_fully_materialized_v2_without_v1_top_level_fields():
@@ -106,10 +107,14 @@ def test_failed_rerun_scope_and_child_log_api_are_wired():
     assert 'data-rerun-scope="failed"' in VIEW
     assert "data-rerun-detail" in VIEW
     assert "data-rerun-current" in VIEW
-    assert "rerun: (id, scope)" in API
-    assert '{ scope: scope || "all" }' in API
+    # 历史行内「重新执行」入口：子任务行带 data-rerun-job，单行不带
+    assert "data-rerun-run" in VIEW
+    assert "data-rerun-job" in VIEW
+    assert "rerun: (id, scope, jobId)" in API
+    assert 'job_id: jobId || ""' in API
     assert '"?child=" + encodeURIComponent(childId)' in API
     assert "API.rerun(rid, scope)" in APP
+    assert "API.rerun(rid, scope, jobId)" in APP
     assert "API.runDetail(fold.dataset.parentRun, fold.dataset.batchChild)" in APP
 
 
@@ -307,4 +312,66 @@ def test_history_child_rows_show_both_ids_and_cleanup_for_finished_jobs():
         assert out["fullClean"] == 0, "连草稿清理且零残留才收起入口"
         assert out["fullDone"] is True
         assert out["rowCount"] == 2
+        browser.close()
+
+
+def test_history_operation_column_has_label_and_contained_layout():
+    assert "<th>阶段</th><th>操作</th>" in VIEW
+    assert VIEW.count("history-operation-cell") == 2  # 单任务行 + 批量子任务行
+    assert "flex-wrap: wrap" in STYLE
+    assert "justify-content: flex-start" in STYLE
+    # 操作列不沿用旧 localStorage 中可能过窄的缓存宽度。
+    assert "if (i < cols.length - 1 && Number(w) > 40)" in APP
+    assert "cols[cols.length - 1].style.width = HISTORY_COL_DEFAULT[cols.length - 1]" in APP
+
+
+def test_history_action_buttons_do_not_overlap_stage_content():
+    """四个行内按钮并存时，也只能在操作列内换行，不能盖住阶段列。"""
+    pw = pytest.importorskip("playwright.sync_api")
+    with pw.sync_playwright() as p:
+        try:
+            browser = p.chromium.launch(headless=True)
+        except Exception as exc:
+            pytest.skip(f"Chromium 不可用：{exc}")
+        page = browser.new_page(viewport={"width": 1600, "height": 900})
+        page.set_content("<html><body></body></html>")
+        page.add_style_tag(path=str(STATIC / "style.css"))
+        page.add_script_tag(path=str(STATIC / "view.js"))
+        state = {
+            "history": [{
+                "id": "failed-with-actions", "mode": "batch", "status": "failed",
+                "series_dir": r"D:\短剧\测试剧", "draft_name": "draft-1", "params": {},
+                "stage": {"label": "导出（含多账号）"},
+                "error_line": "失败原因：HTTP Request failed: 403；这里是一段较长的阶段输出，用于验证它只在阶段列内换行。",
+            }],
+            "historyQuery": "", "historyStatus": "all", "historyPage": 1,
+        }
+        out = page.evaluate("""(state) => {
+          document.body.innerHTML = View.history(state);
+          const row = document.querySelector('tr[data-run="failed-with-actions"]');
+          const stage = row.children[8].getBoundingClientRect();
+          const operation = row.children[9].getBoundingClientRect();
+          const actions = row.querySelector('.history-actions');
+          const actionBox = actions.getBoundingClientRect();
+          const buttons = Array.from(actions.querySelectorAll(':scope > button, :scope > details > summary'))
+            .map((el) => el.getBoundingClientRect());
+          return {
+            headers: Array.from(document.querySelectorAll('.history-table thead th'))
+              .map((el) => el.textContent),
+            stageRight: stage.right,
+            operationLeft: operation.left,
+            operationRight: operation.right,
+            actionLeft: actionBox.left,
+            actionRight: actionBox.right,
+            flexWrap: getComputedStyle(actions).flexWrap,
+            minButtonLeft: Math.min(...buttons.map((b) => b.left)),
+            maxButtonRight: Math.max(...buttons.map((b) => b.right)),
+          };
+        }""", state)
+        assert out["headers"][-2:] == ["阶段", "操作"]
+        assert out["flexWrap"] == "wrap"
+        assert out["actionLeft"] >= out["stageRight"]
+        assert out["minButtonLeft"] >= out["operationLeft"]
+        assert out["actionRight"] <= out["operationRight"]
+        assert out["maxButtonRight"] <= out["operationRight"]
         browser.close()

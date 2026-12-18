@@ -41,6 +41,9 @@ def _stub_export(monkeypatch, tmp_path, *, script_exists=True, lock_ok=True, tim
     monkeypatch.setitem(sys.modules, 'ui_recognize_translate',
                         SimpleNamespace(DRAFT_ROOT=str(tmp_path / 'no_drafts')))
     monkeypatch.setattr(ui_pipeline, '_step_timeout', lambda *_args: timeout)
+    # 导出已改为停滞检测：把 façade 的 timeout 映射为「零进展窗口」（秒）。
+    # timeout=0 → 首个轮询即判卡死，等价于旧实现的「立即超时」。
+    monkeypatch.setattr(ui_pipeline, '_EXPORT_STALL_MIN_S', timeout)
     return SimpleNamespace(acquire=acquire, release=release, rmtree=rmtree, remove=remove)
 
 
@@ -64,12 +67,12 @@ def test_draft_duration_candidate_from_admission_config(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize(('duration_s', 'expected'), [
-    (42.68, 90),
-    (73.6, 90),
-    (551.77, 195),
+    (42.68, 150),   # min 90 + 稳定窗 60
+    (73.6, 150),    # min 90 + 稳定窗 60
+    (551.77, 255),  # 比率算出 195 + 稳定窗 60
 ])
 def test_vocal_timeout_covers_artifact_stability_window(duration_s, expected):
-    """短剧等待不得短于产物稳定判据，长剧仍按实测比率计算。"""
+    """人声分离超时 = max(90, 草稿时长×基线×130%) + 60s 稳定窗，覆盖 30s 产物稳定判据。"""
     assert ui_pipeline._step_timeout('vocal_separate', duration_s) == expected
 
 
@@ -180,7 +183,7 @@ def test_export_timeout_stops_jianying_before_wrapper(monkeypatch, tmp_path):
     result = ui_pipeline.step_export(str(tmp_path), draft_name='demo')
 
     assert result['ok'] is False
-    assert result['error'] == 'export_timeout_0s'
+    assert result['error'] == 'export_stall_0s'
     assert events == ['jianying_kill', 'wrapper_kill', 'wrapper_communicate']
     env.release.assert_called_once_with()
 
@@ -199,14 +202,19 @@ def test_export_exception_cleans_live_process_before_lock_release(
     class LiveProcess:
         returncode = None
 
-        def poll(self):
-            return self.returncode
+        def __init__(self):
+            self.killed = False
 
-        def wait(self, timeout):
-            raise error
+        def poll(self):
+            # 停滞检测改为轮询 poll()：等待期异常从此处抛出（等价旧的 wait 异常）；
+            # 被 kill 之后恢复正常返回 rc，供 cleanup 确认「已停止」并释放导出锁。
+            if not self.killed:
+                raise error
+            return self.returncode
 
         def kill(self):
             events.append('wrapper_kill')
+            self.killed = True
             self.returncode = -1
 
         def communicate(self):
@@ -277,7 +285,8 @@ def test_first_cleanup_interrupt_is_preserved(monkeypatch, tmp_path):
 
         def poll(self):
             self.poll_calls += 1
-            if self.poll_calls == 1:
+            # 第 1 次在主循环（返回 None→判停滞），第 2 次落在 cleanup 的首次状态读取
+            if self.poll_calls == 2:
                 raise KeyboardInterrupt('first interrupt')
             return self.returncode
 
@@ -356,6 +365,40 @@ def test_export_popen_uses_no_window_creationflags(monkeypatch, tmp_path):
     assert captured['kwargs']['creationflags'] == getattr(subprocess, 'CREATE_NO_WINDOW', 0)
     assert captured['kwargs']['env']['JY_HIDE_WINDOW'] == '1'
     assert str(_ROOT / 'pipeline') in captured['kwargs']['env']['PYTHONPATH'].split(os.pathsep)
+    env.release.assert_called_once_with()
+
+
+def test_export_stall_not_triggered_while_artifact_grows(monkeypatch, tmp_path):
+    """方案 B 核心保证：有进展就不杀——窗口极小时，只要产物指标持续变化，
+    导出仍应跑完并成功；同一窗口下零进展则会被判卡死（见上一个用例）。"""
+    env = _stub_export(monkeypatch, tmp_path, timeout=0)
+    calls = {'n': 0}
+
+    class Growing:
+        returncode = None
+
+        def poll(self):
+            calls['n'] += 1
+            if calls['n'] > 6:
+                self.returncode = 0
+            return self.returncode
+
+        def kill(self):
+            self.returncode = -1
+
+        def communicate(self):
+            return '', ''
+
+    monkeypatch.setattr(ui_pipeline, '_export_stall_metrics',
+                        lambda rec, output_path=None: {'mp4': float(100 + calls['n'])})
+    monkeypatch.setattr(ui_pipeline, '_EXPORT_STALL_MIN_S', 0.05)
+    monkeypatch.setattr(ui_pipeline, '_EXPORT_STALL_POLL_S', 0.01)
+    monkeypatch.setattr(subprocess, 'Popen', Mock(return_value=Growing()))
+
+    result = ui_pipeline.step_export(str(tmp_path), draft_name='demo',
+                                     export_dir=str(tmp_path))
+
+    assert result['ok'] is True, result
     env.release.assert_called_once_with()
 
 

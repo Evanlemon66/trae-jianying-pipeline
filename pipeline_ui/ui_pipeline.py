@@ -51,6 +51,7 @@ from jy_instance import JyInstance
 from no_window import hidden_child_env
 import ui_calibration
 from ui_core import dprint, connect_jianying, op_timeline, take_op_marks
+from pipeline import apply_draft_cover, save_draft, cover_writing_enabled
 
 
 # ================= 步骤注册表 =================
@@ -140,7 +141,22 @@ _S0_RATIO = {
     'export': 311.9 / 551.77,              # 两轮 295.3/328.5 取均值
 }
 _EXPORT_JITTER = 0.10   # 导出两轮实测抖动 ≈10%（295.3s vs 328.5s），显式计入
-_VOCAL_MIN_TIMEOUT = 90  # 短剧实测产物约 20–30s 才齐，还需稳定 30s 与轮询余量
+
+
+def _tuning(key, default):
+    """读「策略参数」（presets.ui_tuning > calibration > DEFAULTS）；失败用 default。"""
+    try:
+        from ui_calibration import get_tuning
+        v = get_tuning(key, default)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+_VOCAL_MIN_TIMEOUT = int(_tuning('vocal_min_timeout', 90))  # 分离等待下限（实测产物 ~20–30s 才齐，还需稳定 30s 与轮询余量）
+# C: 人声分离在「基线×130%」之上再显式加 60s，覆盖 30s 产物稳定窗 + 30s 轮询粒度余量。
+#    短草稿的 30% margin 常被这两项吃掉（婆婆来养老 481s→170s，产物到齐瞬间即超时）。
+_VOCAL_SETTLE_GRACE = int(_tuning('vocal_settle_grace', 60))
 # 兜底基线（2026-10-30 准入实测 551.77s 草稿：分离 70.7s / 识别 53.6s / 导出 563.1s）
 _FALLBACK_RATIO = {'vocal_separate': 0.128, 'recognize_translate': 0.097, 'export': 1.021}
 
@@ -185,7 +201,7 @@ def _step_timeout(step_key, duration_s):
         ratio *= (1 + _EXPORT_JITTER)
     timeout = math.ceil(ratio * float(duration_s) * _TIMEOUT_MARGIN)
     if step_key == 'vocal_separate':
-        timeout = max(_VOCAL_MIN_TIMEOUT, timeout)
+        timeout = max(_VOCAL_MIN_TIMEOUT, timeout) + _VOCAL_SETTLE_GRACE
     return timeout
 
 
@@ -283,17 +299,19 @@ def step_precheck(workdir):
 
 def step_init_draft(workdir, draft_name=None, video_dir=None, video_limit=None,
                     video_range=None, cut_s=None, normalize=False, preset_profile=None,
-                    cover_image=None, cover_any_image=False):
+                    cover_image=None, cover_any_image=False, write_cover=None):
     """[0] 初始化草稿：创建/重置 → 注入视频 → 合并预设 → 发布 → 打开。
     video_limit=None 表示全部集数；传 N 表示取前 N 集。
     normalize=False 直接引用原始视频（跳过逐集重编码）。
-    preset_profile 选 presets.json 里的 presets_<组名>。"""
+    preset_profile 选 presets.json 里的 presets_<组名>。
+    write_cover=None 走 presets.json write_cover（默认 True）；False 时不写封面，
+    只解析来源落 _cover_plan.json（终检后导出前由 step_export 消费）。"""
     from init_draft import init_draft
     t0 = time.time()
-    kwargs = {'video_limit': video_limit, 'video_range': video_range,
+    kwargs = {'workdir': workdir, 'video_limit': video_limit, 'video_range': video_range,
               'cut_s': cut_s, 'normalize': normalize,
               'preset_profile': preset_profile, 'cover_image': cover_image,
-              'cover_any_image': cover_any_image}
+              'cover_any_image': cover_any_image, 'write_cover': write_cover}
     if draft_name:
         kwargs['draft_name'] = draft_name
     if video_dir:
@@ -322,11 +340,139 @@ def step_cut_timeline(workdir, cut_s=None):
             'inputs': {'cut_s': cut_s, 'skipped': True, 'moved_to_init': True}}
 
 
-def step_vocal_separate(workdir, vocal_mode='none'):
-    from ui_vocal_separate import run_vocal_separate
+def _force_kill_jianying():
+    """假死自愈：死锁的剪映会阻塞所有 UI 调用，必须强杀后再冷启动。
+
+    2026-12-16 实测：判定假死后直接走 open_draft，会卡在「回首页/关草稿」约 2.5 分钟；
+    强杀后 20 秒内即可冷启动并重新打开草稿。
+    """
+    try:
+        import psutil
+        killed = []
+        for p in psutil.process_iter(['name']):
+            if 'jianyingpro' in (p.info['name'] or '').lower():
+                try:
+                    p.kill()
+                    killed.append(p.pid)
+                except Exception:
+                    pass
+        if killed:
+            dprint(f"  🔪 已强杀剪映进程 {killed}（假死实例不响应 UI，只能重启）")
+            time.sleep(3)
+        else:
+            dprint("  ⚠️ 未找到剪映进程（可能已退出），继续冷启动")
+    except Exception as e:
+        dprint(f"  ⚠️ 强杀剪映失败（继续尝试重开）: {e}")
+
+
+_LAYOUT_REOPEN_MAX = 5   # 左侧「文本」面板非基准态：关编辑页重进草稿的最大次数
+
+
+def _close_edit_page():
+    """关闭当前编辑页（点标题栏「回首页」），让后续 open_draft 是"重新进入"。
+
+    为什么必须显式关：open_draft 的卡片查找是跨窗口的（编辑页窗口子树里也能扫到
+    首页卡片），不先回首页就可能只是把同一个已打开的草稿再点一次 —— 面板停靠态
+    不会复位，重试等于空转。
+    """
+    from ui_core import connect_jianying
+    from ui_nav import switch_to_home
+    win, page = None, None
+    try:
+        win, page = connect_jianying(retry=False)
+    except Exception as e:
+        dprint(f"  ⚠️ 回首页前连接剪映失败: {str(e)[:80]}")
+    if win and page == 'edit':
+        ok = switch_to_home()
+        dprint(f"  ↩️ 已关闭编辑页（回首页）: {'ok' if ok else '未确认'}")
+        time.sleep(1.0)
+    elif page == 'home':
+        dprint("  ↩️ 已在首页（编辑页已关闭）")
+
+
+def step_vocal_separate(workdir, vocal_mode='none', draft_name=None):
+    from ui_vocal_separate import run_vocal_separate, JianyingHungError
     timeout = _step_timeout('vocal_separate', _draft_duration_s())
-    dprint(f"  分离等待超时（按草稿时长×基线×130%）：{timeout}s")
-    return run_vocal_separate(workdir=workdir, vocal_mode=vocal_mode, timeout_sec=timeout)
+    _dur_s = _draft_duration_s()
+    dprint(f"  分离等待超时（草稿时长×基线×130% + 稳定窗{_VOCAL_SETTLE_GRACE}s）：{timeout}s")
+
+    def _call(force_retrigger=False):
+        # 假死异常在此捕获并转为失败信号，交由下方重开草稿自愈；
+        # run_vocal_separate 入口已 _reset_hung_guard，重试时计数清零。
+        try:
+            return run_vocal_separate(workdir=workdir, vocal_mode=vocal_mode,
+                                      timeout_sec=timeout,
+                                      draft_duration_s=_dur_s,
+                                      force_retrigger=force_retrigger)
+        except JianyingHungError as e:
+            dprint(f"  🛑 {e} → 强杀剪映后冷启动自愈")
+            return {'ok': False, 'error': str(e),
+                    'reopen_draft': True, 'restart_jianying': True}
+
+    r = _call()
+    if r.get('ok'):
+        return r
+
+    # 布局非基准态（左侧「文本」面板停靠展开）→ 关闭编辑页、重新点草稿进入，至多 5 次。
+    # 为什么不用"点收起面板"：剪映的面板停靠态由它自己记忆，点收起不一定生效且会污染
+    # 面板锚点；用户要求直接走"退出编辑页 → 重新进稿"这条确定性路径。
+    if draft_name and r.get('error_class') == 'calib_layout_mismatch' \
+            and r.get('layout_reason') == 'left_text_panel':
+        for _i in range(1, _LAYOUT_REOPEN_MAX + 1):
+            dprint(f"  🔄 布局自检：左侧「文本」面板展开 → 第 {_i}/{_LAYOUT_REOPEN_MAX} 次"
+                   f"关闭编辑页并重新点草稿「{draft_name}」")
+            try:
+                _close_edit_page()
+                from ui_nav import open_draft
+                open_draft(draft_name)
+            except Exception as e:
+                dprint(f"  ⚠️ 重新进入编辑页失败（停止重试）: {str(e)[:160]}")
+                break
+            r = _call()
+            if r.get('ok'):
+                dprint(f"  ✅ 第 {_i} 次重新进入后布局自检通过")
+                return r
+            if r.get('layout_reason') != 'left_text_panel':
+                break      # 换成别的原因了 → 交回下面的通用恢复逻辑
+        if not r.get('ok') and r.get('layout_reason') == 'left_text_panel':
+            dprint(f"  ❌ 左侧「文本」面板连续 {_LAYOUT_REOPEN_MAX} 次仍存在，停止重进并报失败")
+            return r
+
+    # 恢复：假死(reopen_draft) 或 enable 失败且剪映已重启(page!=edit) → 重开原草稿重试一次
+    reopen = bool(r.get('reopen_draft'))
+    if draft_name:
+        try:
+            page = None
+            if not reopen:
+                from ui_core import connect_jianying
+                _win, page = connect_jianying()
+            if reopen or page != 'edit':
+                from ui_nav import open_draft
+                why = "剪映假死" if reopen else f"剪映已重启（page={page}）"
+                if r.get('restart_jianying'):
+                    # 2026-12-16 事故：死锁的剪映对 UI 操作全阻塞，"重开草稿"会在
+                    # 「回首页/关草稿」那步挂死 2 分半。故先强杀进程，再由 open_draft 冷启动。
+                    _force_kill_jianying()
+                dprint(f"  🔄 人声分离失败（{why}），重开草稿「{draft_name}」后重试一次")
+                open_draft(draft_name)
+                retry = _call(force_retrigger=True)   # 重试强制关→开，打破僵尸开关状态
+                if (not retry.get('ok')
+                        and r.get('error_class') == 'jianying_crash'
+                        and retry.get('error_class') != 'jianying_crash'):
+                    # 重试仍失败：保留"崩溃"这个真因，别让连带异常（如
+                    # scan_tracks 找不到 MainTimeLineRoot）盖掉它。
+                    retry['error'] = f"剪映崩溃（重开草稿重试后仍失败）：{r.get('error')}"
+                    retry['error_class'] = 'jianying_crash'
+                    dprint(f"  ❌ 人声分离失败：{retry['error']}")
+                return retry
+        except Exception as e:
+            # 2026-12-17 破庙事故：这里只打了一行 message（"cannot unpack non-iterable
+            # NoneType object"），没有栈，无法定位是哪个调用返回了 None。补完整栈。
+            import traceback
+            dprint(f"  ⚠️ 人声恢复重试异常（保留原失败结果）: {e}")
+            for _ln in traceback.format_exc().rstrip().splitlines()[-12:]:
+                dprint(f"    {_ln}")
+    return r
 
 
 def step_recognize_translate(workdir):
@@ -406,13 +552,172 @@ def step_finalize(workdir, subtitle_align=True):
             'error': None if ok else 'verify failed'}
 
 
+def _rescan_series_cover(workdir, draft_name, cover_any_image=False, preset_profile=None):
+    """导出前重扫剧目录：任务启动时无封面、但运行期间才生成了封面
+    （cover_job/04_covers/cover_04_vertical.* 或 封面.*），此时覆盖
+    _cover_plan.json，避免继续走首集抽帧兜底。不影响已有上传图计划。
+    与 init_draft 的 find_series_cover 同口径。"""
+    from init_draft import find_series_cover
+    from ui_recognize_translate import DRAFT_ROOT
+    draft_dir = os.path.join(DRAFT_ROOT, draft_name)
+    series_dir = None
+    try:
+        with open(os.path.join(draft_dir, "draft_content.json"), encoding="utf-8") as f:
+            dd = json.load(f)
+        for m in dd.get("materials", {}).get("videos", []):
+            p = m.get("path") or ""
+            if "__jy_norm__" in p:
+                series_dir = os.path.dirname(os.path.dirname(p))
+                break
+    except Exception:
+        return
+    if not series_dir or not os.path.isdir(series_dir):
+        return
+    cover_src = find_series_cover(series_dir, allow_any_image=cover_any_image,
+                                  profile=preset_profile)
+    if not cover_src:
+        return
+    plan_path = os.path.join(workdir, "_cover_plan.json")
+    existing = {}
+    if os.path.isfile(plan_path):
+        try:
+            with open(plan_path, encoding="utf-8") as f:
+                existing = json.load(f)
+        except Exception:
+            existing = {}
+    # 已有明确上传图计划 → 不覆盖（上传图优先级最高）
+    if existing.get("cover_image"):
+        return
+    old = "首集抽帧兜底" if existing.get("extract_from_video") else "无计划"
+    dprint(f"  🖼️ 导出前重扫剧目录发现封面：{os.path.basename(cover_src)}"
+           f"（原{old}），改用新图")
+    try:
+        with open(plan_path, "w", encoding="utf-8") as f:
+            json.dump({"cover_image": cover_src,
+                       "extract_from_video": None,
+                       "video_start_s": 0.0}, f, ensure_ascii=False)
+    except Exception as e:
+        dprint(f"  ⚠️ 写入封面计划失败（忽略，沿用原计划）: {e}")
+
+
+def _consume_cover_plan(workdir, draft_name, write_cover=None):
+    """终检后、导出前：消费 init_draft 存的 _cover_plan.json，把封面真正写入磁盘草稿。
+
+    与串流 Step 10.9 同口径：读磁盘最新 draft_content.json → apply_draft_cover 挂
+    cover composition + 落 draft_cover.jpg → save_draft。write_cover=False 或无计划
+    时跳过。计划消费后删除（无论成败），避免下轮误用。
+    返回 {'written': bool, 'kind': 'image'|'extract'|None}。
+    """
+    plan_path = os.path.join(workdir, "_cover_plan.json")
+    written = False
+    kind = None
+    if cover_writing_enabled(write_cover) and os.path.isfile(plan_path):
+        from ui_recognize_translate import DRAFT_ROOT as _dr
+        try:
+            with open(plan_path, encoding="utf-8") as _f:
+                _plan = json.load(_f)
+            _dp = os.path.join(_dr, draft_name)
+            with open(os.path.join(_dp, "draft_content.json"), encoding="utf-8") as _f:
+                _disk_draft = json.load(_f)
+            _res = apply_draft_cover(
+                _disk_draft, _dp,
+                cover_image=_plan.get("cover_image"),
+                extract_from_video=_plan.get("extract_from_video"),
+                video_start_s=float(_plan.get("video_start_s") or 0.0),
+            )
+            if _res.get("ok"):
+                save_draft(_disk_draft, os.path.join(_dp, "draft_content.json"))
+                written = True
+                kind = "image" if _plan.get("cover_image") else "extract"
+                _kind_cn = "上传/剧目录图" if kind == "image" else "首集抽帧"
+                print(f"  🖼️ 终检后已写入封面（{_kind_cn}）")
+            else:
+                print("  ⚠️ 终检后封面写入失败，导出将用剪映默认首帧封面")
+        except Exception as _e:
+            print(f"  ⚠️ 终检后封面写入异常，导出将用剪映默认首帧封面: {_e}")
+    if os.path.isfile(plan_path):
+        try:
+            os.remove(plan_path)
+        except OSError:
+            pass
+    return {'written': written, 'kind': kind}
+
+
+# ── 导出「停滞检测」：有进展就不杀（与 pipeline/batch_runner.py 同口径）──
+# 不再按总时长硬截断：慢机器/超长剧只要产物在增长就一直等。
+# 真卡死由导出器 robust_auto_export 自带看门狗先判（出产物后 180s、启动最长 1800s 无增长）；
+# 本窗口只兜「子进程整体冻死、内层看门狗也跑不动」的极小概率场景，故须 > 1800s。
+_EXPORT_STALL_MIN_S = float(_tuning('export_stall_min', 35)) * 60
+_EXPORT_STALL_POLL_S = float(_tuning('export_stall_poll_s', 5))
+
+
+def _export_stall_metrics(rec, output_path=None):
+    """导出进展指标 {名: 数值}，任一变化即算「有进展」。
+    用「变化」而非「增大」，兼容重导出时体积/百分比归零重置（也是活动）。
+    口径与 robust_auto_export 写出的 progress.json 一致（体积/百分比）。"""
+    m = {}
+    if isinstance(rec, dict):
+        for key, name in (('size', 'jsize'), ('exported_mb', 'mb'),
+                          ('percent_value', 'pct')):
+            try:
+                v = float(rec[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if v > 0:
+                m[name] = v
+    try:
+        if output_path and os.path.isfile(output_path):
+            m['mp4'] = float(os.path.getsize(output_path))
+    except OSError:
+        pass
+    return m
+
+
+def _export_progress_text(rec, elapsed_s):
+    """父进程日志口径：直接复述导出子进程心跳里的体积/百分比/ETA。
+
+    剪映 5.9 导出中途写的是 UUID 临时文件名，编码结束才落盘改名，所以父进程自己
+    stat 导出目录恒为 0（旧实现只看 Videos 临时目录 + 最终成品路径，全程显示 0MB）。
+    这里改读 <导出根>/<草稿>.progress.json，与 robust_auto_export 的进度口径一致。
+    """
+    if not rec:
+        return (f"  ...导出中（已 {elapsed_s:.0f}s）心跳未就绪"
+                "（等子进程写 progress.json，剪映仍在编码）")
+
+    def _num(key):
+        try:
+            return float(rec[key])
+        except (KeyError, TypeError, ValueError):
+            return None
+
+    mb, total, pct = _num('exported_mb'), _num('total_mb'), _num('percent_value')
+    parts = []
+    if mb is not None and total:
+        parts.append(f"{mb:.0f}/{total:.0f}MB")
+    elif mb is not None:
+        parts.append(f"{mb:.0f}MB")
+    if pct is not None:
+        parts.append(f"{pct:.0f}%")
+    head = (f"  ...导出中（已 {elapsed_s:.0f}s）"
+            + (" ".join(parts) if parts else str(rec.get('percent') or '进度未知')))
+    eta = _num('eta_s')
+    if eta and eta > 0:
+        head += f" 约剩 {max(1, int(round(eta / 60)))} 分钟"
+    attempt = _num('attempt')
+    if attempt:
+        head += f"（第 {attempt:.0f}/{rec.get('attempts_max') or '?'} 次尝试）"
+    return head
+
+
 def step_export(workdir, draft_name=None, resolution=None, require_cover=None, cover_image=None,
-                export_dir=None, export_timeout_min=None, export_retries=None):
+                export_dir=None, export_timeout_min=None, export_retries=None, write_cover=None,
+                preset_profile=None, cover_any_image=False):
     """导出 MP4。调用 .trae/skills/jianying-editor/examples/robust_auto_export.py。
     其 CLI: robust_auto_export.py <draft_name> <output_path> [--move] [--retries N] [--resolution X]
 
-    require_cover=None 表示自动推断：草稿里存在 draft_cover.jpg（用户上传的封面，
-    或没上传时 init_draft 从首集抽帧生成的）才强制校验封面；两者都没有就只校验 mp4。
+    require_cover=None 表示自动推断：草稿里存在 draft_cover.jpg（本步终检后按
+    init_draft 存的 _cover_plan.json 写入：上传图 / 剧目录图 / 首集抽帧）才强制校验
+    封面；write_cover=False 或无计划时不写封面，只校验 mp4。
     剪映 5.9 导出不再自动落 `<剧名>-封面.jpg`，所以有草稿封面时用 draft_cover.jpg 补位，
     避免「视频完整导出却因缺封面判失败」。
     """
@@ -488,6 +793,13 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
         if not draft_name:
             return {'ok': False, 'duration_s': round(time.time()-t0, 1), 'error': 'no_draft_name'}
 
+        # ── 终检后、导出前：真正写封面（消费 init_draft 存的 _cover_plan.json）──
+        # write_cover=False 或无计划时跳过，草稿不带封面，下面自动推断 require_cover=False。
+        if cover_writing_enabled(write_cover):
+            # 任务启动时无封面、运行期间才生成 → 重扫剧目录覆盖计划，避免走抽帧兜底
+            _rescan_series_cover(workdir, draft_name, cover_any_image, preset_profile)
+        _consume_cover_plan(workdir, draft_name, write_cover)
+
         # 自动推断：草稿里有 draft_cover.jpg（上传封面或抽帧兜底）才要求产物必须带封面
         if auto_cover and not require_cover:
             try:
@@ -537,10 +849,15 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
             if draft_cover and os.path.isfile(draft_cover):
                 cmd += ['--cover-fallback-image', draft_cover]
                 dprint(f"  封面补位来源：{draft_cover}")
-        timeout = (float(export_timeout_min) * 60 if export_timeout_min is not None
-                   else _step_timeout('export', expected_s))
+        # 停滞检测（与 batch 统一）：有进展就不杀，不再按总时长硬截断。
+        # export_timeout_min 语义统一为「零进展窗口下限」，不再兼作总时长上限
+        # （旧逻辑的 max(显式, 自适应) 总时长 cap 会误杀慢机器上的正常导出）。
+        stall_s = max(_EXPORT_STALL_MIN_S,
+                      float(export_timeout_min) * 60
+                      if export_timeout_min is not None else 0.0)
         dprint(f"  导出草稿「{draft_name}」→ {output_path}（时长 {expected_s}s，"
-               f"分辨率 {resolution or '沿用剪映当前值'}，导出后搬回 workdir，超时 {timeout}s）")
+               f"分辨率 {resolution or '沿用剪映当前值'}，导出后搬回 workdir，"
+               f"停滞窗口 {stall_s/60:g}min：有进展就不杀）")
 
         try:
             # 清理上一轮导出残留（否则首读体积=旧产物，会骗过「已写盘」看门狗、干扰进度判读）
@@ -576,40 +893,42 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
                 env=_child_env,
             )
 
-            def _sizes_mb():
-                """(临时目录体积, 成品体积) MB——分开统计，防旧文件污染判读"""
-                tmp = 0
-                for dp, _d, files in os.walk(_tmp_root):
-                    for fn in files:
-                        try:
-                            tmp += os.path.getsize(os.path.join(dp, fn))
-                        except OSError:
-                            pass
-                try:
-                    out = os.path.getsize(output_path)
-                except OSError:
-                    out = 0
-                return tmp / 1e6, out / 1e6
+            # 进度读子进程心跳：运行中写 <导出根>/<草稿>.progress.json（完成才挪进成品目录）
+            _bundle_dir = os.path.dirname(output_path)
+            _progress_json = os.path.join(
+                os.path.dirname(_bundle_dir),
+                os.path.basename(_bundle_dir) + '.progress.json')
 
-            last_tmp = 0.0
-            deadline = t0 + timeout
-            while True:
-                remaining = deadline - time.time()
-                if remaining <= 0:
-                    dprint(f"[6] 导出 MP4 ❌  超时 {timeout}s")
-                    return {'ok': False, 'duration_s': round(time.time()-t0, 1),
-                            'error': f'export_timeout_{timeout}s', 'inputs': {'cmd': cmd}}
+            def _read_export_progress():
                 try:
-                    proc.wait(timeout=min(30, remaining))
+                    with open(_progress_json, encoding='utf-8') as f:
+                        return json.load(f) or {}
+                except (OSError, ValueError):
+                    return {}
+
+            # 有进展就不杀：轮询产物指标，连续 stall_s 秒零进展才判负。
+            prev_metrics = {}
+            last_change = time.time()
+            last_report = 0.0
+            while True:
+                if proc.poll() is not None:
                     break
-                except subprocess.TimeoutExpired:
-                    tmp_mb, out_mb = _sizes_mb()
-                    delta = tmp_mb - last_tmp
-                    last_tmp = tmp_mb
-                    dprint(f"  ...导出中（已 {time.time()-t0:.0f}s）"
-                           f"临时 {tmp_mb:.0f}MB / 成品 {out_mb:.0f}MB"
-                           + (f"（临时新增 {delta:.0f}MB，写盘中）" if delta > 0.5
-                              else "（临时无新增，准备阶段/未写盘）"))
+                cur = _export_stall_metrics(_read_export_progress(), output_path)
+                if any(prev_metrics.get(k) != cur[k] for k in cur):
+                    last_change = time.time()
+                prev_metrics = cur
+                idle = time.time() - last_change
+                if idle >= stall_s:
+                    dprint(f"[6] 导出 MP4 ❌ 停滞 {idle/60:.1f}min 零进展"
+                           f"（窗口 {stall_s/60:g}min）→ 判卡死")
+                    return {'ok': False, 'duration_s': round(time.time()-t0, 1),
+                            'error': f'export_stall_{int(stall_s)}s',
+                            'inputs': {'cmd': cmd}}
+                now = time.time()
+                if now - last_report >= 30:
+                    last_report = now
+                    dprint(_export_progress_text(_read_export_progress(), now - t0))
+                time.sleep(_EXPORT_STALL_POLL_S)
 
             try:
                 _log_fh.close()
@@ -764,21 +1083,24 @@ def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None
                 video_limit=None, video_range=None, normalize=False, export_resolution=None,
                 preset_profile=None, cover_image=None, cover_any_image=False,
                 export_dir=None, export_timeout_min=None, export_retries=None,
-                subtitle_align=True):
+                subtitle_align=True, write_cover=None):
     """每个步骤的实参（调度统一 impl(**kw)）。"""
     if step_key == 'init_draft':
         return {'workdir': workdir, 'draft_name': draft_name, 'video_dir': video_dir,
                 'video_limit': video_limit, 'video_range': video_range,
                 'cut_s': cut_s, 'normalize': normalize, 'preset_profile': preset_profile,
-                'cover_image': cover_image, 'cover_any_image': cover_any_image}
+                'cover_image': cover_image, 'cover_any_image': cover_any_image,
+                'write_cover': write_cover}
     if step_key == 'vocal_separate':
-        return {'workdir': workdir, 'vocal_mode': vocal_mode}
+        return {'workdir': workdir, 'vocal_mode': vocal_mode, 'draft_name': draft_name}
     if step_key == 'cut_timeline':
         return {'workdir': workdir, 'cut_s': cut_s}
     if step_key == 'export':
         return {'workdir': workdir, 'draft_name': draft_name, 'resolution': export_resolution,
                 'cover_image': cover_image, 'export_dir': export_dir,
-                'export_timeout_min': export_timeout_min, 'export_retries': export_retries}
+                'export_timeout_min': export_timeout_min, 'export_retries': export_retries,
+                'write_cover': write_cover, 'preset_profile': preset_profile,
+                'cover_any_image': cover_any_image}
     if step_key == 'finalize':
         return {'workdir': workdir, 'subtitle_align': subtitle_align}
     return {'workdir': workdir}
@@ -843,7 +1165,8 @@ def run_pipeline_ui(workdir: str,
                     export_dir: str = None,
                     export_timeout_min: float = None,
                     export_retries: int = None,
-                    subtitle_align: bool = True):
+                    subtitle_align: bool = True,
+                    write_cover=None):
     """
     执行纯 UI 自动化 pipeline。
 
@@ -990,14 +1313,14 @@ def run_pipeline_ui(workdir: str,
                          preset_profile=preset_profile, cover_image=cover_image,
                          cover_any_image=cover_any_image, export_dir=export_dir,
                          export_timeout_min=export_timeout_min, export_retries=export_retries,
-                         subtitle_align=subtitle_align)
+                         subtitle_align=subtitle_align, write_cover=write_cover)
         ui_calibration.take_trace()          # 清掉轨迹；UI 入参由准入测试记录落盘
         try:
             # step 子预算：用动态超时（准入基线×草稿时长×130%）；
-            # 算不出来（无基线/无草稿时长）就不额外限制，只受总预算约束。
+            # 导出已改为「停滞检测、无总时长上限」，故不再套 step 子预算（只受总预算约束）。
+            # 旧逻辑用 export_timeout_min×60 作 export 子预算，与实际等待口径不一致。
             try:
-                _step_max = (float(export_timeout_min) * 60
-                             if step_key == 'export' and export_timeout_min is not None
+                _step_max = (None if step_key == 'export'
                              else _step_timeout(step_key, _draft_duration_s()))
             except Exception:
                 _step_max = None
@@ -1034,6 +1357,7 @@ def run_pipeline_ui(workdir: str,
             save_state(workdir, completed, draft_name=draft_name)
         else:
             dprint(f"\n  ❌ {step_label} 失败，停止 pipeline")
+            _save_fail_shot(step_key)
             all_ok = False
             break
 
@@ -1079,6 +1403,22 @@ def _power_keepalive(on: bool) -> bool:
         return False
 
 
+def _save_fail_shot(step_key):
+    """阶段失败瞬间截屏存证（只读，不改变流程、不抛异常）。
+
+    失败后剪映往往马上被重启或关窗，现场消失就再也无法定位。
+    必须走纯 Win32 截图：失败时剪映常已卡死，UIA 会把取证本身也挂住
+    （2026-12-15 事故：connect_jianying 阻塞导致失败收尾卡死）。
+    """
+    try:
+        from ui_vocal_separate import save_evidence
+        # 刻意不含「失败/异常/找不到」等词：这些行会被 runner 的失败原因提取器
+        # 打分选中，截图提示不该冒充失败原因。
+        save_evidence('stage_' + step_key)
+    except Exception as e:
+        dprint(f"  ⚠️ 现场截图未生成: {e}")
+
+
 def main():
     from ui_core import install_timestamp_stdout
     install_timestamp_stdout()   # 所有 print 统一带墙钟毫秒前缀
@@ -1098,7 +1438,9 @@ def main():
     parser.add_argument('--export-dir', default=None,
                         help='[8] 本作业成品导出根目录（默认 workdir / presets.json）')
     parser.add_argument('--export-timeout', dest='export_timeout_min', type=float, default=None,
-                        metavar='分钟', help='[8] 本作业导出超时分钟数（默认动态预算）')
+                        metavar='分钟',
+                        help='[8] 导出「零进展停滞窗口」分钟数下限（默认 35；'
+                             '有进展就不杀，不按总时长限制）')
     parser.add_argument('--retries', dest='export_retries', type=int, default=None,
                         help='[8] 本作业导出重试次数（默认 exporter 内置值）')
     parser.add_argument('--no-watch', action='store_true', help=argparse.SUPPRESS)
@@ -1111,6 +1453,9 @@ def main():
     parser.add_argument('--cover-any-image', dest='cover_any_image', action='store_true',
                         help='[0] 封面兜底允许用剧目录任意图片（默认关闭：只认 cover_job 契约图 / '
                              '封面.*，无则抽帧）')
+    parser.add_argument('--no-cover', dest='no_cover', action='store_true',
+                        help='不写草稿封面（草稿不带 draft_cover.jpg / cover composition，'
+                             '导出走剪映首帧缩略图）；等价于 presets.json write_cover=false')
     parser.add_argument('--profile', dest='preset_profile', default=None, metavar='A',
                         help='[0] 预设组名（presets.json 里的 presets_<组名>），多账号各用各的预设')
     parser.add_argument('--extra-profiles', dest='extra_profiles', default=None, metavar='B,C',
@@ -1179,6 +1524,7 @@ def main():
             export_dir=args.export_dir,
             export_timeout_min=args.export_timeout_min,
             export_retries=args.export_retries,
+            write_cover=not args.no_cover,
         )
     finally:
         _power_keepalive(False)

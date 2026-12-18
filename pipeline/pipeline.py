@@ -19,7 +19,8 @@ from jy_cover import set_draft_cover, set_cover_composition
 
 from export_config import (get_deps_root, get_font_path, get_presets_root,
                            get_projects_root, preset_profile_name)
-from subtitle_layout import SUBTITLE_Y_CN, SUBTITLE_Y_EN
+from subtitle_layout import (SUBTITLE_Y_CN, SUBTITLE_Y_EN, subtitle_y_en,
+                             subtitle_y_cn, subtitle_font_size)
 import job_manifest as jm
 import step_cache as sc  # noqa: E402  产物级内容缓存（断点续跑）
 from no_window import NO_WINDOW, install_default_hidden, hidden_child_env
@@ -875,12 +876,44 @@ def _collect_inner_materials(inner_draft, new_materials, id_map):
             new_materials[mat_key].append(new_mat)
 
 
-_PRESET_ANCHORS = {
-    "top-left": (-1.0, 1.0), "top-center": (0.0, 1.0), "top-right": (1.0, 1.0),
-    "center-left": (-1.0, 0.0), "center": (0.0, 0.0), "center-right": (1.0, 0.0),
-    "bottom-left": (-1.0, -1.0), "bottom-center": (0.0, -1.0),
-    "bottom-right": (1.0, -1.0),
+# 四角标准坐标：来自用户最终调整的「四角位检查_竖屏_01 / 横屏_01」。
+# 只替换目标角位坐标，不随画布比例改变元素尺寸。
+_PRESET_CORNER_COORDS = {
+    "portrait": {
+        "top-left": (-0.8236125409603119, 0.9009059220552444),
+        "top-right": (0.8421978503465652, 0.9113471060991287),
+        "bottom-left": (-0.8079202175140381, -0.8920900151133537),
+        "bottom-right": (0.6703081429004669, -0.9519799575209618),
+    },
+    "landscape": {
+        "top-left": (-0.8236125409603119, 0.6865215301513672),
+        "top-right": (0.8421978503465652, 0.7195516228675842),
+        "bottom-left": (-0.9013309553265572, -0.8246438801288603),
+        "bottom-right": (0.8010587841272354, -0.9083359390497203),
+    },
 }
+
+# 归一化坐标（-1..1）距中心超过此值才判定贴边；居中元素（含全屏滤镜）不做角位适配
+_PRESET_ANCHOR_THRESHOLD = 0.3
+
+
+def _detect_anchor(x, y, threshold=_PRESET_ANCHOR_THRESHOLD):
+    """从竖版归一化坐标探测元素贴在哪条边/角；居中返回 None（横屏竖屏都不动）。"""
+    if x > threshold:
+        h = "right"
+    elif x < -threshold:
+        h = "left"
+    else:
+        h = "center"
+    if y > threshold:
+        v = "top"
+    elif y < -threshold:
+        v = "bottom"
+    else:
+        v = "center"
+    if h == "center" and v == "center":
+        return None
+    return f"{v}-{h}"
 
 
 def _canvas_size(draft):
@@ -892,6 +925,22 @@ def _canvas_size(draft):
     return (width, height) if width > 0 and height > 0 else None
 
 
+def _preset_canvas_size(preset):
+    """取预设制作时的画布尺寸：优先顶层 canvas_config，其次内层组合草稿。
+
+    组合预设的顶层 draft_content.json 常是 0×0，真实画布在内层
+    materials.drafts[].draft.canvas_config（如 1080×1920）。
+    """
+    s = _canvas_size(preset)
+    if s:
+        return s
+    for inner in (preset or {}).get("materials", {}).get("drafts", []) or []:
+        s = _canvas_size(inner.get("draft") or {})
+        if s:
+            return s
+    return None
+
+
 def canvas_orientation(draft):
     """按草稿实际画布判定方向；读不到有效尺寸时返回 None。"""
     size = _canvas_size(draft)
@@ -901,13 +950,19 @@ def canvas_orientation(draft):
 
 
 def _anchor_layout(draft, preset, layout):
-    """解析锚点适配参数；未配置 anchor 时返回 None，旧预设坐标完全不动。"""
+    """解析锚点适配参数，返回 (anchor, source, target)。
+
+    anchor 为具体角位名（如 'bottom-right'）时整组元素统一用它（presets.json 显式覆盖）；
+    anchor 为 None 时按每个元素的源坐标逐元素自动探测角位（默认，无需配置）。
+    源/目标画布任一无法确定时返回 None，坐标完全不动。
+    """
     layout = layout or {}
-    if not layout.get("anchor"):
-        return None
-    anchor = str(layout["anchor"]).strip().lower().replace("_", "-")
-    if anchor not in _PRESET_ANCHORS:
-        raise ValueError(f"未知预设锚点 '{layout['anchor']}'；可选: {sorted(_PRESET_ANCHORS)}")
+    explicit = layout.get("anchor")
+    anchor = None
+    if explicit:
+        anchor = str(explicit).strip().lower().replace("_", "-")
+        if anchor not in _PRESET_CORNER_COORDS["portrait"]:
+            raise ValueError(f"未知预设锚点 '{explicit}'；可选: {sorted(_PRESET_CORNER_COORDS['portrait'])}")
     source = None
     if layout.get("reference_width") is not None or layout.get("reference_height") is not None:
         try:
@@ -917,48 +972,54 @@ def _anchor_layout(draft, preset, layout):
         if source[0] <= 0 or source[1] <= 0:
             raise ValueError("anchor 的 reference_width/reference_height 必须同时填写为正数")
     else:
-        source = _canvas_size(preset)
+        source = _preset_canvas_size(preset)
     target = _canvas_size(draft)
     if not source or not target:
-        raise ValueError("anchor 适配需要目标草稿 canvas_config，以及预设制作时的 "
-                         "reference_width/reference_height（或预设自带 canvas_config）")
-    ratio = min(target) / min(source)
-    print(f"  📐 锚点适配: {anchor}，参考画布 {int(source[0])}x{int(source[1])} → "
-          f"{int(target[0])}x{int(target[1])}，短边缩放 {ratio:.4f}")
-    return anchor, source, target, ratio
+        if anchor:
+            raise ValueError("anchor 适配需要目标草稿 canvas_config，以及预设制作时的 "
+                             "reference_width/reference_height（或预设自带 canvas_config）")
+        return None  # 自动模式下画布尺寸未知，跳过适配（保持坐标原样）
+    if source != target:
+        mode = f"显式 {anchor}" if anchor else "逐元素自动探测"
+        print(f"  📐 四角标准适配[{mode}]: 参考画布 {int(source[0])}x{int(source[1])} → "
+              f"{int(target[0])}x{int(target[1])}；仅替换标准坐标，保持元素缩放")
+    return anchor, source, target
 
 
-def _adapt_tracks_to_anchor(tracks, spec):
-    """保持元素到指定画布边的物理间距，尺寸按画布短边等比缩放。"""
+def _adapt_tracks_to_anchor(tracks, spec, skip_material_ids=None):
+    """按元素原角位直接套用目标方向的四角标准坐标，保持原始缩放。
+
+    居中、边中点等非四角元素不动；skip_material_ids 用于跳过组合外层包装段。
+    """
     if not spec:
         return
-    anchor, (sw, sh), (tw, th), ratio = spec
-    ax, ay = _PRESET_ANCHORS[anchor]
+    skip_material_ids = skip_material_ids or set()
+    explicit_anchor, _source, (tw, th) = spec
+    orientation = "landscape" if tw > th else "portrait"
+    standard = _PRESET_CORNER_COORDS[orientation]
     for track in tracks:
         for seg in track.get("segments") or []:
+            if seg.get("material_id") in skip_material_ids:
+                continue
             clip = seg.get("clip")
             if not isinstance(clip, dict) or not isinstance(clip.get("transform"), dict):
                 continue
             tf = clip["transform"]
             x = float(tf.get("x", 0.0) or 0.0)
             y = float(tf.get("y", 0.0) or 0.0)
-            tf["x"] = ax + (x - ax) * (sw / tw) * ratio
-            tf["y"] = ay + (y - ay) * (sh / th) * ratio
-            scale = clip.get("scale")
-            if not isinstance(scale, dict):
-                scale = {}
-                clip["scale"] = scale
-            sx = scale.get("x", 1.0)
-            sy = scale.get("y", 1.0)
-            scale["x"] = (1.0 if sx is None else float(sx)) * ratio
-            scale["y"] = (1.0 if sy is None else float(sy)) * ratio
+            anchor = explicit_anchor or _detect_anchor(x, y)
+            coords = standard.get(anchor)
+            if coords is None:
+                continue
+            tf["x"], tf["y"] = coords
 
 
 def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration_us=None,
                             clip_alpha=None, out_manifest=None, layout=None):
     """把组合预设合并进草稿。
 
-    layout 可配 anchor 与制作时 reference_width/reference_height；不配 anchor 保持旧行为。
+    layout 可配 anchor 与制作时 reference_width/reference_height；不配 anchor 时按原坐标自动探测角位，
+    再套目标方向的四角标准坐标；缩放保持不变。
     out_manifest 传入 dict 时，会把本次新增的轨道 ID / 素材 ID 追加进去，
     供「克隆草稿换预设」时精确剥离旧预设层（见 preset_ops.strip_preset_layers）。
     """
@@ -979,6 +1040,7 @@ def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration
     new_nested_drafts = []
     seen_track_keys = set()
     seen_sticker_material_ids = set()
+    composite_wrapper_ids = set()
 
     raw_inner_drafts = preset.get("materials", {}).get("drafts", [])
     valid_inner_drafts = [i for i in raw_inner_drafts if not _is_inner_empty(i)]
@@ -999,6 +1061,8 @@ def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration
         track_types = _inner_track_types(inner)
 
         if "text" in track_types:
+            wrapper_mats = _composite_wrapper_materials(preset, inner.get("id"))
+            composite_wrapper_ids.update(m.get("id") for m in wrapper_mats if m.get("id"))
             new_inner = deepcopy(inner)
             new_inner["combination_id"] = gen_uuid()
             inner_draft_obj = new_inner.get("draft", {})
@@ -1054,7 +1118,14 @@ def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration
             inner_draft_obj["duration"] = need_us
             if isinstance(new_inner.get("duration"), (int, float)):
                 new_inner["duration"] = max(int(new_inner["duration"]), need_us)
-            for wrap_mat in _composite_wrapper_materials(preset, inner.get("id")):
+            if anchor_spec:
+                # 内外画布必须同尺寸，否则剪映打开时会对组合内容再做一次自动缩放。
+                tw, th = anchor_spec[2]
+                canvas = inner_draft_obj.setdefault("canvas_config", {})
+                canvas["width"], canvas["height"] = int(tw), int(th)
+                for wrap_mat in wrapper_mats:
+                    wrap_mat["width"], wrap_mat["height"] = int(tw), int(th)
+            for wrap_mat in wrapper_mats:
                 wrap_mat["duration"] = max(int(wrap_mat.get("duration") or 0), need_us)
 
             new_nested_drafts.append(new_inner)
@@ -1118,7 +1189,9 @@ def merge_preset_into_draft(draft, preset_path, offset_us=0, stretch_to_duration
         _collect_inner_materials(preset, new_materials, id_map)
 
     if anchor_spec:
-        _adapt_tracks_to_anchor(new_flat_tracks, anchor_spec)
+        wrapper_material_ids = {id_map.get(mid, mid) for mid in composite_wrapper_ids}
+        _adapt_tracks_to_anchor(new_flat_tracks, anchor_spec,
+                                skip_material_ids=wrapper_material_ids)
         for inner in new_nested_drafts:
             _adapt_tracks_to_anchor((inner.get("draft") or {}).get("tracks") or [], anchor_spec)
 
@@ -1182,8 +1255,16 @@ def crop_before_us(draft, cut_us):
                 new_tgt_dur = tgt_dur - overlap_before
                 if src:
                     src_start = src.get("start", 0)
-                    new_src_start = src_start + overlap_before
-                    seg["source_timerange"] = {"start": new_src_start, "duration": new_tgt_dur}
+                    src_dur = src.get("duration", 0)
+                    # 按「素材/时间线」真实比率推进素材侧，而不是把 source 直接
+                    # 设成 target：1× 段 ratio=1，与旧实现逐位等价；变速段
+                    # (ratio=2.0 快放等) 和图片轨(source≠target) 若沿用旧写法会
+                    # 少推进/多推进素材，前者丢内容、后者越界（混沌灵根 2026-12-15）。
+                    ratio = (src_dur / tgt_dur) if (src_dur and tgt_dur) else 1.0
+                    cut_src = int(round(overlap_before * ratio))
+                    new_src_dur = max(1, src_dur - cut_src) if src_dur else new_tgt_dur
+                    seg["source_timerange"] = {"start": src_start + cut_src,
+                                               "duration": new_src_dur}
                 seg["target_timerange"] = {"start": new_tgt_start, "duration": new_tgt_dur}
                 new_segs.append(seg)
                 cut_track_segs.append((track.get("type"), seg.get("material_id", ""), f"cropped {tgt_start}->{new_tgt_start}"))
@@ -1245,6 +1326,85 @@ def _cover_start_for_cut(video_path, cut_us):
     except Exception:
         pass
     return cut_s
+
+
+def cover_writing_enabled(explicit=None):
+    """本次 pipeline 是否写入草稿封面。
+
+    explicit=None 时读 presets.json 顶层 write_cover（缺省 True，保持现有行为）；
+    显式 True/False 直接生效。关掉后整条流水线不写 draft_cover.jpg、不挂 cover
+    composition（串流建稿/导出前重挂、UI 建稿/导出前写封面全部跳过），导出走
+    剪映默认首帧缩略图。不影响流水线之外独立调用的封面工具。
+    """
+    if explicit is not None:
+        return bool(explicit)
+    try:
+        with open(PRESETS_JSON, encoding="utf-8") as f:
+            val = json.load(f).get("write_cover")
+    except Exception:
+        return True
+    if val is None:
+        return True
+    return bool(val)
+
+
+def apply_draft_cover(draft, draft_dir, *, cover_image=None,
+                      extract_from_video=None, extract_time_s=3.0,
+                      video_start_s=0.0):
+    """统一写草稿封面：挂 composition（剪映 5.9 必需）+ 写 draft_cover.jpg。
+
+    所有链路（串流 / UI 建稿 / 克隆换预设）都走这里，保证写入口径一致。
+    幂等：set_cover_composition 先摘旧 cover composition，重复调用不叠加。
+    抽帧时先 set_draft_cover 落 draft_cover.jpg，再用它挂 composition；
+    给图时两者都用原图。返回 {'ok','cover_image','extracted_from'}。
+    """
+    if not (cover_image or extract_from_video):
+        return {"ok": False, "cover_image": None, "extracted_from": None}
+
+    comp_ok = False
+    cover_ok = False
+    extracted_from = None
+
+    if cover_image and os.path.exists(cover_image):
+        try:
+            comp_ok = set_cover_composition(draft, draft_dir, cover_image)
+        except Exception as e:
+            print(f"  ⚠️ 封面 composition 异常（已忽略）: {e}")
+        try:
+            cover_ok = set_draft_cover(draft_dir, cover_image=cover_image)
+        except Exception as e:
+            print(f"  ⚠️ draft_cover.jpg 写入异常（已忽略）: {e}")
+    elif extract_from_video and os.path.exists(extract_from_video):
+        extracted_from = extract_from_video
+        try:
+            cover_ok = set_draft_cover(
+                draft_dir, extract_from_video=extract_from_video,
+                extract_time_s=extract_time_s, video_start_s=video_start_s)
+        except Exception as e:
+            print(f"  ⚠️ 抽帧封面异常（已忽略）: {e}")
+        frame_path = os.path.join(draft_dir, "draft_cover.jpg")
+        if cover_ok and os.path.exists(frame_path):
+            try:
+                comp_ok = set_cover_composition(draft, draft_dir, frame_path)
+            except Exception as e:
+                print(f"  ⚠️ 抽帧封面 composition 异常（已忽略）: {e}")
+
+    return {"ok": bool(comp_ok and cover_ok), "cover_image": cover_image,
+            "extracted_from": extracted_from}
+
+
+def rehook_cover_composition(draft, draft_dir, cover_image):
+    """补翻等步骤重写磁盘 draft_content.json 后，重新挂 cover composition。
+
+    draft_cover.jpg 不受补翻影响，这里只补 composition（幂等），不重新抽帧/复制。
+    """
+    if not (cover_image and os.path.exists(cover_image)):
+        return False
+    try:
+        return set_cover_composition(draft, draft_dir, cover_image)
+    except Exception as e:
+        print(f"  ⚠️ 封面重挂 composition 异常（已忽略）: {e}")
+        return False
 
 
 def find_filter_video_segments(draft):
@@ -1591,15 +1751,18 @@ def _find_episode_vocals(workdir, idx, total_units):
 
 
 def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC",
-                       font_size=30, color=[1.0, 1.0, 1.0, 1.0], stroke_color=[0, 0, 0, 0.8],
+                       color=[1.0, 1.0, 1.0, 1.0], stroke_color=[0, 0, 0, 0.8],
                        stroke_width=4, visible=True, sub_type=0):
     """写入字幕轨（严格复刻剪映原生双语字幕结构）。
 
     原生约定（参考 10月22日 草稿）：
-      中文字幕: track.attribute=2, seg.track_attribute=2, render_index=14000, transform.y=-0.56
-      英文字幕: track.attribute=0, seg.track_attribute=0, render_index=14052,
-               transform.y=-0.7523595505617979（对齐「被踹下悬崖，我化身海东青赶山宠妻_第01-80集串流」）
+      中文字幕: track.attribute=2, seg.track_attribute=2, render_index=14000
+      英文字幕: track.attribute=0, seg.track_attribute=0, render_index=14052
       两条 track 均 flag=1 / is_default_name=true，segment.visible 控制显隐。
+    样式基准（2026-12-18 定稿）：字号与 y 坐标一律以「UI 剪辑模式（剪映原生识别+
+    翻译）」的实测值为准，并按画布方向切换 —— 见 subtitle_layout.subtitle_font_size
+    与 subtitle_y_cn / subtitle_y_en。此前字号被硬编码成 5.0（依据是一份横屏草稿），
+    导致竖屏回退路径的字幕只有原生的 62.5%。
     """
     text_mats = []
     segs = []
@@ -1608,7 +1771,10 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
     is_cn = (sub_type == 0)
     track_attribute = 2 if is_cn else 0
     render_index = 14000 if is_cn else 14052
-    transform_y = SUBTITLE_Y_CN if is_cn else SUBTITLE_Y_EN
+    # 英文轨按画布方向选 y：横屏 -0.4515 / 竖屏 -0.7524；中文轨同理（横屏 -0.73 / 竖屏 -0.56）
+    orientation = canvas_orientation(draft)
+    transform_y = subtitle_y_cn(orientation) if is_cn else subtitle_y_en(orientation)
+    sub_size = subtitle_font_size(orientation)
 
     MIN_DUR_US = 1_500_000
 
@@ -1657,7 +1823,8 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
             "caption_template_info": {"category_id": "", "category_name": "", "effect_id": "", "is_new": False, "path": "", "request_id": "", "resource_id": "", "resource_name": "", "source_platform": 0},
             "check_flag": 7,
             "combo_info": {"text_templates": []},
-            "content": _build_subtitle_content(text_str, style_size=8.0),
+            # 字号以剪映原生「识别字幕+翻译」为准，按方向取值（横屏 5.0 / 竖屏 8.0）
+            "content": _build_subtitle_content(text_str, style_size=sub_size),
             "fixed_height": -1.0,
             "fixed_width": -1.0,
             "font_category_id": "",
@@ -1666,7 +1833,7 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
             "font_name": "",
             "font_path": get_font_path(),
             "font_resource_id": "",
-            "font_size": 8.0,
+            "font_size": sub_size,
             "font_source_platform": 0,
             "font_team_id": "",
             "font_title": "none",
@@ -3000,7 +3167,7 @@ def run_pipeline(draft_name_or_path, video_paths=None,
                  presets=None, preset_profile=None,
                  cover_image=None, cover_extract_from_video=None, cover_extract_time_s=3.0,
                  vocal_mode="audio_track", job_dir=None, use_cache=True,
-                 defer_timing=False):
+                 defer_timing=False, write_cover=None):
     global _RUN_STARTED_TS
     sc.configure(use_cache)
     if workdir is None:
@@ -3008,6 +3175,9 @@ def run_pipeline(draft_name_or_path, video_paths=None,
     os.makedirs(workdir, exist_ok=True)
     _TIMINGS.clear()  # 每次运行重新计时
     _RUN_STARTED_TS = time.time()
+    _write_cover = cover_writing_enabled(write_cover)
+    if not _write_cover:
+        print("  🚫 封面写入已关闭（write_cover=False）：草稿不带封面，导出走首帧缩略图")
 
     presets_from_config = presets is None
     if presets_from_config:
@@ -3019,27 +3189,29 @@ def run_pipeline(draft_name_or_path, video_paths=None,
     # 重建某个账号版本（B/C…）时，封面必须取该组的竖版图；A 组/未指定组保持调用方传参
     # 或抽帧行为不变。组封面缺失时绝不沿用源草稿封面：先用本组成片抽帧兜底，没有
     # 可抽帧的视频就硬失败（见 references/cover-spec.md「版本封面绑定」）。
+    # write_cover=False 时整段跳过：不解析、不抽帧、不硬失败。
     cover_meta = None
-    _ver = preset_profile_name(preset_profile)
-    if not cover_image and _ver and _ver.lower() not in ("a", "base"):
-        cover_image = jm.resolve_profile_cover(job_dir, _ver) if job_dir else None
-        if cover_image:
-            print(f"  🖼️ 版本封面（{_ver}）: {os.path.basename(cover_image)}")
-            cover_meta = {"source": "group", "group": _ver, "file": cover_image}
-        else:
-            _src = cover_extract_from_video
-            if not (isinstance(_src, str) and os.path.isfile(_src)):
-                _src = next((p for p in (video_paths or [])
-                             if isinstance(p, str) and os.path.isfile(p)), None)
-            if not _src:
-                raise RuntimeError(
-                    f"预设组 {_ver} 缺竖版封面，且没有可用于抽帧的视频：绝不沿用 A 版封面。"
-                    f"请补齐 04_covers/<组>/cover_04_vertical_<组>.* 后重试")
-            cover_extract_from_video = _src
-            cover_meta = {"source": "frame", "group": _ver,
-                          "file": "draft_cover.jpg", "extracted_from": _src}
-            print(f"  ⚠️ 预设组 {_ver} 缺竖版封面：从 {os.path.basename(_src)} 抽帧兜底"
-                  "（cover.source=frame）")
+    if _write_cover:
+        _ver = preset_profile_name(preset_profile)
+        if not cover_image and _ver and _ver.lower() not in ("a", "base"):
+            cover_image = jm.resolve_profile_cover(job_dir, _ver) if job_dir else None
+            if cover_image:
+                print(f"  🖼️ 版本封面（{_ver}）: {os.path.basename(cover_image)}")
+                cover_meta = {"source": "group", "group": _ver, "file": cover_image}
+            else:
+                _src = cover_extract_from_video
+                if not (isinstance(_src, str) and os.path.isfile(_src)):
+                    _src = next((p for p in (video_paths or [])
+                                 if isinstance(p, str) and os.path.isfile(p)), None)
+                if not _src:
+                    raise RuntimeError(
+                        f"预设组 {_ver} 缺竖版封面，且没有可用于抽帧的视频：绝不沿用 A 版封面。"
+                        f"请补齐 04_covers/<组>/cover_04_vertical_<组>.* 后重试")
+                cover_extract_from_video = _src
+                cover_meta = {"source": "frame", "group": _ver,
+                              "file": "draft_cover.jpg", "extracted_from": _src}
+                print(f"  ⚠️ 预设组 {_ver} 缺竖版封面：从 {os.path.basename(_src)} 抽帧兜底"
+                      "（cover.source=frame）")
     # 预设层清单：记录本次合并出的轨道/素材，克隆换预设时据此精确剥离
     preset_manifest = {
         "profile": preset_profile,
@@ -3100,17 +3272,8 @@ def run_pipeline(draft_name_or_path, video_paths=None,
     draft = reset_draft_to_clean(draft)
     print(f"🔄 Draft reset to clean state (tracks=[], materials={{}})")
 
-    if cover_image or cover_extract_from_video:
-        print(f"🖼️ 设置草稿封面: cover_image={cover_image}, extract_from={cover_extract_from_video}")
-        set_draft_cover(
-            dp_root,
-            cover_image=cover_image,
-            extract_from_video=cover_extract_from_video,
-            extract_time_s=cover_extract_time_s,
-            video_start_s=(_cover_start_for_cut(cover_extract_from_video, cut_us)
-                           if cover_extract_from_video else 0.0),
-        )
-
+    # 封面统一延后到 Step 10.9（终检后、导出前）再写，避免中途 JSON 重写把
+    # cover composition / draft_cover.jpg 冲掉；write_cover=False 时 Step 10.9 也跳过。
     episodes = []
     # 初始化（草稿创建/加载/封面/预设解析）单独记账，避免混进注入耗时
     if _RUN_STARTED_TS:
@@ -3571,7 +3734,7 @@ def run_pipeline(draft_name_or_path, video_paths=None,
             nm = add_text_segments(draft, cn_all, visible=False, sub_type=0)
             print(f"  ✅ 写入 {nm} 条中文字幕轨 (sub_type=0, 已隐藏)")
         if en_all:
-            nm = add_text_segments(draft, en_all, visible=True, font_size=30,
+            nm = add_text_segments(draft, en_all, visible=True,
                                    color=[1.0, 1.0, 1.0, 1.0], sub_type=5)
             print(f"  ✅ 写入 {nm} 条英文字幕 (sub_type=5)")
         if not cn_all and not en_all:
@@ -3742,28 +3905,30 @@ def run_pipeline(draft_name_or_path, video_paths=None,
         print("  ✅ 补翻复验通过，继续导出")
         print()
 
-    # ━━━━ Step 10.9: 封面最终落盘（导出前最后一步，原子性写全三个东西）━━━━
-    # 重新从磁盘读（补翻等步骤可能改过 on-disk draft_content.json），然后：
-    #   1) set_cover_composition — 新建 Resources/cover/<uuid>.<ext> + 更新 cover 字段
-    #   2) save_draft            — 写 draft_content.json（和上面同批）
-    #   3) set_draft_cover      — 写 draft_cover.jpg（os.utime 已在 jy_cover 内置）
-    # 三者 mtime 都在导出前，剪映打开草稿时封面不会过期
-    if cover_image or cover_extract_from_video:
-        print(f"🖼️ 设置草稿封面(导出前原子落盘): cover_image={cover_image}")
+    # ━━━━ Step 10.9: 封面写入（终检后、导出前；全 pipeline 唯一的封面写盘点）━━━━
+    # 从磁盘读最新 draft_content.json，挂 cover composition（幂等：先摘旧再挂新），
+    # 写/刷新 draft_cover.jpg，确保导出前三者齐全，剪映不会用首帧覆盖封面。
+    # write_cover=False 时整块跳过，草稿不带封面。
+    if _write_cover and (cover_image or cover_extract_from_video):
+        print(f"🖼️ 封面导出前重挂: cover_image={cover_image}, extract_from={cover_extract_from_video}")
+        with open(draft_path, encoding="utf-8") as _f:
+            _final_draft = json.load(_f)
+        _cover_file = cover_image
+        if not _cover_file:
+            # 抽帧路径：先落最新 draft_cover.jpg，再用它挂 composition
+            set_draft_cover(
+                dp_root,
+                extract_from_video=cover_extract_from_video,
+                extract_time_s=cover_extract_time_s,
+                video_start_s=(_cover_start_for_cut(cover_extract_from_video, cut_us)
+                               if cover_extract_from_video else 0.0),
+            )
+            _cover_file = os.path.join(dp_root, "draft_cover.jpg")
+        rehook_cover_composition(_final_draft, dp_root, _cover_file)
+        save_draft(_final_draft, draft_path)
+        draft = _final_draft  # 让后续 summarize/return 用最新版
         if cover_image:
-            with open(draft_path, encoding="utf-8") as _f:
-                _final_draft = json.load(_f)
-            set_cover_composition(_final_draft, dp_root, cover_image)
-            save_draft(_final_draft, draft_path)
-            draft = _final_draft  # 让后续 summarize/return 用最新版
-        set_draft_cover(
-            dp_root,
-            cover_image=cover_image,
-            extract_from_video=cover_extract_from_video,
-            extract_time_s=cover_extract_time_s,
-            video_start_s=(_cover_start_for_cut(cover_extract_from_video, cut_us)
-                           if cover_extract_from_video else 0.0),
-        )
+            set_draft_cover(dp_root, cover_image=cover_image)
         _record_draft_freshness(_fresh_jd, draft_path, "pipeline_cover")
         _record_cover_freshness(_fresh_jd, dp_root, cover_image)
 
@@ -3978,6 +4143,8 @@ if __name__ == "__main__":
     parser.add_argument("--skip-ai", action="store_true",
                         help="跳过 demucs/whisper/翻译 等本地AI")
     parser.add_argument("--no-export", action="store_true", help="跳过导出")
+    parser.add_argument("--no-cover", action="store_true",
+                        help="不写草稿封面（草稿不带 draft_cover.jpg / cover composition，导出走首帧缩略图）")
     parser.add_argument("--no-demucs", action="store_true", help="跳过人声分离")
     parser.add_argument("--no-presets", action="store_true", help="跳过所有预设")
     parser.add_argument("--presets", default=None, metavar="'名1,名2:0.03'",
@@ -4065,6 +4232,7 @@ if __name__ == "__main__":
             do_hide_cn=not args.no_hide_cn,
             do_subtitle_check=not args.skip_subtitle_check,
             use_cache=not args.no_cache,
+            write_cover=not args.no_cover,
         )
         _toast("🎬 单集草稿完成", str(args.draft))
     except Exception as e:

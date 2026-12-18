@@ -94,21 +94,57 @@ def _positioned_text_preset():
     return preset
 
 
-def test_anchor_adapts_flat_and_nested_tracks_to_landscape(tmp_path):
-    """1080×1920 的右上角元素到 1920×1080：像素边距不变，短边相同故尺寸不变。"""
+def test_anchor_adapts_nested_text_without_moving_composite_wrapper(tmp_path):
+    """竖版文字组合转横屏：只移动内层元素，外层包装居中且内外画布同步。"""
+    preset = _positioned_text_preset()
+    preset["tracks"][0]["segments"][0]["clip"] = {
+        "transform": {"x": 0.0, "y": 0.0}, "scale": {"x": 1.0, "y": 1.0}}
+    preset["materials"]["videos"][0].update({"width": 1080, "height": 1920})
     p = tmp_path / "preset.json"
-    p.write_text(json.dumps(_positioned_text_preset()), encoding="utf-8")
+    p.write_text(json.dumps(preset), encoding="utf-8")
     draft = {"id": "draft", "fps": 30.0, "materials": {}, "tracks": [],
              "canvas_config": {"width": 1920, "height": 1080}}
     layout = {"anchor": "top-right", "reference_width": 1080, "reference_height": 1920}
     pl.merge_preset_into_draft(draft, str(p), layout=layout)
 
+    inner_draft = draft["materials"]["drafts"][0]["draft"]
+    inner = inner_draft["tracks"][0]["segments"][0]["clip"]
+    assert inner["transform"]["x"] == pytest.approx(0.8421978503465652)
+    assert inner["transform"]["y"] == pytest.approx(0.7195516228675842)
+    assert inner["scale"] == {"x": pytest.approx(1.2), "y": pytest.approx(1.2)}
+    assert inner_draft["canvas_config"]["width"] == 1920
+    assert inner_draft["canvas_config"]["height"] == 1080
+
+    # 外层包装只承载内层组合，不能再按右上角移动，否则形成双重位移。
+    wrapper_seg = draft["tracks"][-1]["segments"][0]
+    assert wrapper_seg["clip"]["transform"] == {"x": 0.0, "y": 0.0}
+    assert wrapper_seg["clip"]["scale"] == {"x": 1.0, "y": 1.0}
+    wrapper_mat = next(m for m in draft["materials"]["videos"]
+                       if m.get("extra_type_option") == 2)
+    assert (wrapper_mat["width"], wrapper_mat["height"]) == (1920, 1080)
+
+
+def test_landscape_composite_uses_standard_corner_and_keeps_scale(tmp_path):
+    """横屏组合也按统一四角标准校准，保持原缩放，外层包装不动。"""
+    preset = _positioned_text_preset()
+    preset["materials"]["drafts"][0]["draft"]["canvas_config"] = {
+        "width": 1920, "height": 1080}
+    preset["tracks"][0]["segments"][0]["clip"] = {
+        "transform": {"x": 0.0, "y": 0.0}, "scale": {"x": 1.0, "y": 1.0}}
+    preset["materials"]["videos"][0].update({"width": 1920, "height": 1080})
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(preset), encoding="utf-8")
+    draft = {"id": "draft", "fps": 30.0, "materials": {}, "tracks": [],
+             "canvas_config": {"width": 1920, "height": 1080}}
+    pl.merge_preset_into_draft(draft, str(p), layout={"anchor": "bottom-right"})
+
     inner = draft["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"]
-    flat = draft["tracks"][-1]["segments"][0]["clip"]
-    for clip in (inner, flat):
-        assert clip["transform"]["x"] == pytest.approx(0.8875)
-        assert clip["transform"]["y"] == pytest.approx(0.6444444444)
-        assert clip["scale"] == {"x": pytest.approx(1.2), "y": pytest.approx(1.2)}
+    assert inner["transform"] == {"x": pytest.approx(0.8010587841272354),
+                                  "y": pytest.approx(-0.9083359390497203)}
+    assert inner["scale"] == {"x": 1.2, "y": 1.2}
+    wrapper = draft["tracks"][-1]["segments"][0]["clip"]
+    assert wrapper["transform"] == {"x": 0.0, "y": 0.0}
+    assert wrapper["scale"] == {"x": 1.0, "y": 1.0}
 
 
 def test_no_anchor_preserves_original_coordinates(tmp_path):
@@ -120,6 +156,73 @@ def test_no_anchor_preserves_original_coordinates(tmp_path):
     inner = draft["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"]
     assert inner == {"transform": {"x": 0.8, "y": 0.8},
                      "scale": {"x": 1.2, "y": 1.2}}
+
+
+def test_auto_anchor_detects_per_element_corner_without_config(tmp_path):
+    """不配 anchor 时按竖版坐标逐元素探测：右上/左上各自适配到横屏对应角，居中不动。"""
+    preset = _text_preset(1_000_000)
+    preset["materials"]["drafts"][0]["draft"]["canvas_config"] = {"width": 1080, "height": 1920}
+    tr = {"transform": {"x": 0.8, "y": 0.8}, "scale": {"x": 1.0, "y": 1.0}}
+    tl = {"transform": {"x": -0.8, "y": 0.8}, "scale": {"x": 1.0, "y": 1.0}}
+    ct = {"transform": {"x": 0.0, "y": 0.0}, "scale": {"x": 1.0, "y": 1.0}}
+    d = preset["materials"]["drafts"][0]["draft"]
+    d["tracks"] = [
+        {"id": "tr", "type": "text", "segments": [_seg("TR", 1_000_000)]},
+        {"id": "tl", "type": "text", "segments": [_seg("TL", 1_000_000)]},
+        {"id": "ct", "type": "text", "segments": [_seg("CT", 1_000_000)]},
+    ]
+    d["tracks"][0]["segments"][0]["clip"] = tr
+    d["tracks"][1]["segments"][0]["clip"] = tl
+    d["tracks"][2]["segments"][0]["clip"] = ct
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(preset), encoding="utf-8")
+    draft = {"id": "draft", "fps": 30.0, "materials": {}, "tracks": [],
+             "canvas_config": {"width": 1920, "height": 1080}}
+    pl.merge_preset_into_draft(draft, str(p))  # 无 layout → 自动探测
+
+    inner = draft["materials"]["drafts"][0]["draft"]["tracks"]
+    pos = {t["id"]: t["segments"][0]["clip"]["transform"] for t in inner}
+    assert pos["tr"]["x"] == pytest.approx(0.8421978503465652)  # 右上 → 横屏右上标准位
+    assert pos["tr"]["y"] == pytest.approx(0.7195516228675842)
+    assert pos["tl"]["x"] == pytest.approx(-0.8236125409603119)  # 左上 → 横屏左上标准位
+    assert pos["tl"]["y"] == pytest.approx(0.6865215301513672)
+    assert pos["ct"]["x"] == pytest.approx(0.0)             # 居中不动
+    assert pos["ct"]["y"] == pytest.approx(0.0)
+
+
+def test_auto_anchor_uses_portrait_standard_when_target_is_portrait(tmp_path):
+    """目标为竖屏时也套竖屏四角标准，同时保持元素缩放。"""
+    preset = _text_preset(1_000_000)
+    preset["materials"]["drafts"][0]["draft"]["canvas_config"] = {"width": 1080, "height": 1920}
+    clip = {"transform": {"x": 0.8, "y": 0.8}, "scale": {"x": 1.2, "y": 1.2}}
+    preset["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"] = clip
+    p = tmp_path / "preset.json"
+    p.write_text(json.dumps(preset), encoding="utf-8")
+    draft = {"id": "draft", "fps": 30.0, "materials": {}, "tracks": [],
+             "canvas_config": {"width": 1080, "height": 1920}}
+    pl.merge_preset_into_draft(draft, str(p))
+    inner = draft["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"]
+    assert inner["transform"] == {"x": pytest.approx(0.8421978503465652),
+                                  "y": pytest.approx(0.9113471060991287)}
+    assert inner["scale"] == {"x": pytest.approx(1.2), "y": pytest.approx(1.2)}
+
+
+def test_corner_standard_coordinates_match_calibrated_drafts():
+    """八组值是用户最终校准稿的固定快照，防止后续公式改动悄悄移位。"""
+    assert pl._PRESET_CORNER_COORDS == {
+        "portrait": {
+            "top-left": (-0.8236125409603119, 0.9009059220552444),
+            "top-right": (0.8421978503465652, 0.9113471060991287),
+            "bottom-left": (-0.8079202175140381, -0.8920900151133537),
+            "bottom-right": (0.6703081429004669, -0.9519799575209618),
+        },
+        "landscape": {
+            "top-left": (-0.8236125409603119, 0.6865215301513672),
+            "top-right": (0.8421978503465652, 0.7195516228675842),
+            "bottom-left": (-0.9013309553265572, -0.8246438801288603),
+            "bottom-right": (0.8010587841272354, -0.9083359390497203),
+        },
+    }
 
 
 def test_text_preset_does_not_shrink_long_inner(tmp_path):

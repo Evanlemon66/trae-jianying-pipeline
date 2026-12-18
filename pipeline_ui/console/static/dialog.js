@@ -83,8 +83,8 @@
       ${checkbox}
       <div class="env-modal-actions">
         ${opts.cancelText === null ? "" :
-          `<button class="btn btn-secondary" data-dialog-cancel>${esc(opts.cancelText || "取消")}</button>`}
-        <button class="btn ${danger ? "btn-danger" : "btn-primary"}" data-dialog-ok>${
+          `<button type="button" class="btn btn-secondary" data-dialog-cancel>${esc(opts.cancelText || "取消")}</button>`}
+        <button type="button" class="btn ${danger ? "btn-danger" : "btn-primary"}" data-dialog-ok>${
           esc(opts.confirmText || "确定执行")}</button>
       </div>
     </div>`;

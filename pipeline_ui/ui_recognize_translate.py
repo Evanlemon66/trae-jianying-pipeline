@@ -516,18 +516,57 @@ def _active_draft_name():
         return None
 
 
-def _draft_texts_count():
-    """读当前草稿 draft_content.json 的 materials.texts 数量（识别结果硬指标），失败返回 -1"""
+def _draft_path_now():
+    """当前活动草稿 draft_content.json 路径；取不到返回 None。"""
     name = _active_draft_name()
-    if not name:
-        return -1
-    p = os.path.join(DRAFT_ROOT, name, "draft_content.json")
+    return os.path.join(DRAFT_ROOT, name, "draft_content.json") if name else None
+
+
+# 草稿计数缓存（2026-12-17 性能改造）：
+# 原来轮询每 3s 调 _draft_texts_count + _draft_english_text_count，各自 json.load
+# 一次 19.4MB 草稿（实测 0.27s/次，2 次 = 0.54s），识别期间还和剪映抢 CPU/IO。
+# 改为「按 (路径, mtime_ns, size) 缓存 + 一次解析出两个数」：剪映不落盘就不解析。
+_DRAFT_COUNT_CACHE = {'key': None, 'texts': -1, 'eng': -1}
+
+
+def _draft_counts():
+    """一次解析出 (materials.texts 条数, 其中英文条数)；失败返回 (-1, -1)。
+
+    文件没变（mtime/size 相同）直接返回上次结果——剪映识别中途不落盘，
+    这个判据与"重新解析同一份文件"完全等价。
+    """
+    p = _draft_path_now()
+    if not p:
+        return -1, -1
+    try:
+        st = os.stat(p)
+        key = (p, getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)), st.st_size)
+    except Exception:
+        key = None
+    if key is not None and _DRAFT_COUNT_CACHE['key'] == key:
+        return _DRAFT_COUNT_CACHE['texts'], _DRAFT_COUNT_CACHE['eng']
     try:
         with open(p, "r", encoding="utf-8") as f:
             d = json.load(f)
-        return len(d.get("materials", {}).get("texts", []))
     except Exception:
-        return -1
+        return -1, -1
+    texts = d.get("materials", {}).get("texts", []) or []
+    ratio = float(_cal('english_ratio', 0.5))
+    eng = 0
+    for t in texts:
+        content = _text_value(t.get("content")).strip()
+        visible = sum(1 for c in content if not c.isspace())
+        letters = sum(1 for c in content if c.isascii() and c.isalpha())
+        if letters >= 2 and visible and letters / visible > ratio:
+            eng += 1
+    if key is not None:
+        _DRAFT_COUNT_CACHE.update(key=key, texts=len(texts), eng=eng)
+    return len(texts), eng
+
+
+def _draft_texts_count():
+    """读当前草稿 draft_content.json 的 materials.texts 数量（识别结果硬指标），失败返回 -1"""
+    return _draft_counts()[0]
 
 
 def _text_value(content):
@@ -544,24 +583,7 @@ def _text_value(content):
 def _draft_english_text_count():
     """统计草稿 materials.texts 里英文字幕条数（ASCII 字母占非空白字符 > 50%）。
     用于验收"翻译语言确实选了英语"，失败返回 -1。"""
-    name = _active_draft_name()
-    if not name:
-        return -1
-    p = os.path.join(DRAFT_ROOT, name, "draft_content.json")
-    try:
-        with open(p, "r", encoding="utf-8") as f:
-            d = json.load(f)
-    except Exception:
-        return -1
-    n = 0
-    ratio = float(_cal('english_ratio', 0.5))
-    for t in d.get("materials", {}).get("texts", []):
-        content = _text_value(t.get("content")).strip()
-        visible = sum(1 for c in content if not c.isspace())
-        letters = sum(1 for c in content if c.isascii() and c.isalpha())
-        if letters >= 2 and visible and letters / visible > ratio:
-            n += 1
-    return n
+    return _draft_counts()[1]
 
 
 def _draft_text_pack():
@@ -1322,9 +1344,13 @@ def run_recognize_translate(target_lang: str = "英语",
     last_cnt = texts_before
     last_cnt_change = start_poll   # 草稿 texts 最近一次变化时刻（用于快速失败判定）
     fast_fail_reason = None
+    # 2026-12-17 性能改造：轮询间隔 3s → 可配（默认 8s）。剪映识别要跑几分钟且
+    # "跑完一次性落盘"，3s 一探只会白占 CPU/IO 跟剪映抢资源；默认 8s 仍能及时收尾。
+    _poll_s = max(2.0, float(_cal('wait_poll_s', 8)))
+    _last_log_slot = -1
 
     while time.time() - start_poll < timeout_sec:
-        time.sleep(3)
+        time.sleep(_poll_s)
         elapsed = int(time.time() - start_poll)
 
         try:
@@ -1340,11 +1366,11 @@ def run_recognize_translate(target_lang: str = "英语",
         except Exception:
             curr_text = pre_text
 
-        cnt = _draft_texts_count()
+        # 一次解析出 texts 条数 + 英文条数（未落盘则直接命中缓存，不重复读 19.4MB）
+        cnt, eng_now = _draft_counts()
         if cnt != last_cnt:
             last_cnt = cnt
             last_cnt_change = time.time()
-        eng_now = _draft_english_text_count()
         eng_added = (eng_now - eng_before) if (eng_before >= 0 and eng_now >= 0) else eng_now
         # wait-only：识别早已完成，用"草稿里存在英文"判定；正常模式用"本次新增英文"判定
         min_eng = int(_cal('min_english_texts', 1))
@@ -1364,7 +1390,9 @@ def run_recognize_translate(target_lang: str = "英语",
         # 13:53 draft_content.json 才出现 2608 条字幕），中途 texts/轨道都不增长。
         # 任何基于「45/120s 无变化」的提前判死都会在长识别中途误杀，改为只由超时兜底。
 
-        if elapsed % 30 < 3:
+        # 日志按 30s 槽位去重（与轮询间隔解耦，间隔改了也不会漏打/重复打）
+        if elapsed // 30 != _last_log_slot:
+            _last_log_slot = elapsed // 30
             dprint(f"  t={elapsed}s 等待中... text={curr_text}/{pre_text + 2}, "
                    f"texts={cnt}, 英文+{eng_added}")
 

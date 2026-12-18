@@ -427,11 +427,108 @@ def _draft_duration_s(draft_name):
         return None
 
 
-def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True,
+def _tuning(key, default):
+    """读 presets.json → ui_tuning.<key>（白名单策略参数）；失败/未配用 default。"""
+    try:
+        from export_config import get_ui_tuning
+        v = get_ui_tuning(key, default)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+# ── 导出「停滞检测」：有进展就不杀 ───────────────────────────────────
+# 取代旧的 wall-clock 总时长硬超时（它会误杀慢机器/长剧的正常导出）。
+# 注意分层：导出器 robust_auto_export 自带「体积停滞看门狗」——出产物后 180s 无增长、
+# 启动阶段最长 1800s(30min) 无产物即判卡死并退出。平时的卡死由内层先抓到。
+# 本外层只是「兜底」：仅当导出器进程整个冻死、内层看门狗也跑不动时，连续零进展才杀。
+# 因此窗口必须 > 内层最大 30min，否则会在长草稿启动阶段抢跑误杀。默认 35min。
+# 参数统一由 presets.json 的 ui_tuning 提供（与 UI 模式同源，改一处全生效）。
+_EXPORT_STALL_MIN_MIN = float(_tuning('export_stall_min', 35))  # 外层无进展兜底窗口（分钟）
+_EXPORT_STALL_POLL_S = float(_tuning('export_stall_poll_s', 5))  # 轮询间隔（秒）
+
+
+def _progress_json_candidates(dn, out_mp4, export_root):
+    return [
+        out_mp4 + ".progress.json",
+        os.path.join(export_root, dn + ".progress.json"),
+        os.path.join(export_root, dn, dn + ".mp4.progress.json"),
+        os.path.join(os.path.dirname(out_mp4), dn + ".mp4.progress.json"),
+    ]
+
+
+def _export_progress_metrics(dn, out_mp4, export_root):
+    """导出进展指标 {名: 数值}。各指标独立比较，任一「变化」即算有进展。
+    - mp4：输出成品实际大小（字节）。
+    - jsize / pct：导出器 robust_auto_export 持续写入的 progress.json 的 size / percent_value。
+    用「变化」而非「增大」是为了兼容重导出时旧文件被重置（size 下降也是活动）。"""
+    m = {}
+    for c in ([out_mp4] if out_mp4.lower().endswith(".mp4") else [out_mp4, out_mp4 + ".mp4"]):
+        try:
+            if os.path.isfile(c):
+                m["mp4"] = os.path.getsize(c)
+                break
+        except Exception:
+            pass
+    for p in _progress_json_candidates(dn, out_mp4, export_root):
+        try:
+            if not os.path.isfile(p):
+                continue
+            with open(p, encoding="utf-8") as f:
+                rec = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        v = rec.get("percent_value")
+        if isinstance(v, (int, float)):
+            m["pct"] = float(v)
+        sz = rec.get("size")
+        if isinstance(sz, (int, float)) and sz > 0:
+            m["jsize"] = float(sz)
+        if "pct" in m or "jsize" in m:
+            break   # 用最新一份 progress.json 即可
+    return m
+
+
+def _wait_export_with_stall(proc, dn, out_mp4, export_root, stall_s, poll_s=_EXPORT_STALL_POLL_S):
+    """有进展就不杀的导出等待：轮询产物指标，连续 stall_s 秒零进展才判负并 kill。
+    返回是否成功。进程退出按 returncode 判定；成功但成品未落盘也判负。"""
+    prev = {}
+    last_change = time.time()
+    while True:
+        rc = proc.poll()
+        if rc is not None:
+            ok = (rc == 0)
+            if ok and not os.path.isfile(out_mp4):
+                print(f"  ⚠️ 导出子进程成功但成品未落盘: {out_mp4}")
+                ok = False
+            return ok
+        cur = _export_progress_metrics(dn, out_mp4, export_root)
+        # 任一指标相对上一拍发生变化（含新指标出现、重置下降）= 有进展
+        if any(prev.get(k) != cur[k] for k in cur):
+            last_change = time.time()
+        prev = cur
+        idle = time.time() - last_change
+        if idle > stall_s:
+            print(f"  ⚠️ 导出停滞：连续 {idle/60:.1f}min 零进展（窗口 {stall_s/60:.1f}min），"
+                  f"判定卡死并终止: {dn}（本机制有进展就不杀，此次确属无进展）")
+            try:
+                proc.kill()
+                proc.wait()
+            except Exception:
+                pass
+            return False
+        time.sleep(poll_s)
+
+
+def _export_drafts_sequential(drafts, export_root, timeout_min=None, verify=True,
                               on_process=None):
     """多账号草稿串行导出：剪映同一时刻只能导一份，必须逐份同步导出 + 质检。
 
     返回 {草稿名: 是否成功}。单份失败不阻塞后续份（各自独立成品）。
+    超时为「停滞检测」：有进展就不杀，只有连续无进展才判负；
+    timeout_min 指「无进展停滞窗口（分钟）」的下限（默认 _EXPORT_STALL_MIN_MIN），留空用默认。
     on_process 可选：导出子进程启动/结束时回调，供 Console 停止任务时终止进程树。
     """
     import subprocess as _sp
@@ -473,6 +570,11 @@ def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True
                 # 首次导出（无旧成品）也能量出百分比；同时启用成品时长截断校验
                 cmd += ["--expect-duration", ("%g" % expect_s)]
                 print(f"  草稿时长 {expect_s}s → 预估成品约 {expect_s * 1.05:.0f} MB")
+            # 有进展就不杀：只有连续 stall_min 分钟零进展才判负；--export-timeout 指停滞窗口下限
+            stall_min = max(_EXPORT_STALL_MIN_MIN, float(timeout_min) if timeout_min else 0.0)
+            stall_s = stall_min * 60
+            stall_note = f"，用户设置 {timeout_min}min" if timeout_min else ""
+            print(f"  导出停滞兜底 {stall_min:g}min（有进展就不杀；卡死多由导出器看门狗更早判定{stall_note}）")
             try:
                 proc = _sp.Popen(
                     cmd,
@@ -480,18 +582,10 @@ def _export_drafts_sequential(drafts, export_root, timeout_min=60.0, verify=True
                     creationflags=NO_WINDOW)
                 if on_process:
                     on_process(proc)
-                proc.wait(timeout=timeout_min * 60)
-                ok = proc.returncode == 0
-                # 复用前提：上一份确实导出完成（rc=0 且成品已落盘）才切下一份。
-                if ok and not os.path.isfile(out_mp4):
-                    print(f"  ⚠️ 导出子进程成功但成品未落盘: {out_mp4}")
-                    ok = False
-            except _sp.TimeoutExpired:
-                print(f"  ⚠️ 导出超时（>{timeout_min}min），已终止本次导出: {dn}")
-                proc.kill()
-                proc.wait()
+                ok = _wait_export_with_stall(proc, dn, out_mp4, export_root, stall_s)
             except Exception as e:
                 print(f"  ❌ 导出异常: {dn}: {e}")
+                ok = False
             finally:
                 if on_process:
                     on_process(None)
@@ -561,8 +655,9 @@ def main():
                     help="(默认) 导出完成后自动跑 verify_export.py 质检（隐含 --wait-export）")
     ap.add_argument("--no-verify", dest="verify", action="store_false",
                     help="跳过导出后自动质检（同时不再等待导出完成）")
-    ap.add_argument("--export-timeout", type=float, default=60.0,
-                    help="导出等待上限分钟数（默认 60；超时视为异常，不阻塞继续）")
+    ap.add_argument("--export-timeout", type=float, default=None,
+                    help="导出「无进展兜底窗口」分钟数下限（默认 35，仅在导出器进程冻死时生效；"
+                         "有进展就不杀，不按总时长限制；卡死多由导出器自带看门狗更早判定）")
     ap.add_argument("--presets", default=None, metavar="'名1,名2:0.03'",
                     help="显式指定组合预设（透传 pipeline；不指定则走 presets.json/前缀自动发现）")
     ap.add_argument("--profile", default=None, metavar="presets_a[,presets_b]",

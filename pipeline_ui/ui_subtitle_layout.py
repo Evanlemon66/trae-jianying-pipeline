@@ -36,7 +36,7 @@ for _p in (_HERE, os.path.join(_REPO, "pipeline")):
         sys.path.insert(0, _p)
 
 from ui_calibration import get_param                      # noqa: E402
-from subtitle_layout import SUBTITLE_Y_EN, is_english_text  # noqa: E402
+from subtitle_layout import SUBTITLE_Y_EN, subtitle_y_en, is_english_text  # noqa: E402
 
 BAK_NAME = "draft_content.layout_bak.json"
 
@@ -47,6 +47,18 @@ def _cal(key, default):
         return get_param("recognize", key, default)
     except Exception:
         return default
+
+
+def _orientation_of(draft) -> str | None:
+    """轻量判定画布方向（不 import pipeline.py）；读不到有效尺寸返回 None。"""
+    canvas = (draft or {}).get("canvas_config") or {}
+    try:
+        w, h = float(canvas.get("width")), float(canvas.get("height"))
+    except (TypeError, ValueError):
+        return None
+    if w <= 0 or h <= 0:
+        return None
+    return "landscape" if w > h else "portrait"
 
 
 def _draft_path(workdir: str | None, draft_path: str | None) -> tuple[str | None, str | None]:
@@ -97,7 +109,7 @@ def _text_of(material: dict) -> str:
 
 def apply_stream_subtitle_layout(workdir: str | None = None,
                                  draft_path: str | None = None,
-                                 y_en: float = SUBTITLE_Y_EN) -> dict:
+                                 y_en: float | None = None) -> dict:
     """把英文轨所有片段的 transform.y 改成串流标准值。
 
     返回 {'ok', 'changed', 'already', 'tracks', 'draft', 'error'}；
@@ -112,6 +124,10 @@ def apply_stream_subtitle_layout(workdir: str | None = None,
     except Exception as e:
         return {"ok": False, "changed": 0, "already": 0, "tracks": [],
                 "draft": path, "error": f"草稿 JSON 读取失败: {e}"}
+
+    # y_en 未显式传入时，按草稿画布方向选值：横屏 -0.4515 / 竖屏 -0.7524
+    if y_en is None:
+        y_en = subtitle_y_en(_orientation_of(draft))
 
     ratio = float(_cal("english_ratio", 0.5))
     mats = {m.get("id"): m for m in (draft.get("materials", {}).get("texts") or [])}

@@ -141,6 +141,30 @@ def _listen(host, port):
                  f"仅监听 {host}:{port}，未绑定 0.0.0.0")
 
 
+def _contrast():
+    """前端配色对比度自检：改 style.css 的 token 后这里会直接报警。
+
+    规则与 DESIGN.md §1.2 一致（正文 ≥4.5:1）。纯静态解析 CSS，不依赖浏览器，
+    也不引第三方库；不可读/异常时降级为 warn，绝不阻断其他自检项。
+    """
+    try:
+        import contrast_audit
+        total, bad, rows = contrast_audit.audit()
+    except Exception as e:
+        return _item("contrast", "前端配色对比度", "warn",
+                     f"审计未执行：{type(e).__name__}: {e}",
+                     "检查 pipeline_ui/console/contrast_audit.py 与 static/style.css")
+    if bad:
+        item = _item("contrast", "前端配色对比度", "warn",
+                     f"{total} 组中 {bad} 组低于 4.5:1：" + "；".join(rows[:3]),
+                     "按 DESIGN.md §1.2 调整 token（改完跑 contrast_audit.py 复验）")
+    else:
+        item = _item("contrast", "前端配色对比度", "ok",
+                     f"{total} 组前景/背景组合均 ≥ 4.5:1")
+    item["blocking"] = False   # 配色只影响观感，不阻断任务启动
+    return item
+
+
 # ── 汇总 ────────────────────────────────────────────────────────────
 def run_all(host="127.0.0.1", port=8765):
     t0 = time.time()
@@ -154,6 +178,7 @@ def run_all(host="127.0.0.1", port=8765):
         _disk(),
         _manifests(),
         _listen(host, port),
+        _contrast(),
     ])
     summary = {
         "ok": sum(1 for c in checks if c["status"] == "ok"),

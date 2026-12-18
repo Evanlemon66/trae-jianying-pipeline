@@ -247,14 +247,22 @@ def _write_final_layout(win, audio_row, type_overrides=None):
         'eye':  [eye_x, r['ymid']],
         'lock': [lock_x_abs, r['ymid']],
     } for i, r in enumerate(rows)]
-    update_param('final_layout', 'recorded_at', time.strftime('%Y-%m-%dT%H:%M:%S'))
-    update_param('final_layout', 'tracks', layout)
+    # 2026-12-17 性能改造：原来 3 次 update_param（recorded_at/tracks/separated_audio）
+    # = 3 次「读全量 calibration → 写旧单文件 + 写多文件」，实测每次 ~4s，合计 12s。
+    # 改为一次 section 原子落盘：先取现有 section（保留 snapshot 等其它键）再整体写。
+    from ui_calibration import load_calibration, save_calibration_section
+    cur = (load_calibration(win) or {}).get('final_layout') or {}
+    payload = dict(cur) if isinstance(cur, dict) else {}
+    payload['recorded_at'] = time.strftime('%Y-%m-%dT%H:%M:%S')
+    payload['tracks'] = layout
     if audio_row:
-        update_param('final_layout', 'separated_audio', {
+        payload['separated_audio'] = {
             'ymid': audio_row['ymid'],
             'eye':  [eye_x, audio_row['ymid']],
             'lock': [lock_x_abs, audio_row['ymid']],
-        })
+        }
+    if not save_calibration_section('final_layout', payload, win=win):
+        dprint("  ⚠️ 最终布局落盘失败（final_layout section 写入返回 False）")
     dprint(f"  ✅ 最终布局已落盘 final_layout（{len(layout)} 行）")
     for t in layout:
         dprint(f"     行{t['index']}: {t['type']:<6} ymid={t['ymid']} "

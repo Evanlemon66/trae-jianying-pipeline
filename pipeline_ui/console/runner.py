@@ -129,6 +129,11 @@ def _error_score(line):
     s = str(line or "")
     if not s:
         return 0
+    # [vc-asr]/[vc-tr] 的「<引擎> 失败:」是可恢复的逐引擎降级噪音
+    # （剪映云 403 后由 bijian / 本地 ASR 接住）；终态失败走
+    # 「✗ ASR 全链失败」，不含此前缀，故直接降权，避免盖住真正根因。
+    if "[vc-asr]" in s or "[vc-tr]" in s:
+        return 0
     if "未通过" in s or "⛔" in s:
         return 3
     if ("traceback" in s.lower() or "[错误]" in s or "✗" in s
@@ -137,6 +142,82 @@ def _error_score(line):
     if "❌" in s:
         return 1
     return 0
+
+
+def _failure_line_info(line):
+    """从一行失败文本提取 (信息量分, 根因类)。
+
+    统一口径，供三处共用：
+      1) _derive_failure_reason 从日志尾部挑最有信息量的根因行；
+      2) _finalize 决定是否用根因行覆盖实时 tailing 写入的泛泛 error_line；
+      3) _finalize 把 error_class 从泛泛的 subprocess_exit_nonzero 细化到具体类。
+    信息量越大越像真实根因（可操作）；泛泛汇总行（停止 pipeline/部分失败/子任务结束）
+    降权，绝不优先于具体根因。
+    """
+    s = str(line or "")
+    if not s:
+        return 0, None
+    low = s.lower()
+    score = 0
+    cls = None
+    # 噪声行：堆栈头/栈帧/波浪线本身不含任何可操作信息，绝不能当根因展示
+    # （此前 "traceback" 被加 4 分，导致前端把 "Traceback (most recent call last):" 当失败原因）。
+    if (re.match(r'^\s*Traceback \(most recent call last\)', s)
+            or re.match(r'^\s*File "[^"]*", line \d+', s)
+            or re.match(r'^\s*\^+\s*$', s)):
+        return 0, None
+    # 可操作硬信息：产物数/大小/判据/堆栈 → 高分
+    if re.search(r"\d+/\d+|\d+\s*MB|\d+\s*个文件|\d+MB", s) or "判据" in s or "产物" in s:
+        score += 4
+    # 异常末行（`XxxError: message`）：最常见、最可信的根因行，取其消息与异常类
+    m_exc = re.match(
+        r'^\s*(?:[\w.]+\.)?([A-Za-z_]\w*(?:Error|Exception|TimeoutExpired))\s*:\s*(\S.*)$', s)
+    exc_name = None
+    cls_forced = None
+    if m_exc:
+        exc_name = m_exc.group(1)
+        score += 6
+        # 异常类名比消息关键词更可靠（消息可能被截断或不含关键词）
+        cls_forced = {
+            'CalibLayoutMismatchError': 'layout_drift',
+            'JianyingHungError': 'jianying_crash',
+            'TimeoutExpired': 'step_timeout',
+            'TimeoutError': 'step_timeout',
+        }.get(exc_name)
+    # 根因类关键词（按优先级，先命中先定类）
+    if any(k in s for k in ("崩溃", "窗口消失", "窗口已消失", "进程已退出", "假死", "未响应")):
+        score += 5
+        cls = "jianying_crash"
+    elif any(k in s for k in ("漂移", "dx=", "锚点", "布局自检", "坐标偏")):
+        score += 5
+        cls = "layout_drift"
+    elif any(k in s for k in ("产物超时", "产物停滞", "未满足 30s", "分离产物", "产物连续无增长")):
+        score += 4
+        cls = "vocal_artifact_stall"
+    elif "uia_unresponsive" in low or ("UIA" in s and "无响应" in s):
+        # 剪映在忙（大草稿全量扫描）导致 UIA 连不上——不是崩溃、也不是没点上
+        score += 4
+        cls = "uia_unresponsive"
+    elif any(k in s for k in ("未通过", "校验未过", "verify", "门禁", "质检")):
+        score += 3
+        cls = "verify_failed"
+    elif "超时" in s or "timeout" in low:
+        score += 3
+        cls = cls or "step_timeout"
+    elif any(k in low for k in ("traceback", "exception", "error", "[错误]")):
+        score += 3
+        cls = cls or "pipeline_exception"
+    elif any(k in s for k in ("找不到", "不存在", "未找到", "未发现")):
+        score += 2
+        cls = cls or "artifact_missing"
+    elif "失败" in s:
+        score += 1
+    if cls_forced:
+        cls = cls_forced
+    # 泛泛汇总行：降权
+    if any(g in s for g in ("停止 pipeline", "部分失败", "子任务结束", "失败，停止")):
+        score -= 3
+    return score, cls
 
 
 def _export_percent(index, total, frac=0.0):
@@ -267,7 +348,27 @@ def _norm_profiles(payload):
     return out
 
 
+class RerunConflictError(ValueError):
+    """已有同源重跑在排队/运行中，拒绝重复提交。"""
+
+    def __init__(self, message, conflict_run_id=None, position=0, running=False):
+        super().__init__(message)
+        self.conflict_run_id = conflict_run_id
+        self.position = position
+        self.running = running
+
+
 class Runner:
+    # 过期数据清理：文件（日志/截图/workdir）留 30 天，runs.jsonl 记录留 90 天；
+    # 自动清理需记录总数超过 _PURGE_MIN_RECORDS 才触发（数量少时保留历史），
+    # 且节流 24h 一次（进程级），不引入调度器。手动按钮不受数量门槛限制。
+    _FILE_RETENTION_DAYS = 30
+    _RECORD_RETENTION_DAYS = 90
+    _PURGE_MIN_RECORDS = 500
+    _PURGE_INTERVAL = 86400.0
+    _last_purge_ts = 0.0
+    _purge_lock = threading.Lock()
+
     def __init__(self):
         self._lock = threading.RLock()
         self._current = None
@@ -283,6 +384,11 @@ class Runner:
         # running 且进程仍活 → 续跑日志（任务本身不中断）。
         try:
             self._reconcile()
+        except Exception:
+            pass
+        # 启动时顺手清一次过期数据（节流控制频率，不会每次启动都重扫）
+        try:
+            Runner.maybe_purge_old()
         except Exception:
             pass
 
@@ -348,8 +454,9 @@ class Runner:
                       else 2)
         if not 0 <= retries <= 5:
             raise ValueError("重试次数应在 0–5")
-        timeout = float(payload.get("export_timeout") or 60)
-        if not 1 <= timeout <= 600:
+        raw_to = payload.get("export_timeout")
+        timeout = None if raw_to in (None, "") else float(raw_to)
+        if timeout is not None and not 1 <= timeout <= 600:
             raise ValueError("导出超时应在 1–600 分钟")
         delay = payload.get("delay")
         delay = None if delay in (None, "") else float(delay)
@@ -640,7 +747,8 @@ class Runner:
             if params.get("v2") and not params.get("export_verify", True):
                 cmd += ["--no-verify"]
             cmd += ["--retries", str(params["retries"])]
-            cmd += ["--export-timeout", str(params["export_timeout"])]
+            if params.get("export_timeout") is not None:
+                cmd += ["--export-timeout", str(params["export_timeout"])]
             if params["draft_prefix"]:
                 cmd += ["--draft-prefix", params["draft_prefix"]]
             if params["delay"] is not None:
@@ -681,8 +789,9 @@ class Runner:
         if params.get("v2"):
             if params.get("export_dir"):
                 cmd += ["--export-dir", params["export_dir"]]
-            cmd += ["--export-timeout", str(params["export_timeout"]),
-                    "--retries", str(params["retries"])]
+            if params.get("export_timeout") is not None:
+                cmd += ["--export-timeout", str(params["export_timeout"])]
+            cmd += ["--retries", str(params["retries"])]
             if not params["export"]:
                 cmd += ["--no-export"]
             # UI 链路本身没有 watcher；该显式开关用于统一批次命令契约。
@@ -766,7 +875,7 @@ class Runner:
             "cleaned_drafts": [],
         }
 
-    def _start_batch(self, params, rerun_of=None):
+    def _start_batch(self, params, rerun_of=None, rerun_target_job_ids=None):
         batch_id = time.strftime("%Y%m%d-%H%M%S") + "-b" + uuid.uuid4().hex[:4]
         jobs = []
         for i, job in enumerate(params["jobs"]):
@@ -799,6 +908,8 @@ class Runner:
         }
         if rerun_of:
             run["rerun_of"] = rerun_of
+            if rerun_target_job_ids:
+                run["rerun_target_job_ids"] = list(rerun_target_job_ids)
         return self._enqueue(run)
 
     def start(self, payload):
@@ -808,7 +919,34 @@ class Runner:
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
         return self._enqueue(self._make_run(params, run_id))
 
-    def rerun(self, run_id, scope="all"):
+    def _active_rerun_conflict(self, rerun_of, target_job_ids):
+        """若已有排队/运行中的同源重跑覆盖了相同目标，返回 (run_id, position, running)。
+
+        position=0 表示正在运行；>=1 表示排队位次。target_job_ids 为空表示整批重跑，
+        与任何同源活跃重跑都视为冲突。
+        """
+        with self._lock:
+            cur = self._current
+            cur_active = bool(cur and cur.get("status") in ("queued", "running"))
+            pending = list(self._pending)
+
+        target_set = set(target_job_ids or [])
+
+        def _conflict(r):
+            if r.get("rerun_of") != rerun_of:
+                return False
+            existing = set(r.get("rerun_target_job_ids") or [])
+            return (not target_set) or (not existing) or bool(target_set & existing)
+
+        if cur_active and _conflict(cur):
+            running = cur.get("status") == "running"
+            return (cur.get("id"), 0 if running else 1, running)
+        for i, r in enumerate(pending, start=1):
+            if _conflict(r):
+                return (r.get("id"), i, False)
+        return None
+
+    def rerun(self, run_id, scope="all", job_id=None):
         rec = self.get_run(run_id)
         if not rec:
             raise ValueError("记录不存在")
@@ -822,17 +960,45 @@ class Runner:
             return self.start(params)
         source = copy.deepcopy(params)
         source["schema_version"] = 2
+        rec_jobs = rec.get("jobs") or []
+        target_job_ids = None
         if scope == "failed":
             selected = []
+            target_job_ids = []
             source_jobs = source.get("jobs") or []
-            for i, child in enumerate(rec.get("jobs") or []):
-                if child.get("status") in ("failed", "stopped") and i < len(source_jobs):
-                    selected.append(source_jobs[i])
+            want_job = (job_id or "").strip() or None
+            for i, child in enumerate(rec_jobs):
+                if child.get("status") not in ("failed", "stopped"):
+                    continue
+                if want_job and child.get("id") != want_job:
+                    continue
+                if i >= len(source_jobs):
+                    continue
+                selected.append(source_jobs[i])
+                if child.get("id"):
+                    target_job_ids.append(child.get("id"))
+            if want_job and not selected:
+                # 指定了子任务但没命中：要么 id 不存在，要么状态不是失败/停止
+                hit = any(child.get("id") == want_job for child in rec_jobs)
+                raise ValueError("该子任务不是失败/停止状态，无需重跑" if hit
+                                 else "指定的子任务不存在")
             if not selected:
                 raise ValueError("没有失败或停止的剧可重跑")
             source["jobs"] = selected
+        else:
+            target_job_ids = [c.get("id") for c in rec_jobs if c.get("id")]
+        # 去重闸门：同源同目标已有重跑在排队/运行中 → 拒绝，避免重复排队刷屏。
+        conflict = self._active_rerun_conflict(run_id, target_job_ids)
+        if conflict:
+            cid, pos, running = conflict
+            where = "正在运行" if running else f"排队第 {pos} 位"
+            raise RerunConflictError(
+                f"该剧已有重跑任务{where}（{cid}），请勿重复提交；"
+                "如需重跑请先停止该任务",
+                conflict_run_id=cid, position=pos, running=running)
         normalized = self.normalize(source)
-        return self._start_batch(normalized, rerun_of=run_id)
+        return self._start_batch(normalized, rerun_of=run_id,
+                                 rerun_target_job_ids=target_job_ids)
 
     # ── 仅导出：草稿已存在，跳过建稿 / 帧对齐 / 分镜图 ───────────────
     def export_only(self, payload):
@@ -862,7 +1028,8 @@ class Runner:
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-e" + uuid.uuid4().hex[:4]
         # 读取默认 export_dir：series_runner 同路径约定 → 用 presets.json 里的 export_dir
         export_dir = payload.get("export_dir") or self._default_export_dir()
-        timeout_min = float(payload.get("export_timeout") or 60)
+        raw_to = payload.get("export_timeout")
+        timeout_min = None if raw_to in (None, "") else float(raw_to)
         run = {
             "id": run_id, "status": "queued", "mode": "export_only",
             "series_dir": payload.get("series_dir") or "",
@@ -1179,6 +1346,36 @@ class Runner:
             except OSError:
                 pass
 
+    def _reap_leftover_children(self):
+        """批次开跑前清理残留 pipeline 子进程，保证「严格串行、不抢剪映」。
+
+        2026-12-17：stop 用 taskkill /T 只能杀父子链。子进程若是 WMI/breakaway
+        启动（已脱离父子关系），/T 杀不到，它会继续操作剪映窗口，与新任务互抢
+        —— 现场表现就是 `point_not_on_jianying`、导出按钮/确认按钮 15s 定位失败。
+        这里在 spawn 之前做一次兜底清扫（此刻本批次还没有子进程，不会误伤）。
+        """
+        try:
+            import psutil
+        except Exception:
+            return
+        targets = []
+        for p in psutil.process_iter(['pid', 'cmdline']):
+            try:
+                cmd = " ".join(p.info.get('cmdline') or [])
+                if not cmd or p.pid == os.getpid():
+                    continue
+                if any(k in cmd for k in ('ui_pipeline.py', 'batch_runner.py',
+                                          'robust_auto_export.py')):
+                    targets.append((p.pid, cmd))
+            except Exception:
+                continue
+        for pid, cmd in targets:
+            try:
+                psutil.Process(pid).kill()
+                print(f"[runner] 清理残留子进程 pid={pid}: {cmd[:100]}", flush=True)
+            except Exception:
+                pass
+
     def _execute_batch(self, run):
         if run.get("status") in _TERMINAL:
             return
@@ -1191,6 +1388,8 @@ class Runner:
             run["status"] = "running"
             run["started_at"] = run.get("started_at") or time.strftime("%Y-%m-%dT%H:%M:%S")
         self._batch_log(run, f"父批次启动，共 {len(run.get('jobs') or [])} 剧，严格串行")
+        # 严格串行硬保证：先把上一轮可能残留的 pipeline 子进程清掉再开跑
+        self._reap_leftover_children()
         if not self._record(run):
             self._finalize_batch(run, scheduler_error=OSError("父批次初始状态落盘失败"))
             return
@@ -1261,6 +1460,14 @@ class Runner:
                     child["error_class"] = "batch_scheduler"
                     child["error_line"] = str(scheduler_error or "父批次未执行该子任务")
                     child["exit_code"] = -1
+            for child in jobs:
+                # 成功终态不留中间失败噪音：tail 实时抓取的 ❌ 行（如
+                # "❌ 仍定位不到「人声分离」行 → enable 失败"）在后来自愈成功时
+                # 仍挂着，前端 failureReason 会误读成失败（2026-12-18 实测 j01）。
+                if child.get("status") == "succeeded" and child.get("error_line"):
+                    child.pop("error_line", None)
+                    child.pop("error_class", None)
+                    child.pop("failure_reason", None)
             succeeded = sum(1 for j in jobs if j.get("status") == "succeeded")
             run["job_finished"] = sum(1 for j in jobs if j.get("status") in _TERMINAL)
             run["percent"] = 100
@@ -1284,6 +1491,21 @@ class Runner:
             run["stage"] = {"key": "stopped" if stopped else run["status"],
                             "label": "已停止" if stopped else "批次完成",
                             "percent": 100}
+            if run["status"] == "failed" and not run.get("error_line"):
+                # 真实根因只在子任务的 error_line 里（如「AND 判据未通过：产物超时 489/536」）；
+                # 不聚合的话顶层为空，前端只能显示一个光秃秃的"失败"。
+                cands = [c for c in jobs if c.get("error_line")]
+                if cands:
+                    best = max(cands, key=lambda c: _failure_line_info(c["error_line"])[0])
+                    _line = re.sub(r'^\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*(?:\[\*\])?\s*', '',
+                                   best["error_line"]).strip()
+                    run["error_line"] = _line[:300]
+                    run["failure_reason"] = run["error_line"]
+                    if not run.get("error_class"):
+                        _cls = (_failure_line_info(best["error_line"])[1]
+                                or best.get("error_class"))
+                        if _cls:
+                            run["error_class"] = _cls
         self._batch_log(run, f"父批次终态: {run['status']}/{run['outcome']}")
         self._record(run)
 
@@ -1319,7 +1541,9 @@ class Runner:
                     or "⛔" in line or "未通过" in line):
                 # 优先级：校验/阻断类（⛔ 未通过）> 异常类 > 普通 ❌ 汇总行，
                 # 避免最后一行泛泛的「❌ [6] 导出 MP4 失败」覆盖真正的根因。
-                if _error_score(line) >= _error_score(run.get("error_line")):
+                # >0 守卫：可恢复降级噪音（[vc-asr]/[vc-tr]，_error_score=0）
+                # 不得在没有更优行时占据 error_line。
+                if _error_score(line) > 0 and _error_score(line) >= _error_score(run.get("error_line")):
                     run["error_line"] = line[:300]
 
     # ── 多账号日志 → 每个账号的状态 / 草稿 / 成品 / 耗时 ──────────────
@@ -1463,7 +1687,8 @@ class Runner:
         params = run["params"]
         items = params.get("items") or [{"draft": params["draft_name"], "profile": ""}]
         export_dir = params["export_dir"]
-        timeout_min = float(params.get("export_timeout") or 60)
+        raw_to = params.get("export_timeout")
+        timeout_min = None if raw_to in (None, "") else float(raw_to)
         total = max(1, len(items))
         cover_fallback = params.get("cover_fallback") or "abort"
         artifacts, failed = [], []
@@ -1495,6 +1720,8 @@ class Runner:
                 log.flush()
                 cloned = None
                 if profile:
+                    # rebase 子进程内部自己导出：传原始值即可，
+                    # 其内部同样是停滞检测（None=默认 35min 窗口，显式值作窗口下限）。
                     ok, out_mp4, cloned = self._rebase_then_export(
                         draft, profile, timeout_min, log, cover_fallback)
                 else:
@@ -1594,21 +1821,28 @@ class Runner:
             cmd += ["--cover-fallback", "source"]
         log.write(f"# rebase 命令: {' '.join(cmd)}\n")
         log.flush()
+        expected_mp4 = None
+        try:
+            from export_config import export_mp4_path
+            expected_mp4 = export_mp4_path(new_draft, self._default_export_dir())
+        except Exception:
+            expected_mp4 = None
         proc = None
         try:
             proc = subprocess.Popen(cmd, cwd=paths.REPO, stdout=log,
                                     stderr=subprocess.STDOUT,
                                     creationflags=_NO_WINDOW)
             self._track_export_process(proc)
-            proc.wait(timeout=max(60, int(timeout_min * 60)))
-            ok = proc.returncode == 0
-        except subprocess.TimeoutExpired:
-            log.write("# rebase 超时\n")
-            log.flush()
-            if proc is not None:
-                proc.kill()
-                proc.wait()
-            ok = False
+            # 停滞检测（与 UI/batch 统一）：有进展就不杀，不按总时长截断。
+            # None=默认 35min 窗口；显式值作窗口下限（rebase 子进程内部同样是停滞检测）。
+            import batch_runner as _br   # runtime import：避免启动阶段拉整条链
+            stall_min = max(35.0, float(timeout_min) if timeout_min else 0.0)
+            ok = _br._wait_export_with_stall(
+                proc, new_draft, expected_mp4 or "", self._default_export_dir(),
+                stall_min * 60)
+            if not ok:
+                log.write("# rebase 导出失败或停滞\n")
+                log.flush()
         finally:
             self._track_export_process(None)
         out_mp4 = None
@@ -1632,7 +1866,28 @@ class Runner:
                 run["stage"] = {"key": "done", "label": "完成", "percent": 100}
             else:
                 run["status"] = "failed"
-                run["error_class"] = run["error_class"] or "subprocess_exit_nonzero"
+                # 从日志尾部提取真实失败原因（判据/产物数/大小/异常/崩溃/漂移），
+                # 覆盖实时 tailing 写入的泛泛行（如「❌ 人声分离 失败，停止 pipeline」），
+                # 并把 error_class 从泛泛的 subprocess_exit_nonzero 细化到具体类。
+                reason = self._derive_failure_reason(run)
+                if reason:
+                    cur_line = run.get("error_line")
+                    if not cur_line or _failure_line_info(reason)[0] > _failure_line_info(cur_line)[0]:
+                        run["error_line"] = reason
+                    cur_fr = run.get("failure_reason")
+                    if not cur_fr or _failure_line_info(reason)[0] > _failure_line_info(cur_fr)[0]:
+                        run["failure_reason"] = reason
+                    run["error"] = run.get("error") or reason
+                # error_class：已有具体类（spawn_failed/batch_scheduler/export_failed/
+                # console_restart 等）不覆盖；仅泛泛类按 reason 细化，仍无则回落默认。
+                if (not run.get("error_class")
+                        or run["error_class"] == "subprocess_exit_nonzero"):
+                    if reason:
+                        _sc, cls = _failure_line_info(reason)
+                        if cls:
+                            run["error_class"] = cls
+                    if not run.get("error_class"):
+                        run["error_class"] = "subprocess_exit_nonzero"
             self._close_accounts(run, rc, stop_req)
             run["outcome"] = self._outcome(run)
             run["percent"] = self._percent(run)
@@ -1771,6 +2026,11 @@ class Runner:
                 os.replace(tmp, state_path)
             except OSError:
                 recorded = False
+        # 任务落盘后顺带触发过期清理（24h 节流，平时是空转）
+        try:
+            Runner.maybe_purge_old()
+        except Exception:
+            pass
         return recorded
 
     def _record_manifest(self, draft, export_file, draft_dir="", run=None):
@@ -1994,6 +2254,46 @@ class Runner:
             return 0
         return -1
 
+    @staticmethod
+    def _derive_failure_reason(run):
+        """从子任务日志尾部提取最有信息量的失败原因。
+
+        子任务失败时 run.error_line 往往为空，前端 failureReason 会回退到
+        last_line（通常是「防睡眠已恢复」这类心跳），导致 Console 显示错误原因。
+        这里扫描日志尾部，挑出含 ❌/超时/判据/异常 等标记的行并打分，
+        优先返回「判据+产物数+大小」这类可操作信息。"""
+        import re
+        log_path = run.get("log_path")
+        if not log_path or not os.path.isfile(log_path):
+            return None
+        try:
+            with open(log_path, encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()[-200:]
+        except OSError:
+            return None
+        noise = ("防睡眠", "[power]", "SetThreadExecutionState", "心跳",
+                 "=================", "===")
+        marker_re = re.compile(r"(❌|失败|超时|异常|Traceback|Error|报错|不存在|找不到|崩溃|消失|未通过)")
+        best = None
+        best_score = -1
+        for line in lines:
+            s = line.strip()
+            if not s or any(n in s for n in noise):
+                continue
+            if not marker_re.search(s):
+                continue
+            # 信息量/根因类统一打分（与 _finalize 择优、error_class 细化共用同一口径）
+            score, _cls = _failure_line_info(s)
+            if score >= best_score:   # 同分取最后出现：最接近终止时刻 = 真实原因
+                best_score = score
+                best = s
+        if not best or best_score <= 0:
+            return None
+        cleaned = re.sub(r"^\[\d{2}:\d{2}:\d{2}(?:\.\d+)?\]\s*", "", best)
+        cleaned = re.sub(r"^\[\*\]\s*", "", cleaned)
+        cleaned = re.sub(r"^\[\d+\]\s*", "", cleaned)
+        return cleaned[:200]
+
     # ── 状态 ────────────────────────────────────────────────────────
     @staticmethod
     def _percent(run):
@@ -2065,10 +2365,7 @@ class Runner:
         cur_id = (run or {}).get("id")
         if run and run.get("status") == "queued":
             raw_pending = [p for p in raw_pending if p.get("id") != cur_id]
-        pending = [{"id": p.get("id"), "mode": p.get("mode"),
-                    "draft_name": p.get("draft_name"),
-                    "series_dir": p.get("series_dir"),
-                    "queued_at": p.get("queued_at")} for p in raw_pending]
+        pending = [self._snapshot_pending(p) for p in raw_pending]
         qsize = len(pending)
         if not run:
             return {"run": None, "queue": qsize, "pending": pending}
@@ -2145,6 +2442,62 @@ class Runner:
                             cur[k] = run[k]
         run["job"] = status.job_info(run["series_dir"]) if run.get("series_dir") else None
         return {"run": run, "queue": qsize, "pending": pending}
+
+    def _snapshot_pending(self, run):
+        """排队任务快照：带 jobs 子任务清单，供前端在子任务列表下方渲染
+        可展开的「排队批次」卡片（A1）。只取前端展示必需字段，避免 SSE
+        每秒推送时把完整 params/versions 大图也带出去。"""
+        jobs = run.get("jobs") or []
+        if not jobs:
+            # 旧格式单剧 run 没有 jobs：构造一个虚拟子任务，保证前端总有卡片。
+            jobs = [{
+                "id": run.get("id"),
+                "title": run.get("draft_name") or run.get("series_dir"),
+                "series_dir": run.get("series_dir"),
+                "draft_name": run.get("draft_name"),
+                "status": "queued",
+                "sequence": 1,
+                "versions": 1,
+                "cover_source": run.get("cover_source"),
+            }]
+        snap_jobs = []
+        for j in jobs:
+            v = j.get("versions")
+            versions = v if isinstance(v, int) else len(v or [])
+            snap_jobs.append({
+                "id": j.get("id"),
+                "title": j.get("title") or j.get("series_dir"),
+                "series_dir": j.get("series_dir"),
+                "draft_name": j.get("draft_name"),
+                "status": j.get("status") or "queued",
+                "queued_at": j.get("queued_at") or run.get("queued_at"),
+                "sequence": j.get("sequence"),
+                "versions": versions or 1,
+                "cover_source": j.get("cover_source") or run.get("cover_source"),
+                "not_started": True,
+            })
+        # 多剧 batch 的顶层 series_dir/draft_name 通常为空（信息只在 jobs 里），
+        # 回填供「排队中」显示剧名，避免落成「（未命名）」。
+        series_dir = run.get("series_dir")
+        draft_name = run.get("draft_name")
+        if not series_dir and snap_jobs:
+            series_dir = snap_jobs[0].get("series_dir")
+        if not draft_name and snap_jobs:
+            if len(snap_jobs) == 1:
+                draft_name = snap_jobs[0].get("draft_name")
+            else:
+                first = snap_jobs[0].get("title") or snap_jobs[0].get("draft_name") or ""
+                draft_name = (f"{first} 等 {len(snap_jobs)} 部" if first
+                              else f"{len(snap_jobs)} 部剧")
+        return {
+            "id": run.get("id"),
+            "mode": run.get("mode"),
+            "draft_name": draft_name,
+            "series_dir": series_dir,
+            "queued_at": run.get("queued_at"),
+            "rerun_of": run.get("rerun_of"),
+            "jobs": snap_jobs,
+        }
 
     def _snapshot_batch(self, run):
         jobs = run.get("jobs") or []
@@ -2317,6 +2670,191 @@ class Runner:
             if r.get("id") == run_id:
                 return r
         return None
+
+    # ── 过期数据清理 ────────────────────────────────────────────────
+    @staticmethod
+    def _run_ts(rec):
+        """记录基准时间戳：ended_at → started_at → queued_at；解析失败返回 None。"""
+        for key in ("ended_at", "started_at", "queued_at"):
+            v = rec.get(key)
+            if not v:
+                continue
+            try:
+                return time.mktime(time.strptime(v, "%Y-%m-%dT%H:%M:%S"))
+            except (ValueError, TypeError):
+                continue
+        return None
+
+    @staticmethod
+    def purge_old(file_days=None, record_days=None):
+        """清理过期任务数据，返回统计。
+
+        - 文件（logs/{rid}*.log、logs/evidence/ 截图、workdir/{rid}/）：基准时间超过
+          file_days 天的终态记录删除；evidence 不关联 run_id，按文件 mtime 清理。
+        - runs.jsonl 记录行：基准时间超过 record_days 天的终态记录整行移除。
+        - running / queued 记录及其文件绝不碰。
+        """
+        file_days = file_days if file_days is not None else Runner._FILE_RETENTION_DAYS
+        record_days = record_days if record_days is not None else Runner._RECORD_RETENTION_DAYS
+        now = time.time()
+        file_cutoff = now - file_days * 86400
+        rec_cutoff = now - record_days * 86400
+        stats = {"records_removed": 0, "logs_removed": 0, "workdirs_removed": 0,
+                 "evidence_removed": 0, "skipped_active": 0, "freed_bytes": 0,
+                 "file_days": file_days, "record_days": record_days}
+
+        def _dir_size(p):
+            total = 0
+            for root, _dirs, files in os.walk(p):
+                for fn in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, fn))
+                    except OSError:
+                        pass
+            return total
+
+        # 1) 读 runs.jsonl，按 id 取最新行（只追加，越后越新）
+        rows = []
+        if os.path.isfile(paths.RUNS_FILE):
+            try:
+                with open(paths.RUNS_FILE, encoding="utf-8-sig") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s:
+                            continue
+                        try:
+                            rows.append(json.loads(s))
+                        except ValueError:
+                            continue
+            except OSError:
+                rows = []
+        latest = {}
+        for rec in rows:
+            rid = rec.get("id")
+            if rid:
+                latest[rid] = rec
+
+        file_rids, rec_rids = set(), set()
+        for rid, rec in latest.items():
+            if rec.get("status") in ("running", "queued"):
+                stats["skipped_active"] += 1
+                continue
+            ts = Runner._run_ts(rec)
+            if ts is None:
+                continue  # 无时间戳的记录保守不删
+            if ts < file_cutoff:
+                file_rids.add(rid)
+            if ts < rec_cutoff:
+                rec_rids.add(rid)
+
+        # 2) 删日志：logs/{rid}.log 与 logs/{rid}-jXX.log
+        if os.path.isdir(paths.LOG_DIR):
+            for name in os.listdir(paths.LOG_DIR):
+                full = os.path.join(paths.LOG_DIR, name)
+                if not os.path.isfile(full) or not name.endswith(".log"):
+                    continue
+                base = name[:-4]
+                if any(base == rid or base.startswith(rid + "-") for rid in file_rids):
+                    try:
+                        stats["freed_bytes"] += os.path.getsize(full)
+                        os.remove(full)
+                        stats["logs_removed"] += 1
+                    except OSError:
+                        pass
+
+        # 3) 删 evidence 截图：按 mtime（文件名不带 run_id）
+        ev_dir = os.path.join(paths.LOG_DIR, "evidence")
+        if os.path.isdir(ev_dir):
+            for name in os.listdir(ev_dir):
+                full = os.path.join(ev_dir, name)
+                try:
+                    if os.path.isfile(full) and os.path.getmtime(full) < file_cutoff:
+                        stats["freed_bytes"] += os.path.getsize(full)
+                        os.remove(full)
+                        stats["evidence_removed"] += 1
+                except OSError:
+                    pass
+
+        # 4) 删 workdir 目录：workdir/{rid}/（批次父目录含子任务 jobs/，整目录删）
+        if os.path.isdir(paths.WORK_ROOT):
+            for name in os.listdir(paths.WORK_ROOT):
+                full = os.path.join(paths.WORK_ROOT, name)
+                if not os.path.isdir(full) or name not in file_rids:
+                    continue
+                sz = _dir_size(full)
+                shutil.rmtree(full, ignore_errors=True)
+                if not os.path.exists(full):
+                    stats["workdirs_removed"] += 1
+                    stats["freed_bytes"] += sz
+
+        # 5) 删 runs.jsonl 记录行：批量原子重写
+        if rec_rids and os.path.isfile(paths.RUNS_FILE):
+            kept = []
+            ok = True
+            try:
+                with open(paths.RUNS_FILE, encoding="utf-8-sig") as f:
+                    for line in f:
+                        s = line.strip()
+                        drop = False
+                        if s:
+                            try:
+                                drop = json.loads(s).get("id") in rec_rids
+                            except ValueError:
+                                drop = False
+                        if not drop:
+                            kept.append(line if line.endswith("\n") else line + "\n")
+            except OSError:
+                ok = False
+            if ok:
+                tmp = paths.RUNS_FILE + ".tmp"
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.writelines(kept)
+                os.replace(tmp, paths.RUNS_FILE)
+                stats["records_removed"] = len(rec_rids)
+
+        return stats
+
+    @staticmethod
+    def _count_runs():
+        """runs.jsonl 去重后的记录总数（与历史页同口径：按 id 去重）。"""
+        if not os.path.isfile(paths.RUNS_FILE):
+            return 0
+        seen = set()
+        try:
+            with open(paths.RUNS_FILE, encoding="utf-8-sig") as f:
+                for line in f:
+                    s = line.strip()
+                    if not s:
+                        continue
+                    try:
+                        rid = json.loads(s).get("id")
+                    except ValueError:
+                        continue
+                    if rid:
+                        seen.add(rid)
+        except OSError:
+            return 0
+        return len(seen)
+
+    @classmethod
+    def maybe_purge_old(cls):
+        """自动清理：记录数超阈值 且 距上次 >24h 才执行。进程级，并发安全。
+        手动按钮直接调 purge_old()，不受此数量门槛限制。"""
+        now = time.time()
+        if now - cls._last_purge_ts < cls._PURGE_INTERVAL:
+            return None
+        with cls._purge_lock:
+            now = time.time()
+            if now - cls._last_purge_ts < cls._PURGE_INTERVAL:
+                return None
+            cls._last_purge_ts = now  # 先记时间戳，避免门槛不达时反复读文件统计
+            # 数量门槛：记录总数未超阈值时不自动清理（保留历史查询能力）
+            if cls._count_runs() <= cls._PURGE_MIN_RECORDS:
+                return None
+        try:
+            return cls.purge_old()
+        except Exception:
+            return None
 
     @staticmethod
     def delete_run(run_id):

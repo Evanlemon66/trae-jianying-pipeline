@@ -5,7 +5,7 @@
 
   const state = {
     inv: null, deps: null, full: null, job: null,
-    presets: null, form: null, form0: "",
+    presets: null, form: null, form0: "", canvasSizes: null,
     checking: false,
     activeTab: "presets",
     activeDepTab: "deps",
@@ -71,14 +71,14 @@
         <p>环境预设、依赖与运行状态集中管理；完整检查只读，写操作都要二次确认</p>
       </div>
       <div class="head-actions">
-        <button class="btn btn-primary" data-env-check
+        <button type="button" class="btn btn-primary" data-env-check
                 title="重新检查全部环境、依赖和运行状态；含 CUDA、Chromium、ffmpeg、OCR 与模型实测">完整检查</button>
       </div>
     </div>
     <div class="env-tabs" role="tablist" aria-label="环境初始化">
-      <button class="env-tab active" id="env-tab-presets" data-env-tab="presets"
+      <button type="button" class="env-tab active" id="env-tab-presets" data-env-tab="presets"
               role="tab" aria-selected="true" aria-controls="env-panel-presets">环境预设</button>
-      <button class="env-tab" id="env-tab-deps" data-env-tab="deps"
+      <button type="button" class="env-tab" id="env-tab-deps" data-env-tab="deps"
               role="tab" aria-selected="false" aria-controls="env-panel-deps">环境检查</button>
     </div>
     <div class="env-tab-panel" id="env-panel-presets" role="tabpanel" aria-labelledby="env-tab-presets">
@@ -434,7 +434,7 @@
         sumOk += c.ok; sumWarn += c.warn; sumFail += c.fail; sumTotal += c.total;
       }
       const active = state.activeTab === "deps" && state.activeDepTab === def.key;
-      return `<button class="env-pill${active ? " active" : ""}" data-tree-tab="${esc(def.key)}" title="${esc(tip)}">
+      return `<button type="button" class="env-pill${active ? " active" : ""}" data-tree-tab="${esc(def.key)}" title="${esc(tip)}">
         <i class="dot ${dot}"></i><span>${esc(def.label)}</span>${counts}</button>`;
     }).join("");
     let sum = "";
@@ -558,10 +558,10 @@
       const rows = g.items.map((it) => {
         const acts = it.actions || [];
         const items = acts.map(([a, label]) =>
-          `<button class="row-menu-item" data-action="${esc(a)}" data-label="${esc(label)}" data-item="${esc(it.id)}">${esc(label)}</button>`
+          `<button type="button" class="row-menu-item" data-action="${esc(a)}" data-label="${esc(label)}" data-item="${esc(it.id)}">${esc(label)}</button>`
         ).join("");
         const menu = acts.length ? `<div class="row-menu">
-            <button class="btn btn-secondary btn-sm row-menu-btn" data-row-menu
+            <button type="button" class="btn btn-secondary btn-sm row-menu-btn" data-row-menu
                     aria-haspopup="true" aria-expanded="false" aria-label="更多操作">⋯</button>
             <div class="row-menu-list" hidden>${items}</div></div>` : "";
         return `<tr>
@@ -634,7 +634,7 @@
     const box = $("#env-deps");
     // 依赖明细独立成 tab，与「运行环境和状态」解耦
     if (state.activeDepTab !== "depsDetail") { box.innerHTML = ""; return; }
-    const installBtn = `<button class="btn btn-secondary btn-sm" data-action="deps.install"
+    const installBtn = `<button type="button" class="btn btn-secondary btn-sm" data-action="deps.install"
       data-label="全量安装依赖">全量安装依赖</button>`;
     if (!d) {
       const failed = state.full && state.full.status === "error";
@@ -685,9 +685,9 @@
     const stText = { running: "安装中", done: "执行成功", stopped: "已停止", error: "执行失败" };
     const stTag = { running: "warn", done: "ok", stopped: "warn", error: "fail" };
     const actions = running
-      ? '<button class="btn btn-danger btn-sm" id="env-install-stop">停止安装</button>'
-      : `<button class="btn btn-secondary btn-sm" id="env-job-toggle">${state.jobLogOpen ? "收起日志" : "查看日志"}</button>
-         <button class="btn btn-secondary btn-sm" id="env-job-close">关闭</button>`;
+      ? '<button type="button" class="btn btn-danger btn-sm" id="env-install-stop">停止安装</button>'
+      : `<button type="button" class="btn btn-secondary btn-sm" id="env-job-toggle">${state.jobLogOpen ? "收起日志" : "查看日志"}</button>
+         <button type="button" class="btn btn-secondary btn-sm" id="env-job-close">关闭</button>`;
     const logHtml = (running || state.jobLogOpen)
       ? `<pre class="env-log" id="env-log">${esc(j.log || "（等待输出…）")}</pre>`
       : `<p class="hint">日志已收起，需要排查时点「查看日志」。</p>`;
@@ -760,11 +760,47 @@
       state.presets = await API.envPresets();
       state.form = JSON.parse(JSON.stringify(state.presets.config || {}));
       state.form0 = JSON.stringify(state.form);
+      await refreshPresetCanvases();
       renderEditor();
       syncDirty();
       const el = $("#env-editor");
       if (el && scroll !== false) el.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) { toast(err.message || String(err), "err"); }
+  }
+
+  // 探测预设库真实画布，仅用于「参考宽/高留空时」的占位提示；失败不打扰主流程
+  async function refreshPresetCanvases() {
+    try {
+      const root = String((state.form || {}).jy_presets_root || "").trim();
+      const r = await API.envPresetCanvases(root);
+      state.canvasSizes = (r && r.sizes) || {};
+    } catch (err) { state.canvasSizes = null; }
+  }
+
+  function presetCanvas(name) {
+    const key = String(name || "").trim();
+    if (!key || !state.canvasSizes) return null;
+    return state.canvasSizes[key] || null;
+  }
+
+  // 画布文案：探测失败（canvasSizes 为 null）时显示「—」，与「探测了但读不到」区分开
+  const canvasLabel = (cv) => (cv ? `${cv.width}×${cv.height}`
+    : (state.canvasSizes ? "未探测到画布" : "—"));
+
+  // 把探测到的画布写进该行的只读标签与高级输入框占位（留空＝用这个值，不写盘）
+  function applyCanvasHint(entry, name) {
+    const cv = presetCanvas(name);
+    const tag = entry.querySelector(".pg-canvas");
+    if (tag) {
+      tag.textContent = canvasLabel(cv);
+      tag.title = cv
+        ? `该预设自带画布 ${cv.width}×${cv.height}：合并时按它换算四角坐标，无需手填`
+        : "读不到该预设的画布信息；只有同时写了 anchor 时才需要手填参考宽/高";
+    }
+    const w = entry.querySelector('[data-k="reference_width"]');
+    const h = entry.querySelector('[data-k="reference_height"]');
+    if (w) w.placeholder = cv ? String(cv.width) : "留空";
+    if (h) h.placeholder = cv ? String(cv.height) : "留空";
   }
 
   function groupKeys() {
@@ -794,29 +830,65 @@
       <div class="field"><label>${esc(label)}${req ? ' <em class="req">*</em>' : ""}</label>
         <div class="path-row">
           <input type="text" data-path="${key}" value="${esc(f[key] || "")}" spellcheck="false">
-          <button class="btn btn-secondary btn-sm" data-pick-dir="${key}"
+          <button type="button" class="btn btn-secondary btn-sm" data-pick-dir="${key}"
                   title="浏览本机目录，确认后写入该路径">选择目录</button>
           ${key === "deps_root"
-            ? '<button class="btn btn-secondary btn-sm" data-mkdir-deps title="在 D 盘新建 D:\\AI_Deps 并写入该路径">新建</button>'
+            ? '<button type="button" class="btn btn-secondary btn-sm" data-mkdir-deps title="在 D 盘新建 D:\\AI_Deps 并写入该路径">新建</button>'
             : ""}
         </div>
       </div>`;
     const baseFields = FIELDS_MAIN.map(fieldHtml).join("");
     const moreFields = FIELDS_MORE.map(fieldHtml).join("");
 
+    // anchor 留空 = 不写该键，合并时按每个元素原坐标逐元素自动探测角位
+    const ANCHOR_OPTIONS = [
+      ["", "anchor：自动探测"],
+      ["top-left", "左上"],
+      ["top-right", "右上"],
+      ["bottom-left", "左下"],
+      ["bottom-right", "右下"]
+    ];
+    const normAnchor = (v) => String(v || "").trim().toLowerCase().replace(/_/g, "-");
+    const anchorOptions = (cur) => ANCHOR_OPTIONS.map(([v, label]) =>
+      `<option value="${v}"${normAnchor(cur) === v ? " selected" : ""}>${esc(label)}</option>`).join("");
+
     const groups = groupKeys().map((g) => {
-      const rows = (f[g] || []).map((entry, i) => `
-        <div class="pg-row" data-group="${esc(g)}" data-idx="${i}">
-          <input type="text" class="pg-name" data-k="name" placeholder="预设名（与剪映组合预设逐字一致）"
-                 value="${esc(entry.name || "")}">
-          <input type="number" class="pg-alpha" data-k="alpha" placeholder="alpha" min="0" max="1" step="0.01"
-                 value="${entry.alpha == null ? "" : esc(entry.alpha)}" title="滤镜透明度 0~1，可留空">
-          <button class="btn btn-secondary btn-sm" data-del-entry>删除</button>
-        </div>`).join("");
+      const rows = (f[g] || []).map((entry, i) => {
+        const cv = presetCanvas(entry.name);
+        const refTip = cv
+          ? `留空＝该预设自带画布 ${cv.width}×${cv.height}；填了则覆盖它`
+          : "未探测到该预设的画布信息；留空时构建按预设自带 canvas_config 读取";
+        return `
+        <div class="pg-entry" data-group="${esc(g)}" data-idx="${i}">
+          <div class="pg-row">
+            <input type="text" class="pg-name" data-k="name" placeholder="预设名（与剪映组合预设逐字一致）"
+                   value="${esc(entry.name || "")}">
+            <select class="pg-anchor" data-k="anchor"
+                    title="四角锚点：整组元素强制到该角；留空＝按元素原坐标逐元素自动探测">${anchorOptions(entry.anchor)}</select>
+            <span class="pg-canvas" title="${esc(refTip)}">${esc(canvasLabel(cv))}</span>
+            <input type="number" class="pg-alpha" data-k="alpha" placeholder="alpha" min="0" max="1" step="0.01"
+                   value="${entry.alpha == null ? "" : esc(entry.alpha)}" title="滤镜透明度 0~1，可留空">
+            <button type="button" class="btn btn-secondary btn-sm" data-toggle-adv
+                    title="展开参考宽/高（仅覆盖用，通常留空）">高级</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-del-entry>删除</button>
+          </div>
+          <div class="pg-adv" hidden>
+            <label class="pg-adv-label">参考宽
+              <input type="number" data-k="reference_width" min="1" step="1"
+                     placeholder="${cv ? cv.width : "留空"}"
+                     value="${entry.reference_width == null ? "" : esc(entry.reference_width)}"></label>
+            <label class="pg-adv-label">参考高
+              <input type="number" data-k="reference_height" min="1" step="1"
+                     placeholder="${cv ? cv.height : "留空"}"
+                     value="${entry.reference_height == null ? "" : esc(entry.reference_height)}"></label>
+            <span class="hint">留空＝用左侧自带画布；只有「未探测到画布 + 写了 anchor」才必须填。</span>
+          </div>
+        </div>`;
+      }).join("");
       return `<details class="preset-group" data-group-card="${esc(g)}" open>
         <summary class="pg-head"><b class="mono">${esc(g)}</b><span class="pg-count">${(f[g] || []).length} 条</span>
-          <button class="btn btn-secondary btn-sm" data-add-entry="${esc(g)}">+ 条目</button>
-          <button class="btn btn-danger-ghost btn-sm" data-del-group="${esc(g)}">删除组</button></summary>
+          <button type="button" class="btn btn-secondary btn-sm" data-add-entry="${esc(g)}">+ 条目</button>
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-del-group="${esc(g)}">删除组</button></summary>
         <div class="pg-body">${rows || '<p class="hint">空组</p>'}</div>
       </details>`;
     }).join("");
@@ -846,16 +918,19 @@
           <textarea data-path="watch.roots" rows="3" spellcheck="false">${esc((watch.roots || []).join("\n"))}</textarea></div>
         <div class="pg-toolbar">
           <h3 class="sec-title">预设组（presets_a / presets_b …）</h3>
-          <button class="btn btn-secondary btn-sm" id="env-detect-presets"
+          <button type="button" class="btn btn-secondary btn-sm" id="env-detect-presets"
                   title="扫描当前剪映组合预设库，把探测到的全部预设收进一个新预设组">检查当前预设</button>
-          <button class="btn btn-secondary btn-sm" id="env-add-group">+ 新增预设组</button>
+          <button type="button" class="btn btn-secondary btn-sm" id="env-add-group">+ 新增预设组</button>
         </div>
         <div id="env-preset-groups">${groups}</div>
+        <p class="hint">anchor 留空＝按元素原坐标逐元素自动探测（居中/边中点元素不移动）；选了四角则整组元素强制到该角。
+          画布一列是只读的「该预设自带画布」，合并时按它换算四角坐标，无需手填；
+          「高级」里的参考宽/高只用于覆盖，只有显示「未探测到画布」且写了 anchor 时才必须填。</p>
         <div id="env-validate-result"></div>
         <div class="action-dock">
           <span class="dirty-chip" id="env-dirty" hidden>未保存</span>
-          <button class="btn btn-secondary" id="env-editor-reload">放弃修改</button>
-          <button class="btn btn-primary" id="env-editor-save"
+          <button type="button" class="btn btn-secondary" id="env-editor-reload">放弃修改</button>
+          <button type="button" class="btn btn-primary" id="env-editor-save"
                   title="校验并保存 presets.json（Ctrl+S）">校验并保存</button>
         </div>
       </div></section>`;
@@ -878,20 +953,34 @@
       if (!z) { z = { name: "zhipu" }; providers.push(z); }
       z.api_key = e.target.value;
     });
-    // 预设条目绑定
-    box.querySelectorAll(".pg-row").forEach((row) => {
+    // 预设条目绑定：select 用 change，数字/文本用 input
+    box.querySelectorAll(".pg-entry").forEach((row) => {
       const g = row.dataset.group, i = Number(row.dataset.idx);
       row.querySelectorAll("[data-k]").forEach((el) => {
-        el.addEventListener("input", () => {
-          const k = el.dataset.k;
-          if (k === "alpha") {
-            if (el.value === "") delete state.form[g][i].alpha;
-            else state.form[g][i].alpha = Number(el.value);
+        const k = el.dataset.k;
+        const commit = () => {
+          const entry = state.form[g][i];
+          if (k === "alpha" || k === "reference_width" || k === "reference_height") {
+            if (el.value === "") delete entry[k];
+            else entry[k] = Number(el.value);
+          } else if (k === "anchor") {
+            if (el.value === "") delete entry.anchor;
+            else entry.anchor = el.value;
           } else {
-            state.form[g][i][k] = el.value;
+            entry[k] = el.value;
+            if (k === "name") applyCanvasHint(row, el.value);
           }
-        });
+        };
+        el.addEventListener(el.tagName === "SELECT" ? "change" : "input", commit);
       });
+      const advBtn = row.querySelector("[data-toggle-adv]");
+      const adv = row.querySelector(".pg-adv");
+      if (advBtn && adv) {
+        advBtn.addEventListener("click", () => {
+          adv.hidden = !adv.hidden;
+          advBtn.classList.toggle("on", !adv.hidden);
+        });
+      }
     });
 
     box.querySelector("#env-editor-reload").addEventListener("click", async () => {
@@ -933,7 +1022,7 @@
     });
     box.querySelectorAll("[data-del-entry]").forEach((b) => {
       b.addEventListener("click", () => {
-        const row = b.closest(".pg-row");
+        const row = b.closest(".pg-entry");
         state.form[row.dataset.group].splice(Number(row.dataset.idx), 1);
         renderEditor();
       });
@@ -1022,6 +1111,7 @@
       }
       const key = nextGroupKey();
       state.form[key] = r.names.map((name) => ({ name }));
+      await refreshPresetCanvases();
       renderEditor();
       syncDirty();
       toast(`已新建预设组 ${key}，收录 ${r.names.length} 个预设`, "ok");

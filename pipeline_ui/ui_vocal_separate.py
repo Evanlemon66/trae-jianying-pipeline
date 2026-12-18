@@ -36,11 +36,482 @@ from PIL import Image
 from ui_core import (
     dprint, connect_jianying,
     send_keys, capture_region, get_window_rect, op_mark, op_stage,
-    _resolve_prop, PROPERTY_ID_FULLDESC,
+    _resolve_prop, PROPERTY_ID_FULLDESC, select_main_track,
 )
 from ui_track_ops import (scan_tracks, find_main_track, hide_preset_tracks,
                           unhide_all_tracks, _ui_scale)
 from ui_fullscreen import ensure_fullscreen
+from lib.jianying_launch import poll_with_timeout
+
+
+# ================= 卡死防护：UI 调用超时 + 假死检测 =================
+# 点击人声分离开关后剪映进入高负载，UI 线程可能假死；此时 OCR/截图的 BitBlt
+# 会阻塞主线程（实测卡死 6.5min+，直到窗口崩溃才恢复）。两道防线：
+#   ① _safe_ui_call：daemon 线程 + join 超时，单次 OCR/截图永不拖死主线程；
+#   ② _check_hung_and_raise：Win32 IsHungAppWindow 主动检测假死，连续命中
+#      则 raise JianyingHungError，由上层重开草稿自愈（不等窗口崩溃）。
+def _tuning(key, default):
+    """读「策略参数」（presets.ui_tuning > calibration > DEFAULTS）；失败用 default。"""
+    try:
+        from ui_calibration import get_tuning
+        v = get_tuning(key, default)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+_UI_CALL_TIMEOUT = float(_tuning('ui_call_timeout', 8.0))   # 单次 OCR/截图超时阈值（s）
+_HUNG_STREAK = int(_tuning('hang_streak', 2))               # 连续命中次数才认定假死（防抖）
+_HUNG_MIN_INTERVAL = float(_tuning('hang_min_interval', 3.0))  # 两次检测的最小间隔（s）
+_STALL_SECS = int(_tuning('vocal_stall_secs', 300))         # 产物连续无增长多久判定分离线程已死（s）
+_UIA_CONNECT_TIMEOUT = float(_tuning('uia_connect_timeout', 10))   # 单次连接 UIA 超时（s）
+_UIA_RECT_TIMEOUT = float(_tuning('uia_rect_timeout', 8))          # 取窗口矩形超时（s）
+_CONFIRM_GRACE_RATIO = float(_tuning('confirm_unresponsive_grace_ratio', 3))
+_HANG_CPU_QUIET_S = float(_tuning('hang_cpu_quiet_s', 60))         # 无响应多久后判「忙/假死」
+_HANG_CPU_SAMPLE_S = float(_tuning('hang_cpu_sample_s', 1.0))      # CPU 采样时长
+_UIA_PROBE_TIMEOUT = float(_tuning('uia_probe_timeout', 15))        # 终局复核/唤醒前探测超时
+_FREEZE_SAMPLES = int(_tuning('hang_freeze_samples', 5))            # 假死判定采样次数
+_FREEZE_GAP_S = float(_tuning('hang_freeze_sample_s', 3))           # 假死判定采样间隔（秒）
+_FREEZE_PROBE_AFTER_S = float(_tuning('hang_freeze_after_s', 10))   # 无响应多久后开始假死采样（秒）
+# 画面冻结但剪映 CPU 仍在活跃时，最多再等多久才认定假死（秒）。
+# 2026-12-17 破庙(268集)事故：点开人声分离开关后剪映要建 268 条分离任务，
+# 界面/UIA 会真卡 10-30s，而「处理中 xx.x%」每 1% 要走 ~100s → 画面 12s 不变是正常的，
+# 旧逻辑 13s 就判假死强杀 → 白杀两次健康实例（重试时还连带出 None 解包异常）。
+_FREEZE_KILL_AFTER_S = float(_tuning('hang_freeze_kill_after_s', 300))
+
+
+def _progress_frozen():
+    """播放器顶部「人声分离处理中 xx.x%」区域像素指纹连续不变 → 判定假死。
+
+    2026-12-16 事故：剪映死锁时 CPU 仍能打满 102%，用 CPU 判「忙」会漏判真卡死。
+    该区域约在窗口宽度 44%~62%、高度 1%~7%（2560x1368 实测），取画面不依赖 UIA，
+    UIA 阻塞时照样能采到；真卡死时画面完全静止（实测 20.0% 连采 5 次全等）。
+    """
+    try:
+        import hashlib
+        import win32gui
+        from PIL import ImageGrab
+        hwnd = _win32_jianying_hwnd()
+        if not hwnd:
+            return False
+        l, t, r, b = win32gui.GetWindowRect(hwnd)
+        w, h = int(r - l), int(b - t)
+        if w < 200 or h < 100:
+            return False
+        box = (int(l + w * 0.44), int(t + h * 0.01),
+               int(l + w * 0.62), int(t + h * 0.07))
+        sigs = []
+        for i in range(_FREEZE_SAMPLES):
+            im = ImageGrab.grab(bbox=box, all_screens=True)
+            sigs.append(hashlib.md5(im.tobytes()).hexdigest())
+            if i < _FREEZE_SAMPLES - 1:
+                time.sleep(_FREEZE_GAP_S)
+        same = len(set(sigs)) == 1
+        dprint(f"  🧊 进度区域采样 {_FREEZE_SAMPLES} 次 → {'完全一致（疑似假死）' if same else f'{len(set(sigs))} 种画面（仍在刷新）'}")
+        return same
+    except Exception as e:
+        dprint(f"  ⚠️ 假死采样失败（忽略本轮）: {e}")
+        return False
+_REVIVE_TASK_TIMEOUT = float(_tuning('revive_task_timeout', 40))    # 唤醒分离任务超时
+_VOCAL_DONE_TIMEOUT = int(_tuning('vocal_done_timeout', 600))       # 等分离完成最长（秒）
+_VOCAL_APPEAR_TIMEOUT = int(_tuning('vocal_appear_timeout', 120))   # 等「处理中」出现最长（秒）
+_TIMELINE_READY_TIMEOUT = int(_tuning('timeline_ready_timeout', 90))  # 等时间线渲染（秒）
+                            # 实测正常情况最长一次停顿 123.9s（524 产物、混沌灵根），
+                            # 取 300s 留 2.4 倍余量；真实死锁是无限的，5 分钟足够识别。
+_hung_streak = 0
+_hung_last_check = 0.0
+
+
+def _reset_hung_guard():
+    """run_vocal_separate 入口调用：重试时清掉上一轮的假死计数。"""
+    global _hung_streak, _hung_last_check
+    _hung_streak = 0
+    _hung_last_check = 0.0
+
+
+def _safe_ui_call(fn, timeout=_UI_CALL_TIMEOUT, default=None):
+    """在 daemon 线程执行 fn，超时或异常返回 default。防 UI 假死拖死主线程。"""
+    ok, val = poll_with_timeout(fn, timeout)
+    return val if ok else default
+
+
+class JianyingHungError(Exception):
+    """检测到剪映窗口假死：立即停止 UI 交互，交由上层重开草稿自愈。"""
+    pass
+
+
+def _win_hwnd(win):
+    try:
+        return int(getattr(win, 'NativeWindowHandle', 0) or 0)
+    except Exception:
+        return 0
+
+
+def _is_jianying_hung(win):
+    """Win32 IsHungAppWindow：目标窗口线程 5s 不处理消息即判假死。"""
+    hwnd = _win_hwnd(win)
+    if not hwnd:
+        return False
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        u32.IsHungAppWindow.argtypes = [ctypes.c_void_p]
+        u32.IsHungAppWindow.restype = ctypes.c_bool
+        return bool(u32.IsHungAppWindow(ctypes.c_void_p(hwnd)))
+    except Exception:
+        return False
+
+
+def _is_jianying_hung_any():
+    """不依赖 UIA 的假死探测：枚举 JianyingPro 进程的顶层窗口，全部未响应即判假死。
+
+    产物等待循环里可能已经跑了几十分钟，期间剪映崩溃重启过 → 旧 UIA 句柄失效，
+    IsHungAppWindow(旧 hwnd) 会返回 False 造成漏判。这里每次重新枚举。
+
+    ⚠️ 必须按**进程 PID** 过滤，不能按窗口标题含「剪映」：浏览器标签页标题
+    「剪映工作流 Console - Google Chrome」也含「剪映」且永不卡死，按标题过滤
+    会让 all() 永远为 False（2026-12-15 实测踩到）。
+    """
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        import psutil
+        pids = {p.pid for p in psutil.process_iter(['name'])
+                if 'jianyingpro' in (p.info.get('name') or '').lower()}
+        if not pids:
+            return False
+        u = ctypes.windll.user32
+        u.IsHungAppWindow.argtypes = [ctypes.c_void_p]
+        u.IsHungAppWindow.restype = ctypes.c_bool
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)]
+        hits = []
+        CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+
+        def _cb(h, _l):
+            try:
+                pid = wt.DWORD()
+                u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
+                if pid.value in pids:
+                    hits.append(bool(u.IsHungAppWindow(ctypes.c_void_p(h))))
+            except Exception:
+                pass
+            return True
+
+        u.EnumWindows(CB(_cb), 0)
+        return bool(hits) and all(hits)
+    except Exception:
+        return False
+
+
+def _check_hung_and_raise(win=None):
+    """轮询点调用：限频检测假死，连续命中则 raise JianyingHungError。
+
+    win 可为 None：产物等待循环没有窗口对象，改用窗口枚举探测。
+    """
+    global _hung_streak, _hung_last_check
+    now = time.time()
+    if now - _hung_last_check < _HUNG_MIN_INTERVAL:
+        return
+    _hung_last_check = now
+    hung = _is_jianying_hung(win) if _win_hwnd(win) else _is_jianying_hung_any()
+    if hung:
+        _hung_streak += 1
+        dprint(f"  ⚠️ 检测到剪映窗口未响应（连续 {_hung_streak}/{_HUNG_STREAK}）")
+        if _hung_streak >= _HUNG_STREAK:
+            raise JianyingHungError(
+                f"剪映窗口假死（连续 {_hung_streak} 次检测未响应）")
+    else:
+        if _hung_streak:
+            dprint("  ✅ 剪映窗口恢复响应，假死计数清零")
+        _hung_streak = 0
+
+
+def _jianying_window_diag():
+    """诊断剪映窗口状态（进程数/窗口数/可见数/最大面积），截图失败时打日志用。
+
+    进程数先用 psutil 取（最可靠），窗口枚举 win32gui→ctypes 逐级兜底；
+    枚举失败也至少报出进程数，避免只打「诊断异常」无法判断是否真崩。
+    """
+    pids = _jianying_alive_pids()
+    if pids is not None and not pids:
+        return '未发现 JianyingPro 进程（已退出）'
+    rows = []
+    enum_err = None
+    # ---- win32gui ----
+    try:
+        import win32gui
+        import win32process
+
+        def _cb(h, _l):
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(h)
+                if pid in pids:
+                    vis = bool(win32gui.IsWindowVisible(h))
+                    r = win32gui.GetWindowRect(h)
+                    area = max(0, r[2]-r[0]) * max(0, r[3]-r[1])
+                    rows.append((pid, vis, area))
+            except Exception:
+                pass
+            return True
+        win32gui.EnumWindows(_cb, 0)
+    except Exception as e:
+        enum_err = e
+        # ---- ctypes 兜底 ----
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+            u = ctypes.windll.user32
+            u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)]
+            u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+            rows = []
+            CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+
+            def _cb(h, _l):
+                try:
+                    pid = wt.DWORD()
+                    u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
+                    if pid.value in pids:
+                        vis = bool(u.IsWindowVisible(ctypes.c_void_p(h)))
+                        r = wt.RECT()
+                        u.GetWindowRect(ctypes.c_void_p(h), ctypes.byref(r))
+                        area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+                        rows.append((pid.value, vis, area))
+                except Exception:
+                    pass
+                return True
+            u.EnumWindows(CB(_cb), 0)
+            enum_err = None
+        except Exception as e2:
+            enum_err = e2
+    n_proc = len(pids) if pids is not None else '?'
+    vis = [r for r in rows if r[1]]
+    base = (f'进程 {n_proc} 个 / 顶层窗口 {len(rows)} 个 / 可见 {len(vis)} 个'
+            f' / 最大可见面积 {max([r[2] for r in vis], default=0)}px')
+    if enum_err:
+        base += f'（窗口枚举异常: {enum_err}）'
+    return base
+
+
+def _wait_draft_warm(min_wait=20.0, max_wait=90.0, cpu_thresh=25.0):
+    """等草稿预热（缩略图/波形渲染）结束，再点人声分离开关。
+
+    2026-12-15 三次崩溃（13:07 / 14:39 / 17:40）都发生在「草稿刚打开、缩略图还在
+    生成」时立刻点击开关；两次成功都发生在草稿已预热之后。预热期剪映 CPU 高企，
+    此时再叠加 260+ 段的分离任务，会把界面层压垮（窗口销毁、进程残活、产物停住）。
+    """
+    try:
+        import psutil
+        procs = [p for p in psutil.process_iter(['name'])
+                 if 'jianyingpro' in (p.info.get('name') or '').lower()]
+        if not procs:
+            return False
+        for p in procs:
+            try:
+                p.cpu_percent(interval=None)   # 预热计数器，首次必返回 0
+            except Exception:
+                pass
+        t0 = time.time()
+        calm = 0
+        cpu = 0.0
+        while time.time() - t0 < max_wait:
+            time.sleep(2.0)
+            cpu = 0.0
+            for p in procs:
+                try:
+                    cpu += p.cpu_percent(interval=None)
+                except Exception:
+                    pass
+            calm = calm + 1 if cpu < cpu_thresh else 0
+            elapsed = time.time() - t0
+            if elapsed >= min_wait and calm >= 2:
+                dprint(f"  ✅ 草稿预热完成（{elapsed:.0f}s，剪映 CPU {cpu:.0f}%）")
+                return True
+        dprint(f"  ⚠️ 预热等待 {max_wait:.0f}s 仍未空闲（剪映 CPU {cpu:.0f}%），继续执行")
+        return False
+    except Exception as e:
+        time.sleep(15.0)   # 兜底：至少冷却 15s
+        dprint(f"  ⚠️ 预热检测不可用（{e}），已固定冷却 15s")
+        return False
+
+
+def _revive_vocal_task():
+    """停滞时尝试重新提交分离任务：关掉开关再打开（force_retrigger）。
+
+    剪映崩溃重启后会恢复成「开关已开 + 等待处理」的僵尸态，产物永不增长；
+    toggle 一次能逼它真正重新提交。只读判据 + 一次 toggle，不改变其它逻辑。
+    """
+    try:
+        win, page = connect_jianying()
+        if page != 'edit':
+            dprint(f"  ⚠️ 复活跳过：当前不在编辑页（page={page}）")
+            return False
+        return bool(ensure_vocal_on(win, force_retrigger=True))
+    except Exception as e:
+        dprint(f"  ⚠️ 复活尝试异常: {e}")
+        return False
+
+
+def _evidence_dir():
+    """失败现场证据目录（与日志同级，便于事后回溯）。"""
+    d = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                     '_console', 'logs', 'evidence')
+    os.makedirs(d, exist_ok=True)
+    return d
+
+
+def _jianying_alive_pids():
+    """剪映进程 pid 集合（进程级存活，不依赖 UIA/ctypes 窗口探测）。
+    psutil 自身异常时返回 None（未知，绝不能据此判崩溃）。"""
+    try:
+        import psutil
+        return {p.pid for p in psutil.process_iter(['name'])
+                if 'jianyingpro' in (p.info.get('name') or '').lower()}
+    except Exception:
+        return None
+
+
+def _win32_jianying_hwnd():
+    """找剪映主窗口 hwnd（可见窗口中面积最大的），不碰 UIA，绝不会阻塞。
+
+    **只用于截图取证**，返回 0 既可能是「探测异常」也可能是「真没窗口」，
+    所以调用方绝不能用它判断崩溃——崩溃只看 jianying_state()。
+    优先 win32gui（pywin32，C 层回调，无 ctypes `WinFunctionType` 身份问题），
+    失败退回 ctypes。2026-12-16 玄风斩魔录事故：ctypes 回调偶发抛 TypeError 被
+    旧代码吞成 0 → 上层当成「窗口消失」强杀正常剪映 → 重启后锚点漂移 dx=542。
+    """
+    pids = _jianying_alive_pids() or set()
+    if not pids:
+        return 0
+
+    # ---- 主路径：win32gui ----
+    try:
+        import win32gui
+        import win32process
+        best = [0, 0]   # area, hwnd
+
+        def _cb(h, _l):
+            try:
+                _, pid = win32process.GetWindowThreadProcessId(h)
+                if pid in pids and win32gui.IsWindowVisible(h):
+                    r = win32gui.GetWindowRect(h)   # (l, t, r, b)
+                    area = max(0, r[2] - r[0]) * max(0, r[3] - r[1])
+                    if area > best[0]:
+                        best[0], best[1] = area, int(h)
+            except Exception:
+                pass
+            return True
+
+        win32gui.EnumWindows(_cb, 0)
+        return best[1]
+    except Exception as e:
+        dprint(f"  ⚠️ win32gui 窗口探测异常，回退 ctypes: {e}")
+
+    # ---- 兜底：ctypes EnumWindows ----
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        u = ctypes.windll.user32
+        u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)]
+        u.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        best = [0, 0]   # area, hwnd
+        CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+
+        def _cb(h, _l):
+            try:
+                pid = wt.DWORD()
+                u.GetWindowThreadProcessId(ctypes.c_void_p(h), ctypes.byref(pid))
+                if pid.value in pids and u.IsWindowVisible(ctypes.c_void_p(h)):
+                    r = wt.RECT()
+                    if u.GetWindowRect(ctypes.c_void_p(h), ctypes.byref(r)):
+                        area = max(0, r.right - r.left) * max(0, r.bottom - r.top)
+                        if area > best[0]:
+                            best[0], best[1] = area, int(h)
+            except Exception:
+                pass
+            return True
+
+        u.EnumWindows(CB(_cb), 0)
+        return best[1]
+    except Exception as e:
+        dprint(f"  ⚠️ Win32 窗口探测异常（{e}）→ 返回 0（仅影响截图取证）")
+        return 0
+
+
+def jianying_state(confirm=2, interval=1.5):
+    """剪映实例状态：'alive' | 'gone' | 'unknown'。
+
+    唯一权威判据是全机进程表（psutil），窗口探测一概不参与判定：
+      - 还有任何 JianyingPro 进程            → 'alive'
+      - 连续 confirm 次确认全机无任何剪映进程 → 'gone'（真崩溃/被关）
+      - psutil 自身异常                      → 'unknown'（保守，绝不据此杀进程）
+
+    刻意不做的事（都是已验证会误杀的路径）：
+      · 不用窗口枚举结果判崩溃（ctypes 抽风、最小化到托盘都会枚举为空）；
+      · 不用「曾记录的主窗口 pid」判存活（剪映重启后该 pid 过期，会把正常实例
+        判成已退出——2026-12-16 09:23 破庙实况：窗口仍在激活、截图正常）。
+    宁可漏判（由上层停滞/超时兜底），绝不误杀正在正常处理的剪映。
+    """
+    votes = 0
+    for attempt in range(max(confirm, 1)):
+        pids = _jianying_alive_pids()
+        if pids is None:
+            return 'unknown'
+        if pids:
+            return 'alive'
+        votes += 1
+        if votes >= confirm:
+            return 'gone'
+        if attempt < confirm - 1:
+            time.sleep(interval)
+    return 'gone' if votes >= confirm else 'unknown'
+
+
+def save_evidence(tag, win=None):
+    """把当前剪映窗口整屏 + 标题栏 band 存盘，供失败后回溯。
+
+    全程纯 Win32（EnumWindows + GetWindowRect + 屏幕拷贝），不使用 UIA ——
+    失败时刻剪映往往已经卡死，UIA 调用会把取证本身也卡死（2026-12-15 事故）。
+    只读操作，绝不抛异常、绝不改变判定结果。
+    """
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        hwnd = _win32_jianying_hwnd()
+        band_mode = False
+        if hwnd:
+            r = wt.RECT()
+            ctypes.windll.user32.GetWindowRect(ctypes.c_void_p(hwnd), ctypes.byref(r))
+            WL, WT = r.left, r.top
+            WW, WH = r.right - r.left, r.bottom - r.top
+            band_mode = True
+        else:
+            # 取不到窗口句柄（探测抽风或窗口最小化）：退化全屏截取，
+            # 保证失败现场总有证据可查（2026-12-16 事故中截图被跳过，无法回溯）。
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
+            SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN = 78, 79
+            u = ctypes.windll.user32
+            WL = u.GetSystemMetrics(SM_XVIRTUALSCREEN)
+            WT = u.GetSystemMetrics(SM_YVIRTUALSCREEN)
+            WW = u.GetSystemMetrics(SM_CXVIRTUALSCREEN)
+            WH = u.GetSystemMetrics(SM_CYVIRTUALSCREEN)
+            dprint(f"  ⚠️ 未取到剪映窗口句柄（{_jianying_window_diag()}），"
+                   f"退化全屏截取({tag}) {WW}x{WH}")
+        if WW <= 0 or WH <= 0:
+            dprint(f"  ⚠️ 现场截图跳过({tag})：矩形无效 {WW}x{WH}")
+            return None
+        img = np.array(capture_region(WL, WT, WW, WH))
+        base = os.path.join(_evidence_dir(),
+                            time.strftime('%Y%m%d-%H%M%S') + '_' + tag)
+        Image.fromarray(img.astype('uint8')).save(base + '.png')
+        if band_mode:
+            Image.fromarray(img[25:115, WW // 3:, :3].astype('uint8')).save(base + '_band.png')
+            dprint(f"  📸 现场截图已存: {base}.png（band 另存 {base}_band.png）")
+        else:
+            dprint(f"  📸 现场截图已存(全屏): {base}.png")
+        return base + '.png'
+    except Exception as e:
+        dprint(f"  ⚠️ 现场截图未生成({tag}): {e}")
+        return None
 
 
 # ================= UIA 定位 =================
@@ -182,6 +653,29 @@ def click_audio_tab(win, dx=0):
 
 _AUDIO_PANEL_KEYWORDS = ('人声分离', '响度统一', '人声美化', '音频降噪', '声道配置', '变声')
 
+# 「人声分离」行定位缓存（2026-12-17 性能改造）
+# 实测一次 _vocal_row_box（右半屏 OCR）≈10s，而 ensure_vocal_on 里「点击前重扫」
+# 会连做 2 次 → 开开关前白烧 ~20s（日志 10:04:10→10:04:30 就是从这来的）。
+# 面板刚打开/刚滚动完时手上已经有刚测出来的框，短 TTL 内直接复用；
+# 超过 TTL 或点击未生效时仍走原来的两次 OCR 重扫（防坐标过期的兜底不变）。
+_ROW_BOX_CACHE = {'box': None, 'ts': 0.0}
+
+
+def _remember_row_box(box):
+    """记下刚测到的「人声分离」行框（绝对坐标），供短 TTL 复用。"""
+    if box:
+        _ROW_BOX_CACHE['box'] = tuple(int(v) for v in box)
+        _ROW_BOX_CACHE['ts'] = time.time()
+
+
+def _row_box_reuse(ttl=3.0):
+    """取 TTL 内的行框；没有/过期/ttl<=0（显式禁用复用）返回 None。"""
+    b = _ROW_BOX_CACHE.get('box')
+    if not b or ttl <= 0:
+        return None
+    age = time.time() - float(_ROW_BOX_CACHE.get('ts') or 0)
+    return b if age <= ttl else None
+
 
 def _ocr_audio_panel(win):
     """一次 OCR 同时完成两件事：① 校验右侧是「音频」面板（特征词）② 取「人声分离」标签框。
@@ -206,6 +700,7 @@ def _ocr_audio_panel(win):
                 vbox = b
         if hits:
             dprint(f"  [面板校验] 音频面板特征词: {hits[:4]}")
+        _remember_row_box(vbox)   # 本次 OCR 已拿到行框 → 后续短 TTL 内复用
         return bool(hits), vbox
     except Exception as e:
         dprint(f"  [面板校验] 异常: {str(e)[:60]}")
@@ -365,6 +860,8 @@ def _vocal_row_box(win, WW=None, WH=None):
         from ocr_locate import find_text_box
         if WW is None or WH is None:
             r = get_window_rect(win)
+            if not r:
+                return None
             WW, WH = r[2], r[3]
         return find_text_box(win, '人声分离', region=(WW // 2, 0, WW, WH))
     except Exception:
@@ -408,7 +905,64 @@ def _vocal_row_shows_processing(win, box):
     return None
 
 
-def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
+def _jianying_cpu_active(sample_s=None):
+    """剪映是否真在干活（CPU 采样）。用于区分「忙」与「假死」。
+
+    UIA 无响应有两种：① 剪映在跑重活（大草稿全量音频扫描），主线程忙不过来；
+    ② 真假死。判据差异在 CPU：忙 → 有明显占用；假死 → 长时间静默。
+    无法采样时一律返回 True（保守当「忙」，绝不据此杀进程）。
+    """
+    try:
+        import psutil
+        if sample_s is None:
+            sample_s = _HANG_CPU_SAMPLE_S
+        procs = []
+        for p in (_jianying_alive_pids() or ()):
+            try:
+                procs.append(psutil.Process(p))
+            except Exception:
+                continue
+        if not procs:
+            return True
+        for p in procs:
+            p.cpu_percent(None)      # 初始化采样基线
+        time.sleep(sample_s)
+        return any(p.cpu_percent(None) > 0.0 for p in procs)
+    except Exception:
+        return True
+
+
+def _vocal_final_recheck(win, box, s, blue_on):
+    """终局复核：判「未开启」之前再读一次开关真相，返回 (ok, 原因)。
+
+    2026-12-16 破庙实况：点开关后剪映忙到 UIA 无响应约 40s，确认窗口耗尽被判
+    「未见蓝勾」，但 UIA 恢复后一切正常——开关很可能已经开上了。这里做最后取证，
+    避免把「剪映忙」误判成「没点上」而整轮失败。
+    """
+    try:
+        rect = _safe_ui_call(lambda: get_window_rect(win), timeout=_UIA_RECT_TIMEOUT, default=None)
+        if not rect:
+            return False, ''
+        WL, WT, WW, WH = rect
+        img = _safe_ui_call(lambda: np.array(capture_region(WL, WT, WW, WH)),
+                            default=None)
+        if img is not None:
+            nb, cb = _vocal_checkbox_blue(img, WL, WT, WW, WH, box, s)
+            if nb >= blue_on and cb:
+                return True, f'蓝勾 {nb}px @{cb}'
+        st = _safe_ui_call(lambda: player_status_text(win), default='unknown')
+        if st == 'processing':
+            return True, '播放器「处理中」'
+        kw = _safe_ui_call(lambda: _vocal_row_shows_processing(win, box), default=None)
+        if kw:
+            return True, f'该行出现「{kw}」'
+    except Exception as e:
+        dprint(f"  ⚠️ 终局复核异常（{e}）→ 维持原判定")
+    return False, ''
+
+
+def ensure_vocal_on(win, max_retries=1, vocal_box=None, force_retrigger=False,
+                    duration_s=None) -> bool:
     """
     确保人声分离开关为开启状态（**单次点击 + 轮询确认**，不重复点）。
 
@@ -430,13 +984,28 @@ def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
     """
     global VOCAL_CONFIRMED_AT
 
-    from ui_calibration import get_param, update_param
+    from ui_calibration import get_param, update_param, get_tuning
     BLUE_ON = int(get_param('vocal_switch', 'blue_on_min'))
-    CONFIRM_TIMEOUT = float(get_param('vocal_switch', 'confirm_poll_timeout', 20))
+    # 确认窗口：配置值只作下限，按草稿时长自适应（封顶 240s）。
+    # 2026-12-16 破庙（268 集 / 13913s）实况：点开关后剪映做全量音频扫描，
+    # UIA 连续两次各阻塞 10s，墙钟 20s 配额被超时吃光 → 一次成功探测都没有
+    # 就判「未见蓝勾」。大草稿必须给更长窗口；无响应的轮次另不计入（见下方计时）。
+    _cfg_confirm = float(get_tuning('confirm_poll_timeout', 20))
+    try:
+        _dur = float(duration_s or 0)
+    except (TypeError, ValueError):
+        _dur = 0.0
+    CONFIRM_TIMEOUT = max(_cfg_confirm, min(240.0, _dur * 0.05))
+    # 始终连不上 UIA 时的总上限（仅在进程仍存活时才会走到）：窗口×3
+    UNRESPONSIVE_GRACE = CONFIRM_TIMEOUT * _CONFIRM_GRACE_RATIO
     t_start = time.time()
     clicks = 0
 
-    WL, WT, WW, WH = get_window_rect(win)
+    _rect = get_window_rect(win)
+    if not _rect:
+        dprint("  ❌ 取窗口矩形失败（窗口已失效）→ enable 失败")
+        return False
+    WL, WT, WW, WH = _rect
     s = _ui_scale(win)
 
     box = vocal_box or _vocal_row_box(win, WW, WH)
@@ -449,8 +1018,19 @@ def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
         return False
 
     def _fresh_box():
-        """点击前重扫：两次 OCR 取行 y，位移 >10 逻辑px 用新值并记录修正。"""
+        """点击前重扫：两次 OCR 取行 y，位移 >10 逻辑px 用新值并记录修正。
+
+        2026-12-17：短 TTL 内复用刚测到的行框（_ROW_BOX_CACHE），不再白做两次
+        OCR（单次 ≈10s）。过期/没有缓存 → 仍按原口径两次 OCR 重扫。
+        """
         nonlocal box
+        reuse_s = float(get_param('vocal_switch', 'row_box_reuse_s', 3.0))
+        cached = _row_box_reuse(reuse_s)
+        if cached:
+            dprint(f"  📌 复用 {time.time() - _ROW_BOX_CACHE['ts']:.1f}s 前的行定位 "
+                   f"{list(cached)}（跳过重复 OCR）")
+            box = cached
+            return box
         b1 = _vocal_row_box(win) or box
         y1 = (int(b1[1]) + int(b1[3])) // 2
         time.sleep(0.4)
@@ -459,17 +1039,59 @@ def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
         if abs(y2 - y1) > int(round(10 * s)):
             dprint(f"  📍 点击前行 y 重扫修正：{y1} → {y2}（旧坐标作废）")
         box = b2
+        _remember_row_box(b2)
         return b2
 
     box = _fresh_box()
     img = np.array(capture_region(WL, WT, WW, WH))
     n0, c0 = _vocal_checkbox_blue(img, WL, WT, WW, WH, box, s)
     if n0 >= BLUE_ON and c0:
-        dprint(f"  ✅ 点击前已是开启状态（蓝勾 {n0}px @{c0}，点击 0 次）")
-        if VOCAL_CONFIRMED_AT is None:
-            VOCAL_CONFIRMED_AT = time.time()
-        update_param('vocal_switch', 'switch_click_coord', [int(c0[0]), int(c0[1])])
-        return True
+        if force_retrigger:
+            # 重试路径：剪映崩溃重启后会把开关恢复成"已开启 + 等待处理"，但分离任务
+            # 并没有重新提交（僵尸态，产物永不增长）。必须先关掉再打开才能逼它重新提交。
+            # 2026-12-15 破庙事故：重试时 3/536 产物停 300s 不动，就是这个原因。
+            #
+            # 2026-12-17 用户要求（第二次破庙事故后）：只要预览区/标题栏 OCR 到
+            # 「人声分离等待处理 / 处理中」，就直接认为已开启、跳过"先关一次"，
+            # 进入产物等待。理由：僵尸态下开关经常点不灭（连续 3 次蓝勾不减），
+            # 旧逻辑据此直接失败，但此时任务其实已经在跑（产物在涨），属于误杀。
+            if player_status_text(win) == 'processing':
+                dprint("  ℹ️ 重试路径：开关已开且预览区显示「人声分离等待处理/处理中」"
+                       "→ 判定任务已在跑，跳过关闭重置，直接进入产物等待")
+                return True
+            dprint(f"  🔁 重试路径：开关已是开启（蓝勾 {n0}px @{c0}），先关闭强制重置…")
+            # 2026-12-17 破庙事故：只点一次就检查，关闭未生效时 return True 假装成功，
+            # 结果分离任务根本没重提交（534/536 停 300s 才被停滞看门狗判死，白等 5 分钟）。
+            # 改为最多 3 次点击，每次重扫蓝勾坐标；3 次都关不掉就交上层重启剪映自愈。
+            closed = False
+            for attempt in range(1, 4):
+                img_off = np.array(capture_region(WL, WT, WW, WH))
+                n_off, c_off = _vocal_checkbox_blue(img_off, WL, WT, WW, WH, box, s)
+                if n_off < BLUE_ON:
+                    dprint(f"  ✅ 已关闭（第 {attempt} 次检查），下方重新开启以强制提交分离任务")
+                    closed = True
+                    break
+                tx, ty = (int(c_off[0]), int(c_off[1])) if c_off else (int(c0[0]), int(c0[1]))
+                dprint(f"  🔁 关闭未生效（第 {attempt}/3 次，蓝勾 {n_off}px @({tx},{ty})），重新点击…")
+                op_mark('点击', '人声分离开关[关闭重置]')
+                pyautogui.click(tx, ty)
+                time.sleep(1.5)
+            if not closed:
+                # 关不掉不等于没在跑：面板按钮点不灭但任务在推进的情况实测存在
+                # （2026-12-17 破庙：3 次点击蓝勾 257→223→257，任务其实已提交）。
+                if player_status_text(win) == 'processing':
+                    dprint("  ℹ️ 开关点不灭，但预览区显示「人声分离等待处理/处理中」"
+                           "→ 视为任务已在跑，进入产物等待（不再判失败）")
+                    return True
+                dprint("  ❌ 连续 3 次点击均未关闭开关 → 无法强制重提交，"
+                       "交由上层重启剪映自愈（不再假装成功）")
+                return False
+        else:
+            dprint(f"  ✅ 点击前已是开启状态（蓝勾 {n0}px @{c0}，点击 0 次）")
+            if VOCAL_CONFIRMED_AT is None:
+                VOCAL_CONFIRMED_AT = time.time()
+            update_param('vocal_switch', 'switch_click_coord', [int(c0[0]), int(c0[1])])
+            return True
 
     # 单次点击：关态没有蓝簇，用实测几何偏移（标签左缘 −8 逻辑px ≈ 复选框中心）
     dx = int(round(float(get_param('vocal_switch', 'checkbox_offset', [-8, 0])[0]) * s))
@@ -487,14 +1109,60 @@ def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
     except Exception as e:
         dprint(f"  ⚠️ 点击后截图失败: {e}")
 
-    # 轮询确认：蓝勾 / 该行处理中或百分比 / 播放器处理中，任一命中即成功
+    # 轮询确认：蓝勾 / 该行处理中或百分比 / 播放器处理中，任一命中即成功。
+    # 计时口径（2026-12-16 修正）：只有「成功探测到界面」的轮次才推进 effective；
+    # UIA 无响应的轮次不推进——剪映在忙不是「没开启」，不能拿墙钟当失败依据。
     t0 = time.time()
+    effective = 0.0          # 有效确认时长（仅成功探测的轮次累加）
+    probed = False           # 是否至少成功探测过一次
+    unresponsive_since = None
     last_ocr = 0.0
-    while time.time() - t0 < CONFIRM_TIMEOUT:
-        time.sleep(0.5)
-        win, _ = connect_jianying()
-        WL, WT, WW, WH = get_window_rect(win)
-        img = np.array(capture_region(WL, WT, WW, WH))
+    while True:
+        time.sleep(3.0)
+        it0 = time.time()
+        # 先用纯 Win32 探测窗口是否还在：剪映界面层崩掉后 UIA 调用会长时间阻塞，
+        # 之前这里干等了 5 分 36 秒才发现窗口没了（2026-12-15 事故）。
+        if jianying_state() == 'gone':
+            dprint(f"  ❌ 剪映窗口已消失（进程级确认，点击后 {time.time() - t0:.1f}s）→ 中止确认")
+            break
+        got = _safe_ui_call(lambda: connect_jianying(), timeout=_UIA_CONNECT_TIMEOUT, default=None)
+        if not got:
+            now = time.time()
+            if unresponsive_since is None:
+                unresponsive_since = now
+            busy_s = now - unresponsive_since
+            dprint(f"  ⚠️ 连接剪映超时（UIA 无响应 {busy_s:.0f}s）→ 不计入确认窗口，继续等")
+            # 忙 / 假死 区分（2026-12-16 修正）：CPU 占用不能证明活着——死锁时照样打满
+            # 102%。改看「播放器进度区域是否还在刷新」：连续 N 次(3s)完全一致 → 真假死。
+            if busy_s >= _FREEZE_PROBE_AFTER_S and _progress_frozen():
+                # 2026-12-17 实测（破庙 268 集）：冻结 302s 期间 audioAlg 产物只多 1 个
+                # （15:09:55 之后再无增长），CPU 却持续活跃 → 属于真挂死（UI 主线程阻塞），
+                # 不是"建分离任务慢"。所以这里不做 CPU 宽限，维持"冻结即判死"的快速检测；
+                # 之前试过的 300s 宽限只是把失败推迟 5 分钟，没有救活。
+                save_evidence('vocal_frozen_progress')
+                raise JianyingHungError(
+                    f'剪映界面停止刷新 {busy_s:.0f}s，播放器进度连续 '
+                    f'{_FREEZE_SAMPLES} 次无变化（疑似假死）')
+            if not probed and now - t0 >= UNRESPONSIVE_GRACE:
+                dprint(f"  ❌ 连续 {now - t0:.0f}s 无法连接剪映（进程存活，"
+                       f"上限 {UNRESPONSIVE_GRACE:.0f}s）→ uia_unresponsive")
+                save_evidence('vocal_uia_unresponsive')
+                return False
+            continue
+        unresponsive_since = None
+        probed = True
+        win, _page = got
+        _check_hung_and_raise(win)   # 假死则立即抛出，走重开草稿自愈
+        rect = _safe_ui_call(lambda: get_window_rect(win), timeout=_UIA_RECT_TIMEOUT, default=None)
+        if not rect:
+            dprint("  ⚠️ 取窗口矩形超时（UIA 无响应），本轮跳过")
+            continue
+        effective += time.time() - it0   # 本轮成功探测 → 计入有效确认时长
+        WL, WT, WW, WH = rect
+        img = _safe_ui_call(lambda: np.array(capture_region(WL, WT, WW, WH)),
+                            default=None)
+        if img is None:
+            continue   # 截图超时/异常（疑似假死），跳过本轮不阻塞主线程
         nb, cb = _vocal_checkbox_blue(img, WL, WT, WW, WH, box, s)
         if nb >= BLUE_ON and cb:
             dprint(f"  ✅ 已确认开启：蓝勾 {nb}px @{cb}"
@@ -503,23 +1171,25 @@ def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
                 VOCAL_CONFIRMED_AT = time.time()
             update_param('vocal_switch', 'switch_click_coord', [int(tx), int(ty)])
             return True
-        if player_status_text(win) == 'processing':
+        st = _safe_ui_call(lambda: player_status_text(win), default='unknown')
+        if st == 'processing':
             dprint(f"  ✅ 已确认开启：播放器「处理中」"
                    f"（{time.time() - t0:.1f}s，点击 {clicks} 次）")
             if VOCAL_CONFIRMED_AT is None:
                 VOCAL_CONFIRMED_AT = time.time()
             update_param('vocal_switch', 'switch_click_coord', [int(tx), int(ty)])
             return True
-        if time.time() - last_ocr >= 2.0:
+        if time.time() - last_ocr >= 6.0:
             last_ocr = time.time()
-            fresh = _vocal_row_box(win)
+            fresh = _safe_ui_call(lambda: _vocal_row_box(win), default=None)
             if fresh:
                 oy = (int(box[1]) + int(box[3])) // 2
                 ny = (int(fresh[1]) + int(fresh[3])) // 2
                 if abs(ny - oy) > int(round(10 * s)):
                     dprint(f"  📍 确认中行 y 漂移 {oy} → {ny}，按新位置判断")
                     box = fresh
-            kw = _vocal_row_shows_processing(win, box)
+            kw = _safe_ui_call(lambda: _vocal_row_shows_processing(win, box),
+                               default=None)
             if kw:
                 dprint(f"  ✅ 已确认开启：该行出现「{kw}」"
                        f"（{time.time() - t0:.1f}s，点击 {clicks} 次）")
@@ -527,8 +1197,21 @@ def ensure_vocal_on(win, max_retries=1, vocal_box=None) -> bool:
                     VOCAL_CONFIRMED_AT = time.time()
                 update_param('vocal_switch', 'switch_click_coord', [int(tx), int(ty)])
                 return True
-    dprint(f"  ❌ 单次点击后 {int(CONFIRM_TIMEOUT)}s 内未见蓝勾/处理中/百分比 → enable 失败"
+        # 有效确认时长用尽 → 先做终局复核（UIA 恢复后常能读到「其实已开启」）
+        if effective >= CONFIRM_TIMEOUT:
+            ok2, why = _vocal_final_recheck(win, box, s, BLUE_ON)
+            if ok2:
+                dprint(f"  ✅ 终局复核确认已开启：{why}"
+                       f"（{time.time() - t0:.1f}s，点击 {clicks} 次）")
+                if VOCAL_CONFIRMED_AT is None:
+                    VOCAL_CONFIRMED_AT = time.time()
+                update_param('vocal_switch', 'switch_click_coord', [int(tx), int(ty)])
+                return True
+            break
+    dprint(f"  ❌ 单次点击后有效确认 {int(CONFIRM_TIMEOUT)}s 内未见蓝勾/处理中/百分比"
+           f"（含终局复核）→ enable 失败"
            f"（点击 {clicks} 次，总耗时 {time.time() - t_start:.1f}s）")
+    save_evidence('vocal_enable_fail', win)
     return False
 
 
@@ -850,7 +1533,8 @@ def player_status_text(win, debug=False) -> str:
         return 'unknown'
 
 
-def wait_vocal_done(win, timeout=600, appear_timeout=120) -> dict:
+def wait_vocal_done(win, timeout=_VOCAL_DONE_TIMEOUT,
+                    appear_timeout=_VOCAL_APPEAR_TIMEOUT) -> dict:
     """
     等「人声分离等待处理」→「播放器」。
       阶段A：按 End 跳最后一帧触发刷新，轮询等 'processing' 出现（appear_timeout）
@@ -939,7 +1623,7 @@ def wait_vocal_done(win, timeout=600, appear_timeout=120) -> dict:
             'elapsed_s': int(time.time() - t0)}
 
 
-def wait_timeline_ready(win, timeout=90):
+def wait_timeline_ready(win, timeout=_TIMELINE_READY_TIMEOUT):
     """等时间线渲染完成（草稿刚打开时剪映懒加载，轨道行可能几十秒后才可扫到）"""
     t0 = time.time()
     while time.time() - t0 < timeout:
@@ -1057,24 +1741,33 @@ def _vocal_separation_progress():
     return count_ok, n, expected, mb
 
 
+# D: 产物数已齐但总超时到点时，再给的稳定宽限（秒）。避免「到齐瞬间 = 超时」被误判失败
+#    （婆婆来养老实况：170s 到点时刚好 20/20，但还没走完 30s 稳定窗）。
+_VOCAL_REACHED_GRACE = int(_tuning('vocal_reached_grace', 60))
+
+
 def _wait_vocal_done_by_artifacts(timeout_sec: int, label: str = ''):
     """轮询 audioAlg 产物直到分离真正完成（30s 不再增长）或超时。
 
     产物停止增长 = 分离真正结束。run8 教训：13/162 就被放行 → 必须等 30s 稳定。
     expected = 主轨 video segments × 2（人声+背景声各一个产物，精确值）。
 
-    返回 (done: bool, files: int, expected: int)。
+    返回 (done: bool, files: int, expected: int, mb: float)。
     """
     t_wait = time.time()
     prev_n = None
     stable_since = None
     last_n = 0
+    last_mb = 0.0
+    first_reached_at = None   # D: 产物数首次达到 expected 的时刻
+    stall_since = time.time()  # 产物数最后一次增长的时刻（停滞看门狗）
+    last_grow_n = 0
+    revived = False            # 停滞时只允许复活（关→开）一次
     video_segs = _draft_video_segment_count()
     expected = video_segs * 2   # 每段产人声+背景声 2 个文件
-    while time.time() - t_wait < timeout_sec:
-        if expected <= 0:
-            video_segs = _draft_video_segment_count()
-            expected = video_segs * 2
+
+    def _snapshot():
+        nonlocal prev_n, stable_since, last_n, last_mb, first_reached_at
         n, mb = _vocal_alg_artifacts()
         if n != prev_n:
             stable_since = None   # 还在增长，重置稳定计时
@@ -1082,26 +1775,97 @@ def _wait_vocal_done_by_artifacts(timeout_sec: int, label: str = ''):
             stable_since = time.time()
         prev_n = n
         last_n = n
+        last_mb = mb
+        if expected > 0 and n >= expected and first_reached_at is None:
+            first_reached_at = time.time()
         stable_ok = (stable_since is not None) and (time.time() - stable_since >= 30)
+        return n, mb, stable_ok
+
+    # 软上限：到点只要仍在出产物就继续等（"有进展就不杀"），真正判死交给上面的停滞看门狗。
+    # 2026-12-16 破庙 268 集：分离实际需 ~92 分钟，被 4964s 硬上限掐死在 489/536（只差约 8 分钟）。
+    soft_next = timeout_sec
+    hard_cap = max(timeout_sec * 3, timeout_sec + 1800)
+    while True:
+        if expected <= 0:
+            video_segs = _draft_video_segment_count()
+            expected = video_segs * 2
+        n, mb, stable_ok = _snapshot()
+        _check_hung_and_raise()   # 长等待里也必须探测假死（此前完全没检测）
+        # 停滞看门狗：剪映可以"窗口有响应"但分离线程已死（2026-12-15 混沌事故：
+        # 产物 1 分钟后停在 5/524，窗口仍 Responding，白等了 73 分钟才超时）。
+        if n > last_grow_n:
+            last_grow_n = n
+            stall_since = time.time()
+        elif (n < expected) and (time.time() - stall_since >= _STALL_SECS):
+            stalled_s = int(time.time() - stall_since)
+            if not revived:
+                # 先尝试复活：僵尸态（开关开着、提示在处理、产物不动）可以靠
+                # 关→开重新提交任务救回来，不必直接判死重开草稿。
+                revived = True
+                dprint(f"  🔁 产物停滞 {stalled_s}s（{n}/{expected}，{mb:.0f}MB），"
+                       f"尝试关闭再开启以重新提交分离任务…")
+                save_evidence('vocal_stalled')
+                if _safe_ui_call(_revive_vocal_task, timeout=_REVIVE_TASK_TIMEOUT, default=False):
+                    dprint("  ✅ 已重新提交分离任务，重置停滞计时继续等待")
+                    stall_since = time.time()
+                    last_grow_n = n
+                    continue
+                dprint("  ⚠️ 复活未成功，按停滞处理")
+            dprint(f"  ⚠️ 分离产物停滞 {stalled_s}s 无增长"
+                   f"（{n}/{expected} 个，{mb:.0f}MB），判定分离线程已死")
+            save_evidence('vocal_stalled')
+            raise JianyingHungError(
+                f"人声分离产物停滞（{n}/{expected}，{stalled_s}s 无增长）")
         if stable_ok and expected > 0 and n >= expected:
             dprint(f"  ✅ 分离产物完整且稳定 30s：{n} 个文件，"
                    f"{mb:.0f}MB（expected={expected} = {video_segs}段 × 2）")
-            return True, n, expected
+            return True, n, expected, mb
         elapsed = int(time.time() - t_wait)
+        if elapsed >= hard_cap:
+            dprint(f"  ⛔ 达到绝对上限（{hard_cap}s，{n}/{expected} 个，{mb:.0f}MB），放弃等待")
+            break
+        if elapsed >= soft_next:
+            if (time.time() - stall_since) < _STALL_SECS:
+                soft_next = elapsed + max(timeout_sec // 2, 600)
+                dprint(f"  ⏳ 超过软上限（{elapsed}s）但产物仍在增长（{n}/{expected} 个），"
+                       f"延长至 {soft_next}s 继续等待（有进展就不杀）")
+            else:
+                break   # 无进展的情况由上面的停滞看门狗负责判负
         if elapsed % 30 < 6:
             dprint(f"  ...等待分离产物（{elapsed}s）: {n}/{expected} 个, {mb:.0f}MB"
                    f"{'（增长中）' if stable_since is None else '（稳定中待30s）'}")
         time.sleep(10)
-    _, mb = _vocal_alg_artifacts()
-    dprint(f"  ⏰ 等待分离产物超时（{timeout_sec}s）: {last_n}/{expected} 个, {mb:.0f}MB")
-    return False, last_n, expected
+
+    # D: 主循环超时。若产物数其实已齐，只是没走完稳定窗 → 追加宽限，不立即判失败。
+    if expected > 0 and last_n >= expected and first_reached_at is not None:
+        dprint(f"  ⏳ 产物已齐（{last_n}/{expected}，{last_mb:.0f}MB）但未稳定，"
+               f"追加 {_VOCAL_REACHED_GRACE}s 稳定宽限…")
+        t_grace = time.time()
+        while time.time() - t_grace < _VOCAL_REACHED_GRACE:
+            if expected <= 0:
+                video_segs = _draft_video_segment_count()
+                expected = video_segs * 2
+            n, mb, stable_ok = _snapshot()
+            _check_hung_and_raise()
+            if stable_ok and expected > 0 and n >= expected:
+                dprint(f"  ✅ 宽限期内稳定：{n} 个文件，{mb:.0f}MB"
+                       f"（expected={expected}）")
+                return True, n, expected, mb
+            time.sleep(10)
+        last_n, last_mb = _vocal_alg_artifacts()
+
+    dprint(f"  ⏰ 等待分离产物超时（{timeout_sec}s）: {last_n}/{expected} 个, {last_mb:.0f}MB")
+    return False, last_n, expected, last_mb
 
 
 def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
-                       vocal_mode: str = 'none') -> dict:
+                       vocal_mode: str = 'none',
+                       force_retrigger: bool = False,
+                       draft_duration_s: float = None) -> dict:
     from ui_calibration import get_param
     op_stage('2 UI初始化')
     t0 = time.time()
+    _reset_hung_guard()   # 重试时清掉上一轮的假死计数
     os.makedirs(os.path.abspath(workdir), exist_ok=True)
 
     dprint("=" * 60)
@@ -1129,29 +1893,46 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
                 'error': 'timeline not rendered'}
     win = ensure_fullscreen(win)  # 渲染后窗口矩形可能变化，重回全屏基准态
 
-    # 命中即自检：进入编辑页、动任何 UI 之前，实测布局 vs calibration final_layout
-    check_layout(workdir, win=win, page=page)
+    # 命中即自检：进入编辑页、动任何 UI 之前，实测布局 vs calibration final_layout。
+    # 首次不通过 → 交回上层「重新进入编辑页」重试一次（面板停靠/布局状态常因此复位）；
+    # 重试仍不通过 → 照旧抛出（不可重试），避免按错坐标误点。
+    try:
+        check_layout(workdir, win=win, page=page)
+    except Exception as _le:
+        if force_retrigger:
+            raise
+        _reason = getattr(_le, 'reason', '') or ''
+        if _reason == 'left_text_panel':
+            dprint("  🔄 布局自检：左侧「文本」面板展开（非基准态）→ 需关闭编辑页重新点草稿进入")
+        else:
+            dprint(f"  🔄 布局自检未通过 → 重新进入编辑页后重试：{str(_le)[:160]}")
+        return {'ok': False, 'duration_s': round(time.time() - t0, 1),
+                'reopen_draft': True, 'error': str(_le),
+                'error_class': 'calib_layout_mismatch', 'layout_reason': _reason}
 
     # Step 1: 预设轨整理（主轨双重校验 → 非主轨 锁定+隐藏 → 主轨保可见）
     dprint("\n[1/5] 预设轨 锁定+隐藏（双重校验主轨）")
     hide_preset_tracks(win)
     time.sleep(0.5)
 
-    # Step 2: Home 回首帧 → Ctrl+A 全选（Home+Ctrl+A 始终可靠，无需显式点主轨片段）
-    dprint("\n[2/5] Home 回首帧 + Ctrl+A 全选")
-    op_mark('按键', 'Home（回首帧）')
-    send_keys(win, '{Home}')   # 标准前置：回 00:00 首帧
-    time.sleep(0.5)
-    # 注意：必须用 pyautogui 真实按键——SendKeys('^a') 会被剪映 QML 时间线忽略
-    # （实测 SendKeys 只选中1个片段，pyautogui 才全选）
-    op_mark('组合键', 'Ctrl+A（全选）')
-    pyautogui.hotkey('ctrl', 'a')
-    time.sleep(1.5)  # 等面板渲染（懒加载）
+    # Step 2: Home 回首帧 → Ctrl+A 全选
+    # 2026-12-17：统一走 select_main_track —— 与 [4] 识别翻译、[5] 分离音频同一个入口
+    # （内部含 时间码归零校验 + 主轨白描边/颜色取证）。此前这里是裸 pyautogui.hotkey
+    # 且不做取证，Ctrl+A 漏选要等分离跑完才被产物数判据发现（破庙 268 集约 1 小时）。
+    dprint("\n[2/5] Home 回首帧 + Ctrl+A 全选（select_main_track 统一入口）")
+    try:
+        _expect = _draft_video_segment_count() or None
+    except Exception:
+        _expect = None
+    if not select_main_track(win=win, expect_segments=_expect):
+        raise RuntimeError(
+            "选中主轨失败：Home 后时间码未归零或主轨未全部选中（select_main_track）")
 
     # Step 3+4: 切"音频"Tab（点击-验证闭环：OCR校验面板含"人声分离"才算切对）
     # （阶段边界：UI初始化=连接/全屏/等渲染/轨道整理/主轨选中；从这里起=人声分离）
     op_stage('3 人声分离')
     dprint("\n[3/5] 切换到音频Tab + 开启人声分离")
+    _wait_draft_warm()   # 草稿冷加载时立刻点开关会把剪映界面层压垮（见函数注释）
     enabled = False
     for k, dx in enumerate([int(round(v * _ui_scale(win)))
                             for v in (0, -70, 70, -140)]):
@@ -1166,12 +1947,39 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
         win, _ = connect_jianying()
         ok_panel, vbox = _ocr_audio_panel(win)
         if ok_panel:
-            enabled = ensure_vocal_on(win, vocal_box=vbox)
+            enabled = ensure_vocal_on(win, vocal_box=vbox,
+                                      force_retrigger=force_retrigger,
+                                      duration_s=draft_duration_s)
             break
     if not enabled:
+        # 先分清"点击没生效"和"剪映崩溃重启了"：窗口消失时 connect_jianying
+        # 会自动拉起新实例并停在首页，此时再点开关必然失败，错误原因不能写成
+        # 「找不到 MainTimeLineRoot」这类连带异常（2026-12-15 破庙事故）。
+        page = None
+        if jianying_state() == 'gone':
+            err = '剪映窗口消失（进程已退出），人声分离开启失败'
+            dprint(f"  ❌ 剪映崩溃导致人声分离失败：{err}")
+            save_evidence('vocal_crash', None)
+            return {'ok': False, 'duration_s': round(time.time() - t0, 1),
+                    'error': err, 'error_class': 'jianying_crash',
+                    'reopen_draft': True}
+        got = _safe_ui_call(lambda: connect_jianying(), timeout=_UIA_PROBE_TIMEOUT, default=None)
+        if got:
+            page = got[1]
+        if page and page != 'edit':
+            err = f'剪映崩溃/重启（page={page}），人声分离开启失败'
+            dprint(f"  ❌ 剪映崩溃导致人声分离失败：{err}")
+            save_evidence('vocal_crash', None)
+            return {'ok': False, 'duration_s': round(time.time() - t0, 1),
+                    'error': err, 'error_class': 'jianying_crash',
+                    'reopen_draft': True}
         dprint("  ❌ 人声分离开启失败")
-        win, _ = connect_jianying()
-        unhide_all_tracks(win)
+        try:
+            got2 = _safe_ui_call(lambda: connect_jianying(), timeout=15, default=None)
+            if got2:
+                unhide_all_tracks(got2[0])   # 仅编辑页收尾；失败也不覆盖真因
+        except Exception as _e:
+            dprint(f"  ⚠️ 现场收尾跳过: {_e}")
         return {'ok': False, 'duration_s': round(time.time() - t0, 1),
                 'error': 'failed to enable vocal separation'}
 
@@ -1201,7 +2009,7 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
 
     success = False
     APPEAR_TIMEOUT = int(get_param('vocal_switch', 'appear_timeout', 90))
-    POLL_INTERVAL = float(get_param('vocal_switch', 'processing_poll_interval', 5.0))
+    POLL_INTERVAL = float(get_param('vocal_switch', 'processing_poll_interval', 15.0))
 
     # ---- 阶段A：可选等"处理中"出现（OCR 扫预览区标题栏，没出现=云缓存秒回）----
     # 用 player_status_text（OCR）而非 player_processing_text（UIA）：
@@ -1213,22 +2021,28 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
     while time.time() - t_appear < APPEAR_TIMEOUT:
         try:
             win, _ = connect_jianying()
+            _check_hung_and_raise(win)   # 假死则立即抛出，走重开草稿自愈
             op_mark('按键', 'End（跳最后一帧查处理提示）')
             send_keys(win, '{End}')
             time.sleep(1.0)
-            st = player_status_text(win, debug=True)
+            st = _safe_ui_call(lambda: player_status_text(win, debug=True),
+                               default='unknown')
             if st == 'processing':
                 processing_seen = True
                 dprint(f"  处理已开始（OCR 标题栏命中 processing）")
                 try:
                     WL, WT, WW, WH = get_window_rect(win)
-                    shot = np.array(capture_region(WL, WT, WW, WH))
-                    shot_path = os.path.join(workdir, '_vocal_processing_capture.png')
-                    Image.fromarray(shot.astype('uint8')).save(shot_path)
-                    dprint(f"  已截图: {shot_path}")
+                    shot = _safe_ui_call(lambda: np.array(capture_region(WL, WT, WW, WH)),
+                                         default=None)
+                    if shot is not None:
+                        shot_path = os.path.join(workdir, '_vocal_processing_capture.png')
+                        Image.fromarray(shot.astype('uint8')).save(shot_path)
+                        dprint(f"  已截图: {shot_path}")
                 except Exception:
                     pass
                 break
+        except JianyingHungError:
+            raise
         except Exception as e:
             dprint(f"  轮询异常: {e}")
         time.sleep(POLL_INTERVAL)
@@ -1236,25 +2050,45 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
         dprint(f"  {APPEAR_TIMEOUT}s 内未见处理提示（可能云缓存秒回），UI 侧天然通过")
 
     # ---- AND 判据：产物稳定 30s 且 UI 提示消失（若出现过）----
+    vocal_error = None   # 附加：失败时携带具体原因（判据/产物数/大小），供上层展示
     dprint("  AND 判据：开始等待…")
-    done_artifact, n_files, exp = _wait_vocal_done_by_artifacts(timeout_sec, 'AND')
+    done_artifact, n_files, exp, mb = _wait_vocal_done_by_artifacts(timeout_sec, 'AND')
 
     if not done_artifact:
-        dprint(f"  ❌ AND 判据未通过：产物超时（最后 {n_files}/{exp} 个文件）")
+        dprint(f"  ❌ AND 判据未通过：产物超时（最后 {n_files}/{exp} 个文件，{mb:.0f}MB）")
         success = False
+        vocal_error = (f"人声分离产物超时：最后 {n_files}/{exp} 个文件，{mb:.0f}MB"
+                       "（未满足 30s 稳定判据）")
     elif processing_seen:
         # 曾看到处理提示 → UI 侧必须等它消失（OCR 扫标题栏）
         dprint("  产物稳定，确认 UI 处理提示消失（OCR 扫标题栏）…")
         ui_timeout = min(timeout_sec, 180)
         ui_ok = False
         t_ui = time.time()
+        dumped = False   # 首次 unknown 落盘证据（下次失败可直接看当时界面）
         while time.time() - t_ui < ui_timeout:
             try:
-                win, _ = connect_jianying()
+                # 纯 Win32 先探窗口：界面层崩掉后 UIA 会长时间阻塞，不能靠它发现。
+                if jianying_state() == 'gone':
+                    dprint(f"  ❌ 剪映窗口已消失（进程级确认，AND 窗 {time.time() - t_ui:.0f}s）")
+                    save_evidence('vocal_window_gone')
+                    raise JianyingHungError("剪映窗口消失（AND 确认窗）")
+                got = _safe_ui_call(lambda: connect_jianying(), timeout=10, default=None)
+                if not got:
+                    dprint("  ⚠️ 连接剪映超时（UIA 无响应），本轮跳过")
+                    continue
+                win, _page = got
+                _check_hung_and_raise(win)   # 假死则立即抛出，走重开草稿自愈
                 op_mark('按键', 'End（确认处理提示消失）')
                 send_keys(win, '{End}')
                 time.sleep(1.0)
-                st = player_status_text(win)
+                # debug=True：把这轮 OCR 原文打进日志。此前该处不打日志，失败后
+                # 只知道 status=unknown、不知道实际读到什么，无法定位（2026-12-15）。
+                st = _safe_ui_call(lambda: player_status_text(win, debug=True),
+                                   default='unknown')
+                if st == 'unknown' and not dumped:
+                    dumped = True
+                    save_evidence('vocal_status_unknown', win)
                 if st == 'idle':
                     ui_ok = True
                     dprint("  ✅ UI 处理提示已消失（标题栏恢复「播放器」）")
@@ -1262,6 +2096,8 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
                 elapsed = int(time.time() - t_ui)
                 if elapsed % 15 < 6:
                     dprint(f"  ...UI 提示仍在（{elapsed}s）: status={st}")
+            except JianyingHungError:
+                raise
             except Exception as e:
                 dprint(f"  UI 轮询异常: {e}")
             time.sleep(POLL_INTERVAL)
@@ -1270,6 +2106,7 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
             success = True
         else:
             dprint("  ❌ AND 判据未通过：产物稳定但 UI 处理提示超时未消失")
+            save_evidence('vocal_and_fail')
             success = False
     else:
         # 从没看到处理提示 → UI 侧天然通过
@@ -1304,4 +2141,4 @@ def run_vocal_separate(workdir: str = ".", timeout_sec: int = 300,
     dprint(f"\n[3] 人声分离（{mode_txt}）{'✅完成' if success else '❌失败'}  耗时 {elapsed:.1f}s")
     return {'ok': success, 'duration_s': round(elapsed, 1),
             'vocal_mode': vocal_mode,
-            'error': None if success else '分离未完成或终态校验不符（详见日志）'}
+            'error': None if success else (vocal_error or '分离未完成或终态校验不符（详见日志）')}

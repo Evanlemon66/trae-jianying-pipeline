@@ -27,6 +27,7 @@ from pipeline import (  # noqa: E402
     _STAGING_ROOT,
     _preset_parts,
     _write_pipeline_backup,
+    apply_draft_cover,
     canvas_orientation,
     find_draft_by_name,
     find_preset_by_name,
@@ -43,7 +44,6 @@ from pipeline import (  # noqa: E402
 )
 
 import job_manifest as jm  # noqa: E402  # 版本封面解析（与 ingest/契约共用一套组目录规则）
-from jy_cover import set_cover_composition, set_draft_cover  # noqa: E402
 
 LEGACY_PRESET_MATERIAL_PREFIX = "我的预设"
 
@@ -396,6 +396,49 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
 
     content_path = os.path.join(stage_dir, "draft_content.json")
 
+    # ── 版本封面（统一在合并预设前写，与串流/UI 同口径：剥离后、合并前）──
+    # 克隆不会自动带封面（draft_cover 是目录级文件，A/B 会共用同一张），
+    # 必须按该组自己的竖版封面重写 composition + draft_cover.jpg。
+    # B/C 组缺组封面时绝不沿用源草稿（=A 版）的封面：先用源草稿主轨视频抽帧兜底
+    # （台账记 cover.source=frame，不冒充生成图）；连可抽帧的视频都没有就硬失败。
+    _profile = _profile_key(preset_profile)
+    cover_src = cover_image or (jm.resolve_profile_cover(job_dir, preset_profile)
+                                if job_dir else None)
+    cover_source = (("explicit" if cover_image else
+                     ("group" if _is_version_profile(preset_profile) else "base"))
+                    if cover_src else None)
+    cover_frame_video = None
+    cover_written = False
+    if not cover_src and _is_version_profile(preset_profile):
+        if cover_fallback == "source":
+            cover_source = "source_draft"
+            print(f"  ℹ️ 预设组 {_profile} 缺竖版封面：复用源草稿封面"
+                  "（cover.source=source_draft）")
+        else:
+            cover_frame_video = _first_local_video(draft)
+            if not cover_frame_video:
+                raise RuntimeError(_missing_group_cover_message(
+                    job_dir, _profile, None))
+            _cover_res = apply_draft_cover(
+                draft, stage_dir, extract_from_video=cover_frame_video)
+            if not _cover_res["ok"]:
+                raise RuntimeError(_missing_group_cover_message(
+                    job_dir, _profile, cover_frame_video,
+                    reason=f"从 {os.path.basename(cover_frame_video)} 抽帧失败"))
+            cover_src = os.path.join(stage_dir, "draft_cover.jpg")  # 抽帧已直接落盘
+            cover_source = "frame"
+            cover_written = True
+            print(f"  ⚠️ 预设组 {_profile} 缺竖版封面：已从 "
+                  f"{os.path.basename(cover_frame_video)} 抽帧兜底（cover.source=frame）")
+    elif not cover_src:
+        print("  ⚠️ 未指定扩展版本组（A/基础版）：沿用源草稿封面")
+    if cover_src and not cover_written:
+        _cover_res = apply_draft_cover(draft, stage_dir, cover_image=cover_src)
+        if _cover_res["ok"]:
+            print(f"  🖼️ 版本封面: {os.path.basename(cover_src)} → composition + draft_cover.jpg")
+        else:
+            print("  ⚠️ 版本封面写入失败（composition / draft_cover 缺失）")
+
     new_manifest = {
         "profile": preset_profile,
         "presets": [],
@@ -427,47 +470,6 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     if presets and not new_manifest["tracks"]:
         print("  ⚠️ 新预设合并后没有任何轨道，请检查预设内容是否为组合预设")
 
-    # 版本封面：克隆不会自动带封面（draft_cover 是目录级文件，A/B 会共用同一张），
-    # 必须按该组自己的竖版封面重写 composition + draft_cover.jpg。
-    # B/C 组缺组封面时绝不沿用源草稿（=A 版）的封面：先用源草稿主轨视频抽帧兜底
-    # （台账记 cover.source=frame，不冒充生成图）；连可抽帧的视频都没有就硬失败。
-    _profile = _profile_key(preset_profile)
-    cover_src = cover_image or (jm.resolve_profile_cover(job_dir, preset_profile)
-                                if job_dir else None)
-    cover_source = (("explicit" if cover_image else
-                     ("group" if _is_version_profile(preset_profile) else "base"))
-                    if cover_src else None)
-    cover_frame_video = None
-    cover_written = False
-    if not cover_src and _is_version_profile(preset_profile):
-        if cover_fallback == "source":
-            # 开关打开：组封面缺失时直接沿用源草稿封面（stage 是完整拷贝，无需重写）
-            cover_source = "source_draft"
-            cover_written = False
-            print(f"  ℹ️ 预设组 {_profile} 缺竖版封面：复用源草稿封面"
-                  "（cover.source=source_draft）")
-        else:
-            cover_frame_video = _first_local_video(draft)
-            frame_ok = False
-            if cover_frame_video:
-                try:
-                    frame_ok = set_draft_cover(stage_dir,
-                                               extract_from_video=cover_frame_video)
-                except Exception as e:  # ffmpeg 失败/无 ffmpeg 都落到下面的硬失败
-                    print(f"  ⚠️ 抽帧兜底失败: {e}")
-            if not frame_ok:
-                raise RuntimeError(_missing_group_cover_message(
-                    job_dir, _profile, cover_frame_video))
-            cover_src = os.path.join(stage_dir, "draft_cover.jpg")  # 抽帧已直接落盘
-            cover_source = "frame"
-            cover_written = True
-            print(f"  ⚠️ 预设组 {_profile} 缺竖版封面：已从 "
-                  f"{os.path.basename(cover_frame_video)} 抽帧兜底（cover.source=frame）")
-    elif not cover_src:
-        print("  ⚠️ 未指定扩展版本组（A/基础版）：沿用源草稿封面")
-    if cover_src:
-        set_cover_composition(draft, stage_dir, cover_src)
-
     now_us = int(time.time() * 1_000_000)
     draft["id"] = gen_uuid()
     draft["name"] = target_name
@@ -483,9 +485,6 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
         "extracted_from": cover_frame_video,
     }
     write_preset_manifest(stage_dir, new_manifest)
-    if cover_src and not cover_written:
-        set_draft_cover(stage_dir, cover_image=cover_src)
-        print(f"  🖼️ 版本封面: {os.path.basename(cover_src)} → draft_cover.jpg")
 
     target, final_content = publish_staged_draft(
         stage_dir, target_name, draft.get("duration", 0))
