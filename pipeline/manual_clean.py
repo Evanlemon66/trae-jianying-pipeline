@@ -351,8 +351,12 @@ def build_plan(index, group, manifests, *, include_drafts=False, profile=None,
 
     drafts_root = _drafts_root()
     owners = _referenced_owners(drafts_root)
-    allow_drafts = bool(include_drafts and not profile
-                        and (not intermediates_only or archive_clean))
+    # intermediates_only 只压制「成品」删除（见下方 export_bundle 块的
+    # `if not intermediates_only`），不应连带压制草稿：前端「连草稿清理」
+    # = intermediates_only + include_drafts，意图是保留成品、删除草稿 + 中间产物。
+    # archive_clean 走独立全量路径（include_drafts=True、intermediates_only=False），
+    # 不受此影响。
+    allow_drafts = bool(include_drafts and not profile)
 
     # 预跑成品校验：product_ok = 导出是否成功（mp4 非空 + progress.done），不看封面。
     # 归档未通过保护只保留「本地仍有完整成品」的版本（多是归档目标冲突等异常），

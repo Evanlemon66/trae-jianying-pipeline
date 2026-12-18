@@ -43,12 +43,16 @@ KNOWN_TOP_KEYS = {
     "_说明", "export_dir", "deps_root", "jianying_dir",
     "projects_root", "jy_presets_root", "jianying_log_dir", "series_root",
     "archive_root", "watch", "admission", "presets", "default_preset_profile",
-    "translate",
+    "translate", "ui_tuning",
 }
 # 路径类顶层键（绝对路径校验 + 可选目录检查）
 PATH_KEYS = ("export_dir", "deps_root", "jianying_dir",
              "projects_root", "jy_presets_root", "jianying_log_dir",
              "series_root", "archive_root")
+
+# 预设条目可写的四角锚点（与 pipeline._PRESET_CORNER_COORDS 的四角一致）；
+# 留空表示不写 anchor，合并时按元素原坐标逐元素自动探测。
+PRESET_ANCHORS = ("top-left", "top-right", "bottom-left", "bottom-right")
 
 # 依赖版本的唯一真源是 requirements.txt 的 `==` 定版：必须严格一致，
 # 高了低了都算不通过（不允许「已装更高就放行」这种放水判定）。
@@ -1236,6 +1240,21 @@ def validate_presets(cfg):
                         errors.append(f"{g}[{i}].alpha 必须在 0~1")
                 except (TypeError, ValueError):
                     errors.append(f"{g}[{i}].alpha 必须是数字")
+            anchor = entry.get("anchor")
+            if anchor not in (None, ""):
+                norm = str(anchor).strip().lower().replace("_", "-")
+                if norm not in PRESET_ANCHORS:
+                    errors.append(f"{g}[{i}].anchor 只能是 "
+                                  f"{list(PRESET_ANCHORS)} 或留空（自动探测）")
+            # 参考画布必须成对为正数：pipeline 侧缺一侧会直接 ValueError
+            rw, rh = entry.get("reference_width"), entry.get("reference_height")
+            if rw is not None or rh is not None:
+                try:
+                    if float(rw) <= 0 or float(rh) <= 0:
+                        raise ValueError
+                except (TypeError, ValueError):
+                    errors.append(f"{g}[{i}] 的 reference_width/reference_height "
+                                  "必须同时填写为正数")
 
     default = str(cfg.get("default_preset_profile") or "").strip()
     if default:
@@ -1559,6 +1578,58 @@ def detect_presets(root=""):
     except OSError as exc:
         raise ValueError(f"读取预设库失败 {target}: {exc}")
     return {"root": target, "exists": True, "names": names}
+
+
+def _canvas_from_preset_json(data):
+    """取预设制作时的画布：优先顶层 canvas_config，其次内层组合草稿。
+
+    口径与 pipeline._preset_canvas_size 一致：组合预设顶层常是 0×0，
+    真实画布在 materials.drafts[].draft.canvas_config。
+    """
+    def _size(draft):
+        canvas = (draft or {}).get("canvas_config") or {}
+        try:
+            w, h = float(canvas.get("width")), float(canvas.get("height"))
+        except (TypeError, ValueError):
+            return None
+        return (int(w), int(h)) if w > 0 and h > 0 else None
+
+    size = _size(data)
+    if size:
+        return size
+    for inner in ((data or {}).get("materials") or {}).get("drafts") or []:
+        size = _size(inner.get("draft") or {})
+        if size:
+            return size
+    return None
+
+
+def detect_preset_canvases(root=""):
+    """探测每个组合预设真实画布，供 Console 在参考宽/高留空时显示。
+
+    只读，不写 presets.json：合并时 pipeline 自己也按同一口径读取，
+    这里只是把「留空会用多少」提前展示给用户。
+    """
+    found = detect_presets(root)
+    sizes = {}
+    if not found.get("exists"):
+        return {"root": found.get("root", ""), "exists": False, "sizes": sizes}
+    base = found["root"]
+    for name in found.get("names") or []:
+        pdir = os.path.join(base, name)
+        size = None
+        for rel in (("preset_draft", "draft_content.json"), ("draft_content.json",)):
+            path = os.path.join(pdir, *rel)
+            if not os.path.isfile(path):
+                continue
+            data, err = _read_json(path)
+            if not err and isinstance(data, dict):
+                size = _canvas_from_preset_json(data)
+            if size:
+                break
+        sizes[name] = ({"width": size[0], "height": size[1]} if size else None)
+    return {"root": base, "exists": True, "sizes": sizes}
+
 
 
 # ── 保存前回填：留空自动探测 + 示例默认值 ────────────────────────────

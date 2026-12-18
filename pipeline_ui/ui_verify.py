@@ -352,12 +352,71 @@ def _draft_display_types(workdir):
         if not name:
             return None, None
         p = os.path.join(DRAFT_ROOT, name, 'draft_content.json')
-        with open(p, encoding='utf-8-sig') as f:
-            d = json.load(f)
+        # 草稿刚被剪映打开时会重写 draft_content.json，此刻读到的可能是半截文件
+        # （JSONDecodeError）。重试几次避让写入窗口，避免误回落到旧 calibration 行签名。
+        last = None
+        for _i in range(4):
+            try:
+                with open(p, encoding='utf-8-sig') as f:
+                    d = json.load(f)
+                break
+            except Exception as _e:
+                last = _e
+                time.sleep(0.4)
+        else:
+            raise last
         types = [t.get('type') for t in (d.get('tracks') or []) if t.get('type')]
         return (list(reversed(types)) or None), name
     except Exception:
         return None, None
+
+
+def _left_text_panel_state(win):
+    """左侧「文本」面板是否停靠展开（= 非基准布局态）。
+
+    为什么要单查这一项：面板停靠展开会把整条时间线右推（实测 541px），
+    行位置/y 全部照旧、x 锚点归一化后也一致，所以逐行对账查不出来；
+    但时间线可视宽度少 541px、右侧面板锚点全靠 UIA 兜，属于"看着能用、
+    实则非基准态"。用户要求：发现左侧文本面板 → 关掉编辑页重新点草稿进入。
+
+    判据：origin（时间线左缘相对窗口，含内缩）vs calibration initial_layout.track_rect[0]。
+      基准是"左侧面板收起"态（实测 13px）；停靠展开时 origin=541（实测）。
+      偏差 > 20px → 判非基准态。
+
+    不用 OCR 字样做放行条件的原因（2026-12-17 实测）：面板停靠后"当前 Tab"可能是
+    文本、也可能是媒体/音频（剪映记的是停靠宽度，Tab 会被后续流程切走），
+    拿「新建文本」当必要条件会漏判（实测文本面板字样没 OCR 到时，占位 528px 依然在）。
+    OCR 只用来在日志里说明当前是哪个面板，识别不到不影响判定。
+
+    返回 (docked: bool, note: str)
+    """
+    try:
+        import ui_track_ops as _tops
+        origin = int(round(float(getattr(_tops, '_HDR_ORIGIN', 0) or 0)))
+        base = get_param('initial_layout', 'track_rect', None)
+        base_left = int(base[0]) if isinstance(base, (list, tuple)) and base else 13
+    except Exception:
+        return False, 'origin 不可得（跳过）'
+    if abs(origin - base_left) <= 20:
+        return False, f'origin={origin}（与基准 {base_left} 一致，左侧无面板占位）'
+    note = f'origin={origin} vs 基准 {base_left}（左侧面板占位 {origin - base_left}px）'
+    try:
+        from ocr_locate import _ocr_window
+        _WL, _WT, WW, WH = get_window_rect(win)
+        x1 = min(int(WW), origin + 12)
+        y1 = min(int(WH), 900)
+        kind = '未识别'
+        for text, _c, _s, _b in _ocr_window(win, region=(0, 0, x1, y1)):
+            t = (text or '').replace(' ', '').replace('\u3000', '')
+            if '新建文本' in t or '无文本内容' in t:
+                kind = '文本面板'
+                break
+            if '素材库' in t or '我的预设' in t or '导入' in t:
+                kind = '媒体面板'
+        note += f'；当前停靠面板={kind}'
+    except Exception as e:
+        note += f'；面板类型 OCR 不可用（{str(e)[:40]}）'
+    return True, note
 
 
 def check_layout(workdir: str = '.', win=None, page=None) -> dict:
@@ -368,6 +427,7 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
     行几何（组成一致时用于 Y 对账，先估全局纵向偏移再比残差）。
     actual type=unknown：允许（隐藏行/分离 audio 本不可验），WARN 点名不阻断。
     x 锚点（eye_x/lock_x/icon_l_offset/icon_r_offset）|dx|<=3。
+    左侧「文本」面板停靠展开 → 直接判不符（非基准态，见 _left_text_panel_state）。
     不符 → 抛 CalibLayoutMismatchError(CALIB_LAYOUT_MISMATCH)，消息带逐行差异。
     判不出 edit 页 / 扫不到行 / 既无草稿轨道也无 initial_layout → WARN 跳过。
     """
@@ -398,20 +458,41 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
     if not row_reports:
         return _layout_skip(workdir, 'no_rows_scanned（时间线未渲染或扫描失败）', page, t0)
 
-    # --- x 锚点校验（期望 = initial_layout 缓存的 eye/icon offset 绝对 px） ---
+    # --- x 锚点校验（期望 = initial_layout 缓存的 eye/icon offset，按「时间线左缘」归一化） ---
+    # 实测值含 _HDR_ORIGIN（= TR_L - WL - 内缩）：左侧面板停靠方式一变，整列就整体右移
+    # （实测 542px），而校准里存的是 origin=0 时的偏移。故比较前统一扣掉本次 origin，
+    # 否则任何面板/窗口宽度变化都会误报「锚点漂移」。
     recon, diffs, fails, warns, notes = [], [], [], [], []
+
+    # 左侧「文本」面板停靠展开 = 非基准布局态 → 直接判不符（交给上层关编辑页重进）
+    panel_bad, panel_note = _left_text_panel_state(win)
+    print(f"[布局自检] 左侧文本面板: {'❌ 已展开' if panel_bad else '— 未展开'}（{panel_note}）",
+          flush=True)
+    if panel_bad:
+        fails.append(f"左侧文本面板已展开（非基准态）：{panel_note}")
+        diffs.append({'kind': 'left_text_panel_open', 'detail': panel_note})
+
     live_x = _x_anchor_live(WL, WW, eye_x)
+    try:
+        origin_x = int(round(float(getattr(_tops, '_HDR_ORIGIN', 0) or 0)))
+    except Exception:
+        origin_x = 0
+    live_x['origin'] = origin_x
     exp_x = {}
     for k in ('eye_x', 'lock_x', 'icon_l_offset', 'icon_r_offset'):
         v = get_param('initial_layout', k, None)
         exp_x[k] = v
         if v is None or live_x.get(k) is None:
             continue
-        dx = int(live_x[k]) - int(v)
+        live_rel = int(live_x[k]) - origin_x
+        dx = live_rel - int(v)
         if abs(dx) > X_PASS:
-            fails.append(f"x 锚点漂移 {k}: 期望 {v} 实测 {live_x[k]} (dx={dx})")
+            fails.append(f"x 锚点漂移 {k}: 期望 {v} 实测 {live_rel}"
+                         f"（原始 {live_x[k]}，origin={origin_x}）(dx={dx})")
             diffs.append({'kind': 'x_anchor_drift', 'field': k,
-                          'expected': int(v), 'actual': int(live_x[k]), 'dx': int(dx)})
+                          'expected': int(v), 'actual': int(live_rel),
+                          'actual_raw': int(live_x[k]),
+                          'origin': origin_x, 'dx': int(dx)})
 
     used = set()
     dy_shift = 0
@@ -556,6 +637,7 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
                     'confidence': rr['confidence']}
                    for i, rr in enumerate(row_reports)],
         'recon': recon, 'diffs': diffs, 'summary': None,
+        'left_text_panel': {'open': panel_bad, 'note': panel_note},
     }
 
     if fails:
@@ -578,7 +660,11 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
                  duration_ms=elapsed * 1000, state=state,
                  rows_expected=len(expected), rows_scanned=len(row_reports),
                  max_dy=max_dy, diffs=fails[:10], report=path)
-        raise CalibLayoutMismatchError(summary + ('；' + detail if detail else ''))
+        err = CalibLayoutMismatchError(summary + ('；' + detail if detail else ''))
+        # reason 供上层分流重试策略：左侧文本面板 → 关编辑页重进（至多 5 次）；
+        # 其它（行数/类型/x 锚点）→ 沿用原来的"重开草稿重试一次"。
+        err.reason = 'left_text_panel' if panel_bad else 'rows_mismatch'
+        raise err
 
     if warns:
         state = 'WARN'

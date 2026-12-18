@@ -167,7 +167,14 @@ def test_rebase_export_stop_kills_registered_process_tree(monkeypatch):
     monkeypatch.setattr(runner.subprocess, "run", taskkill)
     monkeypatch.setattr(runner.subprocess, "Popen", Mock(return_value=proc))
     r._current = {"status": "running", "stop_requested": False}
-    proc.wait.side_effect = lambda timeout: r.stop()
+
+    # 停滞检测用 poll() 驱动：首次轮询即模拟用户点「停止」→ 杀掉进程树 → 进程退出
+    def _poll():
+        if not r._current.get("stop_requested"):
+            r.stop()
+        return -1
+
+    proc.poll.side_effect = _poll
 
     ok, out_mp4, _ = r._rebase_then_export(
         "demo", "b", 1, io.StringIO(), cover_fallback="abort")
@@ -515,9 +522,11 @@ def test_archive_plan_token_preserves_include_drafts_option(monkeypatch, tmp_pat
     planned = handler._handle_plan({
         "action": "clean", "draft": "demo", "include_drafts": True,
         "intermediates_only": True})
-    assert planned["include_drafts"] is False
+    # 「连草稿清理」= intermediates_only + include_drafts：保留成品、删除草稿，
+    # include_drafts 应原样保留并下发（见 manual_clean.allow_drafts）。
+    assert planned["include_drafts"] is True
     assert "--intermediates-only" in calls[-1]
-    assert "--include-drafts" not in calls[-1]
+    assert "--include-drafts" in calls[-1]
 
 
 def test_archive_clean_plan_keeps_both_steps_under_one_token(monkeypatch, tmp_path):
@@ -526,7 +535,7 @@ def test_archive_clean_plan_keeps_both_steps_under_one_token(monkeypatch, tmp_pa
     calls = []
     text = "\n".join([
         "  ── 步骤 1/2：归档成品 ──",
-        "  [计划] draft_dir: C:\\safe\\demo (1KB)",
+        "  [计划] series_dir: C:\\safe\\demo (1KB)",
         "  ── 步骤 2/2：清理（中间产物 + 草稿，成品不动）──",
         "  [计划] jycache_dir: C:\\safe\\cache (2KB)"
         "（待删除——需在草稿删除成功后执行: demo）",
@@ -552,7 +561,7 @@ def test_archive_clean_plan_keeps_both_steps_under_one_token(monkeypatch, tmp_pa
     assert "--clean-after" in calls[-1] and "--include-drafts" in calls[-1]
     assert calls[-1][calls[-1].index("--extra-draft") + 1] == "other"
     assert planned["steps"] == ["archive", "clean"]
-    assert planned["plan"]["move"] and planned["plan"]["move"][0]["label"] == "draft_dir"
+    assert planned["plan"]["move"] and planned["plan"]["move"][0]["label"] == "series_dir"
     assert planned["plan"]["delete"][0]["label"] == "jycache_dir"
     assert planned["plan"]["delete"][0]["meta"]["draft_dependencies"] == ["demo"]
 
@@ -566,14 +575,16 @@ def test_archive_clean_plan_keeps_both_steps_under_one_token(monkeypatch, tmp_pa
     assert rows[1]["steps"][1]["step"] == "clean"
 
 
-def test_archive_clean_reports_clean_skipped_when_archive_blocked(monkeypatch, tmp_path):
+def test_archive_clean_runs_clean_independently_when_archive_blocked(monkeypatch, tmp_path):
+    # 2026-12-01 起 archive 失败不再跳过清理：clean 有独立校验，永远单独执行。
+    # 归档受阻（rc=1）时清理步骤仍报告 exit_code=0，而非 None（旧行为）。
     import app as console_app
 
     text = "\n".join([
         "  ── 步骤 1/2：归档成品 ──",
         "  [冲突] demo: 成品三件套不完整",
         "  ── 步骤 2/2：清理（仅中间产物，成品不动）──",
-        "  [跳过] 归档未全部成功，按失败边界不清理；成品 / 草稿 / 中间文件保持原位",
+        "  [完成] 清理完成：归档受阻也照常清理产物",
     ])
     monkeypatch.setattr(
         console_app, "_run_manifest_cli",
@@ -587,7 +598,7 @@ def test_archive_clean_reports_clean_skipped_when_archive_blocked(monkeypatch, t
     executed = handler._handle_execute({"token": planned["token"]})
 
     assert executed["steps"] == [{"step": "archive", "exit_code": 1},
-                                 {"step": "clean", "exit_code": None}]
+                                 {"step": "clean", "exit_code": 0}]
 
 
 def test_archive_plan_include_drafts_rejects_missing_draft_evidence(monkeypatch, tmp_path):

@@ -58,6 +58,10 @@
   function errScore(line) {
     const s = String(line || "");
     if (!s) return 0;
+    // [vc-asr]/[vc-tr] 的「<引擎> 失败:」是可恢复降级噪音（剪映云 403 后
+    // 由 bijian / 本地 ASR 接住）；终态「✗ ASR 全链失败」不含此前缀，
+    // 这里降权避免盖住真正的根因（logFailureReason 已有 s>0 守卫）。
+    if (/\[(?:vc-asr|vc-tr)\]/.test(s)) return 0;
     if (s.indexOf("未通过") >= 0 || s.indexOf("⛔") >= 0) return 3;
     if (/traceback/i.test(s) || s.indexOf("[错误]") >= 0
         || s.indexOf("✗") >= 0 || s.indexOf("失败:") >= 0) return 2;
@@ -88,7 +92,7 @@
   // 批量执行里原先只说「详情见下」却不渲染内容，这里补上可展开明细。
   function renderLogTail(text) {
     const raw = String(text || "");
-    if (!raw) return '<p class="hint" style="margin:6px 0">（无日志）</p>';
+    if (!raw) return '<p class="hint my-6">（无日志）</p>';
     const keepRe = /\[保留\]|已保留|保留防误删|不动成品与草稿/;
     const warnRe = /归档未通过|成品不完整|导出未完成|封面缺失|封面无法读取|尺寸过小|比例异常|缺失（期望|\[错误\]|\[跳过\]|失败:|⛔|未通过|traceback/i;
     const lines = raw.split(/\r?\n/).map(function (ln) {
@@ -184,7 +188,7 @@
   function empty(art, title, desc, cta) {
     return `<div class="empty"><span class="empty-art">${ART[art] || ART.inbox}</span>
       <b>${esc(title)}</b><span>${esc(desc)}</span>
-      ${cta ? `<button class="btn btn-secondary btn-sm" data-goto-page="${esc(cta.page)}">${esc(cta.label)}</button>` : ""}</div>`;
+      ${cta ? `<button type="button" class="btn btn-secondary btn-sm" data-goto-page="${esc(cta.page)}">${esc(cta.label)}</button>` : ""}</div>`;
   }
 
   // 首次使用引导：环境未就绪时在任务页顶部给一条可跳转的提示
@@ -198,7 +202,7 @@
     const tone = (guide.fail || guide.noPresets) ? "fail" : "warn";
     return `<div class="notice ${tone} guide-banner">
       <span>环境提示：${esc(bits.join("；"))}，可能影响任务执行。</span>
-      <button class="btn btn-secondary btn-sm notice-action" data-goto-page="env">去环境初始化</button>
+      <button type="button" class="btn btn-secondary btn-sm notice-action" data-goto-page="env">去环境初始化</button>
     </div>`;
   }
 
@@ -250,7 +254,7 @@
     const ui = state.form.mode === "ui";
     if (!presets.length) {
       return `<div class="pick-list" data-ui="${ui ? "1" : "0"}">
-        <p class="hint" style="margin:0">presets.json 未配置预设组（presets_a / presets_b）。</p>
+        <p class="hint m-0">presets.json 未配置预设组（presets_a / presets_b）。</p>
       </div>`;
     }
     const rows = presets.map(function (p) {
@@ -421,7 +425,7 @@
           ${showExport ? `<div class="export-params">
             <div class="inline-2">
               <div class="field"><label>导出目录</label><input type="text" ${inputAttrs(jobIndex, "export.dir", state)} value="${esc(exp.dir)}" placeholder="留空 = presets.json 默认"></div>
-              <div class="field"><label>超时（分钟）</label><input type="number" min="1" max="600" ${inputAttrs(jobIndex, "export.timeout_min", state)} value="${esc(exp.timeout_min)}"></div>
+              <div class="field"><label>超时（分钟）</label><input type="number" min="1" max="600" ${inputAttrs(jobIndex, "export.timeout_min", state)} value="${esc(exp.timeout_min)}" placeholder="留空 = 停滞检测（连续 35 分钟无进展才判负；有进展就不杀，不按总时长限制）"></div>
               <div class="field"><label>重试次数</label><input type="number" min="0" max="5" ${inputAttrs(jobIndex, "export.retries", state)} value="${esc(exp.retries)}"></div>
               <div class="field"><label>每集间隔（秒）</label><input type="number" min="0" step="0.5" ${inputAttrs(jobIndex, "export.delay_s", state)} value="${esc(exp.delay_s)}"${mode === "ui" ? ' disabled title="UI 自动剪辑不支持每集间隔"' : ""}></div>
             </div>
@@ -513,9 +517,9 @@
     <div id="run-guide">${guideBanner(state.guide)}</div>
 
     <div class="env-tabs" id="run-tabs" role="tablist" aria-label="任务类型">
-      <button class="env-tab${state.runTab === "export" ? "" : " active"}" data-run-tab="edit"
+      <button type="button" class="env-tab${state.runTab === "export" ? "" : " active"}" data-run-tab="edit"
               role="tab" aria-selected="${state.runTab === "export" ? "false" : "true"}">剪辑任务</button>
-      <button class="env-tab${state.runTab === "export" ? " active" : ""}" data-run-tab="export"
+      <button type="button" class="env-tab${state.runTab === "export" ? " active" : ""}" data-run-tab="export"
               role="tab" aria-selected="${state.runTab === "export" ? "true" : "false"}">导出任务</button>
     </div>
 
@@ -525,9 +529,9 @@
         <div class="stack" id="batch-editor">${batchEditor(state)}</div>
         <div id="preview-area"></div>
         <div class="action-dock">
-          <button class="btn btn-primary btn-lg" id="btn-start"${state.form.jobs.length ? "" : " disabled"}>${ICON.play}<span>${multi ? "开始批次" : "开始任务"}</span></button>
-          <button class="btn btn-secondary" id="btn-preview"${state.form.jobs.length ? "" : " disabled"}>${ICON.terminal}<span>${multi ? "检查批次（dry-run）" : "检查任务（dry-run）"}</span></button>
-          <button class="btn btn-danger-ghost" id="btn-stop"${active ? "" : " disabled"}>${ICON.stop}<span>${isBatch ? "停止整批" : "停止"}</span></button>
+          <button type="button" class="btn btn-primary btn-lg" id="btn-start"${state.form.jobs.length ? "" : " disabled"}>${ICON.play}<span>${multi ? "开始批次" : "开始任务"}</span></button>
+          <button type="button" class="btn btn-secondary" id="btn-preview"${state.form.jobs.length ? "" : " disabled"}>${ICON.terminal}<span>${multi ? "检查批次（dry-run）" : "检查任务（dry-run）"}</span></button>
+          <button type="button" class="btn btn-danger-ghost" id="btn-stop"${active ? "" : " disabled"}>${ICON.stop}<span>${isBatch ? "停止整批" : "停止"}</span></button>
           <span class="dock-note">${multi ? "严格按剧卡序号串行" : "单剧任务"} · 子命令固定 --no-watch</span>
         </div>
       </div>
@@ -597,16 +601,16 @@
                 </div>
                 <div class="field">
                   <label>单条超时（分钟）</label>
-                  <input id="ex-timeout" type="number" min="5" value="60">
+                  <input id="ex-timeout" type="number" min="5" placeholder="留空 = 停滞检测（连续 35 分钟无进展才判负；有进展就不杀）">
                 </div>
               </div>
             </div>
           </section>
 
           <div class="action-dock">
-            <button class="btn btn-primary btn-lg" id="btn-export-start">开始导出</button>
-            <button class="btn btn-secondary" id="btn-export-reload">刷新草稿</button>
-            <button class="btn btn-danger-ghost" id="btn-export-stop"
+            <button type="button" class="btn btn-primary btn-lg" id="btn-export-start">开始导出</button>
+            <button type="button" class="btn btn-secondary" id="btn-export-reload">刷新草稿</button>
+            <button type="button" class="btn btn-danger-ghost" id="btn-export-stop"
               ${state.run && state.run.status === "running" ? "" : "disabled"}>停止</button>
             <span class="dock-note">与剪辑任务共用单队列</span>
           </div>
@@ -858,15 +862,15 @@
           </div>
         </div>
         ${rows ? `<div class="draft-list">${rows}</div>` : ""}
-        <div class="kv" style="margin-top:16px">${kvRows.join("")}</div>
+        <div class="kv mt-16">${kvRows.join("")}</div>
         ${pendingList(pending)}
         <details class="log-fold" data-status-fold="export-log">
           <summary>实时日志 <span class="hint">点开查看最新输出</span></summary>
           <pre class="light">${esc(logText)}</pre>
         </details>
         ${(st === "failed" || st === "stopped") && run.id
-          ? `<div class="action-dock" style="margin-top:12px">
-              <button class="btn btn-primary btn-sm" id="btn-rerun-current"
+          ? `<div class="action-dock mt-12">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-rerun-current"
                 data-run="${esc(run.id)}">${ICON.refresh}<span>重新执行</span></button>
               <span class="dock-note">按本次参数重新提交</span>
             </div>`
@@ -884,8 +888,9 @@
   function pendingList(pending) {
     if (!pending || !pending.length) return "";
     const rows = pending.map(function (p, i) {
-      const series = baseName(p.series_dir);
-      const draft = p.draft_name || "";
+      const j0 = (p.jobs && p.jobs[0]) || {};
+      const series = baseName(p.series_dir || j0.series_dir);
+      const draft = p.draft_name || j0.draft_name || "";
       const title = series || draft || "（未命名）";
       // 剧名与草稿名不同时才补第二行，避免重复信息
       const sub = draft && draft !== title ? `草稿：${draft}` : "";
@@ -908,6 +913,44 @@
     </div>`;
   }
 
+  // 排队批次可展开卡片（A1）：在当前 batch 的子任务列表下方，把每个排队
+  // batch 渲染成可展开卡片，显示其子任务参数。排队中还没有进度/日志，
+  // 只展示参数与入队信息；轮到它跑时会升格为「实时状态」当前任务。
+  function pendingBatchSection(pending) {
+    if (!pending || !pending.length) return "";
+    const blocks = pending.map(function (p, pi) {
+      const jobs = p.jobs || [];
+      const series = baseName(p.series_dir || (jobs[0] && jobs[0].series_dir));
+      const title = series || p.draft_name || (jobs[0] && jobs[0].draft_name) || "（未命名）";
+      const rerun = p.rerun_of
+        ? `<span class="chip chip-quiet" title="重跑自 ${esc(p.rerun_of)}">重跑自 ${esc(String(p.rerun_of).slice(-5))}</span>`
+        : "";
+      const jobRows = jobs.map(function (j, ji) {
+        const seq = (j.sequence != null ? j.sequence : (ji + 1));
+        const jtitle = j.title || `${String(seq).padStart(2, "0")} · ${baseName(j.series_dir)}`;
+        return `<div class="kv">
+          <div class="kv-item span-2"><span class="k">剧名</span><span class="v">${esc(jtitle)}</span></div>
+          <div class="kv-item"><span class="k">子任务 ID</span><span class="v mono">${esc(j.id || "")}</span></div>
+          <div class="kv-item"><span class="k">版本数</span><span class="v">${esc(j.versions || 1)}</span></div>
+          <div class="kv-item span-2"><span class="k">剧目录</span><span class="v mono">${esc(j.series_dir || "")}</span></div>
+          <div class="kv-item"><span class="k">草稿</span><span class="v mono">${esc(j.draft_name || "—")}</span></div>
+          <div class="kv-item"><span class="k">封面来源</span><span class="v">${esc(j.cover_source || "auto")}</span></div>
+        </div>`;
+      }).join("");
+      return `<details class="acc batch-child pending-batch" data-pending-run="${esc(p.id || "")}">
+        <summary><h2>排队 ${pi + 1} · ${esc(title)}</h2>
+          <span class="acc-hint">${jobs.length} 部 · 入队 ${esc(fmtTs(p.queued_at || ""))}</span>${badge("queued")}${rerun}</summary>
+        <div class="card-body">
+          <p class="hint">该批次尚未开始，轮到后会在此处显示实时进度与日志。主任务 ID：<span class="mono">${esc(p.id || "")}</span></p>
+          ${jobRows}
+        </div></details>`;
+    }).join("");
+    return `<div class="pending-batches">
+      <div class="pending-batches-head"><span class="chip chip-brand">排队批次</span><span class="hint">按提交顺序依次执行 · 点击展开查看子任务参数</span></div>
+      ${blocks}
+    </div>`;
+  }
+
   function batchStatusCard(run, queue, stages, pending, head) {
     const jobs = run.jobs || [];
     const succeeded = jobs.filter((j) => j.status === "succeeded").length;
@@ -915,7 +958,10 @@
     const pct = run.percent == null ? null : Math.max(0, Math.min(100, run.percent));
     const children = jobs.map(function (child, i) {
       const current = child.id === run.current_job_id || child.status === "running";
-      const reason = failureReason(child);
+      // 「错误」只在终态失败/停止时展示：运行中 last_line 是最新一行普通输出
+      // （如「等待分离产物…增长中」），直接当错误会把正常进度标成报错。
+      const reason = (child.status === "failed" || child.status === "stopped")
+        ? failureReason(child) : "";
       return `<details class="acc batch-child${current ? " current" : ""}" data-status-fold="${esc(child.id)}"${current ? " open" : ""}>
         <summary><h2>${esc(child.title || `${String(i + 1).padStart(2, "0")} · ${baseName(child.series_dir)}`)}</h2>
           <span class="acc-hint">${esc(child.stage ? child.stage.label : (child.not_started ? "未执行" : "等待执行"))}</span>${badge(child.status || "queued")}</summary>
@@ -940,14 +986,15 @@
           <div class="hero-meta"><span class="chip chip-brand">${esc(MODE_TEXT[run.mode] || run.mode)}</span><span class="chip">队列 ${queue || 0}</span>
             ${run.outcome ? `<span class="chip chip-warn">${esc(OUTCOME_TEXT[run.outcome] || run.outcome)}</span>` : ""}</div>
         </div></div>
+      ${["succeeded","failed","stopped"].indexOf(run.status) >= 0 ? `<div class="notice mt-10">批次已结束，可直接开始新任务或调整左侧选剧</div>` : ""}
       ${pendingList(pending)}
       ${run.error_line ? `<div class="notice danger">${esc(run.error_line)}</div>` : ""}
       <div class="log-box"><div class="log-head">父调度最新输出</div><pre class="light">${esc(run.last_line || "（暂无输出）")}</pre></div>
       ${failed.length && ["succeeded", "failed", "stopped"].indexOf(run.status) >= 0 ? `<div class="action-dock batch-rerun-actions">
-        <button class="btn btn-primary btn-sm" data-rerun-current data-run="${esc(run.id)}" data-rerun-scope="failed">${ICON.refresh}<span>仅重跑失败 / 停止剧</span></button>
-        <button class="btn btn-secondary btn-sm" data-rerun-current data-run="${esc(run.id)}" data-rerun-scope="all">重跑整批</button>
+        <button type="button" class="btn btn-primary btn-sm" data-rerun-current data-run="${esc(run.id)}" data-rerun-scope="failed">${ICON.refresh}<span>仅重跑失败 / 停止剧</span></button>
+        <button type="button" class="btn btn-primary btn-sm" data-rerun-current data-run="${esc(run.id)}" data-rerun-scope="all">${ICON.refresh}<span>重跑整批</span></button>
         <span class="dock-note">失败重跑保持原相对顺序，成功剧不会重跑</span></div>` : ""}
-    </div></section><div class="batch-child-list">${children}</div>`;
+    </div></section><div class="batch-child-list">${children}${pendingBatchSection(pending)}</div>`;
   }
 
   function statusCard(run, queue, stages, dismissed, pending) {
@@ -969,7 +1016,7 @@
       }
       const queueBlock = pending.length
         ? pendingList(pending)
-          + `<p class="hint" style="margin-top:12px">当前无运行任务，排队任务将按顺序开始。</p>`
+          + `<p class="hint mt-12">当前无运行任务，排队任务将按顺序开始。</p>`
         : empty("inbox", "暂无运行任务",
             "提交后会在这里显示当前剧、阶段进度、导出指标与错误分类。");
       return `<section class="card">${head}<div class="card-body">
@@ -1067,7 +1114,7 @@
         ${pendingList(pending)}
         ${timeline(run, stages)}
         ${accountList(run)}
-        <div class="kv" style="margin-top:16px">${rows.join("")}</div>
+        <div class="kv mt-16">${rows.join("")}</div>
         ${chips}
         ${jobLine}
         <div class="log-box">
@@ -1075,8 +1122,8 @@
           <pre class="light">${esc(run.last_line || "（暂无输出）")}</pre>
         </div>
         ${(st === "failed" || st === "stopped") && run.id
-          ? `<div class="action-dock" style="margin-top:12px">
-              <button class="btn btn-primary btn-sm" id="btn-rerun-current"
+          ? `<div class="action-dock mt-12">
+              <button type="button" class="btn btn-primary btn-sm" id="btn-rerun-current"
                 data-run="${esc(run.id)}">${ICON.refresh}<span>重新执行</span></button>
               <span class="dock-note">按本次参数重新提交（同一剧目录 / 选集 / 预设）</span>
             </div>`
@@ -1192,7 +1239,7 @@
     <div class="page-head">
       <div><h1>归档 / 清理</h1><p>先出计划，确认后才执行；纯归档只迁剧集目录，归档并清理才会删除成品、草稿与中间产物</p></div>
       <div class="head-actions">
-        <button class="btn btn-secondary btn-sm" id="btn-reload-manifests">${ICON.refresh}<span>刷新清单</span></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-manifests">${ICON.refresh}<span>刷新清单</span></button>
       </div>
     </div>
     <div class="grid-2">
@@ -1200,7 +1247,7 @@
         <div class="card-head"><h2>生成计划</h2><span class="card-sub">dry-run</span></div>
         <div class="card-body">
           ${all.length ? "" : `<div class="notice warn">清单目录为空：pipeline/_stream_manifests 下没有记录。
-            <button class="btn btn-secondary btn-sm notice-action" data-goto-page="run">去提交任务</button></div>`}
+            <button type="button" class="btn btn-secondary btn-sm notice-action" data-goto-page="run">去提交任务</button></div>`}
           ${all.length ? `<div class="filter-bar">
             <input type="search" id="f-arc-q" placeholder="筛选草稿名"
                    value="${esc(state.archQuery || "")}" aria-label="筛选草稿">
@@ -1224,7 +1271,7 @@
                     <span class="arc-name" title="${esc(m.draft)}">${esc(m.draft)}</span>
                     <span class="arc-vers">${versChips(m)}</span>
                   </label>`;
-                }).join("") : `<div class="hint" style="padding:12px">没有匹配的草稿</div>`}
+                }).join("") : `<div class="hint p-12">没有匹配的草稿</div>`}
               </div>
             </div>` : `<div class="hint">清单为空</div>`}
           </div>
@@ -1238,11 +1285,11 @@
               <label><input type="radio" name="arc-action" value="archive_clean"${arcAction === "archive_clean" ? " checked" : ""}>归档并清理</label>
               <label><input type="radio" name="arc-action" value="clean"${arcAction === "clean" ? " checked" : ""}>清理</label>
             </div>
-            <p class="hint arc-action-desc"${arcAction === "clean" ? ' style="color:#d73a49;font-weight:600"' : ""}>${arcAction === "clean" ? "⚠ " : ""}${esc(actionDesc)}</p>
+            <p class="hint arc-action-desc${arcAction === "clean" ? " hint-danger" : ""}">${arcAction === "clean" ? "⚠ " : ""}${esc(actionDesc)}</p>
           </div>
           ${arcAction === "clean" ? `
           <div class="field">
-            <div class="hint" style="margin-bottom:6px">清理范围（强度从高到低）</div>
+            <div class="hint mb-6">清理范围（强度从高到低）</div>
             ${[["all", "连成品清理", "删除全部产物：成品 + 中间产物 + 剪映草稿"],
                ["drafts", "连草稿清理", "删除中间产物 + 剪映草稿，保留成品"],
                ["inter", "普通清理", "只删除中间产物，成品与草稿都保留"]
@@ -1255,7 +1302,7 @@
               }).join("")}
           </div>` : ""}
           <div class="actions">
-            <button class="btn btn-primary" id="btn-plan"${sel.length ? "" : " disabled"}>${ICON.archive}<span>生成计划（已选 ${sel.length} 部）</span></button>
+            <button type="button" class="btn btn-primary" id="btn-plan"${sel.length ? "" : " disabled"}>${ICON.archive}<span>生成计划（已选 ${sel.length} 部）</span></button>
           </div>
         </div>
       </section>
@@ -1307,7 +1354,7 @@
           <span>${esc(r.draft)}${why}</span></label>`;
       }).join("");
       const cta = includeDrafts
-        ? `<button class="btn btn-secondary btn-sm" id="btn-plan-extra">${ICON.refresh}<span>重新生成计划（含所选引用者）</span></button>`
+        ? `<button type="button" class="btn btn-secondary btn-sm" id="btn-plan-extra">${ICON.refresh}<span>重新生成计划（含所选引用者）</span></button>`
         : `<div class="plan-note">勾选“连同剪映草稿一起删除”后，可把可核验的引用者加入同一计划一起清理。</div>`;
       return `<div class="plan-refs">
         ${rows}${cta}</div>`;
@@ -1339,7 +1386,7 @@
       <div class="notice info">这是 dry-run 计划，磁盘未发生任何变化；确认后才会执行。</div>
       ${stepLine ? `<p class="hint">执行步骤：${stepLine}</p>` : ""}
       ${includeDrafts ? `<div class="notice danger"><b>本计划已开启「连同剪映草稿一起删除」。</b>执行前请逐项核对待删除列表。</div>` : ""}
-      <p class="hint mono" style="word-break:break-all">${esc(res.cmd)}</p>
+      <p class="hint mono wrap-any">${esc(res.cmd)}</p>
       ${group(moveTitle, p.move, "move")}
       ${group(deleteTitle, p.delete, "delete")}
       ${keepReferenced.length ? `<div class="plan-group"><h4>保留 · 仍被草稿引用（${keepReferenced.length}）</h4>
@@ -1353,7 +1400,7 @@
       ${awaiting ? `<div class="notice danger">
         <b>此操作会真实移动 / 删除文件，且不可撤销。</b>再次点击下方按钮立即执行。</div>` : ""}
       <div class="actions">
-        <button class="btn ${awaiting ? "btn-danger" : "btn-danger-ghost"}" id="btn-execute"
+        <button type="button" class="btn ${awaiting ? "btn-danger" : "btn-danger-ghost"}" id="btn-execute"
           data-token="${esc(res.token)}" data-awaited="${awaiting ? "1" : "0"}">
           ${ICON.check}<span>${awaiting ? "确认执行（立即生效）" : "确认执行"}</span></button>
       </div>`;
@@ -1397,10 +1444,10 @@
       // 即便该稿被标记跳过（如连草稿清理因无可核验草稿路径被跳过），也要照常展示它的
       // 待删除/待搬运/阻断明细——否则「无变更项」会掩盖实际要删的成品，存在误删风险。
       const rows = miniPlan(p);
-      return `<details class="pd-block"${i === 0 ? " open" : ""}><summary>${head}</summary>${rows || '<p class="hint" style="padding:8px 0">无变更项</p>'}</details>`;
+      return `<details class="pd-block"${i === 0 ? " open" : ""}><summary>${head}</summary>${rows || '<p class="hint py-8">无变更项</p>'}</details>`;
     }).join("");
     parts.push(`<div class="pd-wrap">${body}</div>`);
-    if (actionable) parts.push(`<div class="actions"><button class="btn ${awaiting ? "btn-danger" : "btn-danger-ghost"}" id="btn-execute" data-token="${esc(res.token)}" data-awaited="${awaiting ? "1" : "0"}">${ICON.check}<span>${awaiting ? "确认执行（立即生效）" : "确认执行"}</span></button></div>`);
+    if (actionable) parts.push(`<div class="actions"><button type="button" class="btn ${awaiting ? "btn-danger" : "btn-danger-ghost"}" id="btn-execute" data-token="${esc(res.token)}" data-awaited="${awaiting ? "1" : "0"}">${ICON.check}<span>${awaiting ? "确认执行（立即生效）" : "确认执行"}</span></button></div>`);
     return parts.join("");
   }
 
@@ -1414,11 +1461,11 @@
         return `<span class="tag ${s.exit_code === 0 ? "ok" : s.exit_code == null ? "quiet" : "fail"}">${esc(name)}:${s.exit_code == null ? "未执行" : s.exit_code}</span>`;
       }).join(" ");
       const reason = logFailureReason(r);
-      const reasonLine = reason ? `<div class="hint" style="margin-top:4px;color:#b25a00">根因：${esc(reason)}</div>` : "";
+      const reasonLine = reason ? `<div class="hint mt-4 hint-warn">根因：${esc(reason)}</div>` : "";
       return `<div class="ex-row ${ok ? "ok" : "err"}">`
         + `<div><b>${i + 1}. ${esc(r.draft)}</b> 退出码 ${esc(r.exit_code)} ${steps}</div>`
         + reasonLine
-        + `<details${ok ? "" : " open"}><summary class="hint" style="cursor:pointer">查看日志明细（缺件 / 保留 / 删除）</summary>`
+        + `<details${ok ? "" : " open"}><summary class="hint sum-toggle">查看日志明细（缺件 / 保留 / 删除）</summary>`
         + renderLogTail(r.log_tail) + `</details>`
         + `</div>`;
     }).join("");
@@ -1433,7 +1480,7 @@
     const ok = res.exit_code === 0;
     const steps = res.steps || [];
     const stepLine = steps.length
-      ? `<div class="hint" style="margin-bottom:8px">步骤结论：` + steps.map(function (s) {
+      ? `<div class="hint mb-8">步骤结论：` + steps.map(function (s) {
           const name = ({ archive: "归档", clean: "清理" }[s.step] || s.step);
           const code = s.exit_code == null ? "未执行" : ("退出码 " + s.exit_code);
           return `<span class="tag ${s.exit_code === 0 ? "ok" : s.exit_code == null ? "quiet" : "fail"}">${esc(name)}：${esc(code)}</span>`;
@@ -1442,7 +1489,7 @@
     return `<div class="${ok ? "okbox" : "errbox"}">
       ${ok ? "执行成功" : `执行失败（退出码 ${esc(res.exit_code)}，详情见日志）`}</div>
       ${stepLine}
-      <div style="margin-top:12px">${renderLogTail(res.log_tail || res.log || "")}</div>`;
+      <div class="mt-12">${renderLogTail(res.log_tail || res.log || "")}</div>`;
   }
 
   // ── 历史页 ─────────────────────────────────────────────────────
@@ -1548,7 +1595,7 @@
         <td class="mono">${esc(a.draft || "-")}</td>
         <td><span class="tag ${tone}">${esc(ACCT_TEXT[st] || st)}</span></td>
         <td class="num">${esc(fmtSec(a.export_s) || "-")}</td>
-        <td class="mono" style="word-break:break-all">${esc(a.artifact || "-")}</td>
+        <td class="mono wrap-any">${esc(a.artifact || "-")}</td>
         <td>${esc(a.reason || "-")}</td>
       </tr>`;
     }).join("");
@@ -1588,14 +1635,14 @@
       return `<tr>
         <td><span class="chip chip-quiet">${esc(SOURCE_TEXT[r.source] || r.source || "")}</span></td>
         <td>${esc(r.series || "-")}${r.draft
-          ? `<div class="hint mono" style="word-break:break-all">${esc(r.draft)}</div>` : ""}</td>
+          ? `<div class="hint mono wrap-any">${esc(r.draft)}</div>` : ""}</td>
         <td class="mono">${esc(fmtTs(r.ended_at) || "-")}</td>
         <td>${badge(r.status || "")}</td>
         <td class="num">${r.percent == null ? "-" : esc(r.percent) + "%"}</td>
         <td>${esc(r.stage || "-")}</td>
-        <td style="word-break:break-all" title="${esc(note)}">${esc(note)}</td>
-        <td class="mono" style="word-break:break-all">${esc(r.artifact || "-")}</td>
-        <td><button class="btn btn-secondary btn-sm" data-del-ext="${esc(r.id)}"
+        <td class="wrap-any" title="${esc(note)}">${esc(note)}</td>
+        <td class="mono wrap-any">${esc(r.artifact || "-")}</td>
+        <td><button type="button" class="btn btn-secondary btn-sm" data-del-ext="${esc(r.id)}"
           title="从控制台隐藏这条外部记录（不改 job.json / _batch_state.json）">删除</button></td>
       </tr>`;
     }).join("");
@@ -1626,7 +1673,7 @@
     const pages = Math.max(1, Math.ceil(total / ps));
     const cur = Math.min(Math.max(1, page || 1), pages);
     const btn = (p, label, dis, on) =>
-      `<button class="btn btn-secondary btn-sm${on ? " active" : ""}"
+      `<button type="button" class="btn btn-secondary btn-sm${on ? " active" : ""}"
          data-${attr}="${p}"${dis ? " disabled" : ""}>${label}</button>`;
     let nums = "";
     const start = Math.max(1, Math.min(cur - 2, pages - 4));
@@ -1677,7 +1724,7 @@
       else if (r.intermediates_only) opts.push("普通清理（只中间产物）");
       if ((r.extra_drafts || []).length) opts.push("含引用者 " + r.extra_drafts.length);
       const draftCell = isBatch
-        ? `<details><summary>批量 · ${drafts.length} 部</summary><div class="hint mono" style="padding:6px 0">${drafts.map(esc).join("<br>")}</div></details>`
+        ? `<details><summary>批量 · ${drafts.length} 部</summary><div class="hint mono py-6">${drafts.map(esc).join("<br>")}</div></details>`
         : esc(r.draft || "-");
       return `<tr>
         <td class="mono">${esc(fmtTs(r.ts) || r.ts || "")}</td>
@@ -1686,17 +1733,17 @@
         <td><span class="tag ${ok ? "ok" : "fail"}">${ok ? "成功" : "失败"}</span></td>
         <td>${steps || '<span class="hint">-</span>'}</td>
         <td>${opts.length ? opts.map(function (o) { return `<span class="chip chip-quiet">${esc(o)}</span>`; }).join(" ") : '<span class="hint">-</span>'}</td>
-        <td><details><summary class="hint" style="cursor:pointer">${ok ? "日志" : "失败原因"}</summary>${renderLogTail(logTail)}</details></td>
-        <td><button class="btn btn-secondary btn-sm" data-rerun-manual-op="${esc(r.id)}"${ok ? " disabled" : ""}
+        <td><details><summary class="hint sum-toggle">${ok ? "日志" : "失败原因"}</summary>${renderLogTail(logTail)}</details></td>
+        <td><button type="button" class="btn btn-secondary btn-sm" data-rerun-manual-op="${esc(r.id)}"${ok ? " disabled" : ""}
           title="${ok ? "该任务已成功，无需重新执行" : "用本次相同参数跳转到「归档/清理」页并生成 dry-run 计划，确认后重新执行"}">重新执行</button>
-          <button class="btn btn-secondary btn-sm" data-del-manual-op="${esc(r.id)}"
+          <button type="button" class="btn btn-secondary btn-sm" data-del-manual-op="${esc(r.id)}"
           title="删除这条记录（只删记录，不影响已导出的成品与日志）">删除</button></td>
       </tr>`;
     }).join("");
     return `<section class="card">
       <div class="card-head"><div><h2 id="manual-history">归档 / 清理记录</h2>
         <p class="card-sub">仅记录 Console 真实执行；dry-run、watcher 与命令行处理不写入</p></div>
-        <button class="btn btn-secondary btn-sm" data-del-manual-op="__all__"
+        <button type="button" class="btn btn-secondary btn-sm" data-del-manual-op="__all__"
           title="清空全部归档/清理记录（只删记录，不影响成品与日志）">清空记录</button></div>
       <div class="card-body"><div class="table-wrap"><table>
         <thead><tr><th>时间</th><th>草稿</th><th>动作</th><th>状态</th><th>步骤结论</th><th>选项</th><th>日志 / 失败原因</th><th>操作</th></tr></thead>
@@ -1734,14 +1781,14 @@
       const versions = (j.params && j.params.profiles) || [];
       const targets = exportTargets(j);
       const exportMenu = targets.length === 1
-        ? `<button class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
             data-draft="${esc(targets[0].draft)}" data-profile="${esc(targets[0].profile || "")}"
             title="对这部子任务的草稿执行仅导出">仅导出</button>`
         : targets.length
           ? `<details class="row-menu-wrap"><summary class="btn btn-secondary btn-sm" title="仅导出（可选目标）">仅导出 ▾</summary>
               <div class="row-menu">${targets.map(function (t) {
                 const label = t.profile ? "仅导出 · " + esc(t.profile) : "仅导出";
-                return `<button class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
+                return `<button type="button" class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
                     data-draft="${esc(t.draft)}" data-profile="${esc(t.profile || "")}">${label}</button>`;
               }).join("")}</div></details>`
           : "";
@@ -1761,11 +1808,11 @@
         ? `<details class="row-menu-wrap"><summary class="btn btn-secondary btn-sm" title="清理该子任务（可选范围）">清理 ▾</summary>
             <div class="row-menu">
               ${!isFullyCleaned(j) ? `
-              <button class="btn btn-secondary btn-sm" data-clean-run="${esc(r.id)}" data-job="${esc(j.id)}"
+              <button type="button" class="btn btn-secondary btn-sm" data-clean-run="${esc(r.id)}" data-job="${esc(j.id)}"
                 title="清理该子任务的 Console 日志与可安全删除的中间文件（保留成品、状态和草稿）">普通清理</button>
-              <button class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}" data-job="${esc(j.id)}"
+              <button type="button" class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}" data-job="${esc(j.id)}"
                 title="仅删除账本明确归属于该子任务的剪映草稿；成品 mp4 始终保留。活动、共享引用或归属异常会阻断">连草稿清理·保成品</button>` : ""}
-              ${draft ? `<button class="btn btn-danger-ghost btn-sm" data-goto-archive-clean="${esc(draft)}"
+              ${draft ? `<button type="button" class="btn btn-danger-ghost btn-sm" data-goto-archive-clean="${esc(draft)}"
                 title="跳转到「归档/清理」页，预选该剧并选中「清理」（连成品 mp4 一起删，不可撤销）。先出 dry-run 计划，你确认后才执行">连成品清理…</button>` : ""}
             </div></details>`
         : "";
@@ -1787,8 +1834,10 @@
         <td>${badge(j.status || "queued")}${cleaned ? `<div class="history-sub clean-sub">${cleaned}</div>` : ""}</td>
         <td>${concl}</td>
         <td class="${reason ? "cell-fail" : "cell-clip"}" title="${esc(reason || (j.stage ? j.stage.label : ""))}">${esc(j.stage ? j.stage.label : "-")}${reason ? `<div class="history-sub err" title="${esc(reason)}">失败原因：${esc(reasonShort)}</div>` : ""}</td>
-        <td><div class="history-actions">${cleanDone}${cleanMenu}${exportMenu}
-          <button class="btn btn-secondary btn-sm" data-del-run="${esc(r.id)}"
+        <td class="history-operation-cell"><div class="history-actions">${failed ? `<button type="button" class="btn btn-secondary btn-sm"
+            data-rerun-run="${esc(parentId)}" data-rerun-scope="failed" data-rerun-job="${esc(childJobId)}"
+            title="用本条相同配置重新执行该子任务（同批次其它子任务不动）">重新执行</button>` : ""}${cleanDone}${cleanMenu}${exportMenu}
+          <button type="button" class="btn btn-secondary btn-sm" data-del-run="${esc(r.id)}"
             title="删除整个批次记录">删除</button></div></td>
       </tr>`;
     }
@@ -1807,7 +1856,7 @@
         : (seriesTitle && draftLabel ? draftLabel : "");
       const targets = exportTargets(r);
       const exportMenu = targets.length === 1
-        ? `<button class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
+        ? `<button type="button" class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
             data-draft="${esc(targets[0].draft)}" data-profile="${esc(targets[0].profile || "")}"
             title="${esc(targets[0].profile ? `按预设 ${targets[0].profile} 重建克隆后导出` : `对草稿 ${targets[0].draft} 执行仅导出`)}">仅导出</button>`
         : targets.length
@@ -1817,7 +1866,7 @@
                 const title = t.profile
                   ? `按预设 ${t.profile} 重建克隆后导出`
                   : `对草稿 ${t.draft} 执行仅导出`;
-                return `<button class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
+                return `<button type="button" class="btn btn-secondary btn-sm" data-export-only="${esc(r.id)}"
                     data-draft="${esc(t.draft)}" data-profile="${esc(t.profile || "")}"
                     title="${esc(title)}">${label}</button>`;
               }).join("")}</div></details>`
@@ -1829,15 +1878,16 @@
         ? `<details class="row-menu-wrap"><summary class="btn btn-secondary btn-sm" title="清理（可选范围）">清理 ▾</summary>
             <div class="row-menu">
               ${!isFullyCleaned(r) ? `
-              <button class="btn btn-secondary btn-sm" data-clean-run="${esc(r.id)}"
+              <button type="button" class="btn btn-secondary btn-sm" data-clean-run="${esc(r.id)}"
                 title="清理 Console 日志与可安全删除的中间文件（保留成品、状态和草稿）">普通清理</button>
-              <button class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}"
+              <button type="button" class="btn btn-danger-ghost btn-sm" data-clean-drafts="${esc(r.id)}"
                 title="仅删除账本明确归属于此任务的剪映草稿；成品 mp4 始终保留。活动、共享引用或归属异常会阻断">连草稿清理·保成品</button>` : ""}
-              ${draft ? `<button class="btn btn-danger-ghost btn-sm" data-goto-archive-clean="${esc(draft)}"
+              ${draft ? `<button type="button" class="btn btn-danger-ghost btn-sm" data-goto-archive-clean="${esc(draft)}"
                 title="跳转到「归档/清理」页，预选该剧并选中「清理」（连成品 mp4 一起删，不可撤销）。先出 dry-run 计划，你确认后才执行">连成品清理…</button>` : ""}
             </div></details>`
         : "";
-      const failedReason = (r.status === "failed" || r.status === "stopped") ? failureReason(r) : "";
+      const failedV1 = r.status === "failed" || r.status === "stopped";
+      const failedReason = failedV1 ? failureReason(r) : "";
       const cleaned = cleanedChip(r);
       const stageTitle = failedReason || (r.stage ? r.stage.label : "-");
       return `<tr class="clickable" data-run="${esc(r.id)}">
@@ -1850,8 +1900,10 @@
         <td>${badge(r.status || "")}${cleaned ? `<div class="history-sub clean-sub">${cleaned}</div>` : ""}</td>
         <td>${outcomeCell(r)}</td>
         <td class="${failedReason ? "cell-fail" : "cell-clip"}" title="${esc(stageTitle)}">${esc(r.stage ? r.stage.label : "-")}${failedReason ? `<div class="history-sub err" title="${esc(failedReason)}">失败原因：${esc(failedReason.length > 56 ? failedReason.slice(0, 56) + "…" : failedReason)}</div>` : ""}</td>
-        <td data-stop><div class="history-actions">${isFullyCleaned(r) ? `<span class="clean-done" title="${esc(cleanedTitle(r))}">✅ 已清理</span>` : ""}${cleanMenu}${exportMenu}
-          <button class="btn btn-secondary btn-sm" data-del-run="${esc(r.id)}"
+        <td class="history-operation-cell" data-stop><div class="history-actions">${failedV1 ? `<button type="button" class="btn btn-secondary btn-sm"
+            data-rerun-run="${esc(r.id)}" data-rerun-scope="all"
+            title="按本次相同配置参数重新执行">重新执行</button>` : ""}${isFullyCleaned(r) ? `<span class="clean-done" title="${esc(cleanedTitle(r))}">✅ 已清理</span>` : ""}${cleanMenu}${exportMenu}
+          <button type="button" class="btn btn-secondary btn-sm" data-del-run="${esc(r.id)}"
             title="删除这条历史记录（不影响已导出的成品与日志）">删除</button></div></td>
       </tr>`;
     }).join("");
@@ -1892,7 +1944,7 @@
             <col><col><col><col><col><col><col><col><col><col>
           </colgroup>
           <thead><tr><th>运行 ID</th><th>开始时间</th><th>链路</th><th>类型</th><th>预设</th>
-          <th>剧 / 草稿</th><th>状态</th><th>结论</th><th>阶段</th><th></th></tr></thead>
+          <th>剧 / 草稿</th><th>状态</th><th>结论</th><th>阶段</th><th>操作</th></tr></thead>
           <tbody>${rows}</tbody></table></div>${pager(list.length, page, "hpage", size)}`
         : (all.length
           ? `<div class="empty"><b>没有符合条件的记录</b><span>换个关键词或把状态切回「全部状态」。</span></div>`
@@ -1908,7 +1960,9 @@
         <p>落盘：${esc((state.config && state.config.runs_file) || "pipeline_ui/_console/runs.jsonl")}</p></div>
       <div class="head-actions">
         <span class="chip chip-quiet" title="Console ${all.length} 条，外部任务 ${externalCount} 条，归档/清理 ${manualCount} 条">任务总数 ${totalCount} 条</span>
-        <button class="btn btn-secondary btn-sm" id="btn-reload-history">${ICON.refresh}<span>刷新</span></button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-purge-history"
+          title="删除 30 天前的日志/截图/工作目录，90 天前的任务记录；运行中或排队中的任务不会动">清理过期数据</button>
+        <button type="button" class="btn btn-secondary btn-sm" id="btn-reload-history">${ICON.refresh}<span>刷新</span></button>
       </div>
     </div>
     <div class="env-tabs history-tabs" role="tablist" aria-label="历史记录分类">
@@ -1949,12 +2003,12 @@
       return `<div class="kv-item"><span class="k">${esc(k)}</span>
         <span class="v${mono ? " mono" : ""}">${v}</span></div>`;
     }
-    return `<section class="card" style="margin-top:16px">
+    return `<section class="card mt-16">
       <div class="card-head">
         <div><h2>运行详情</h2><p class="card-sub mono">${esc(r.id)}</p></div>
         <div class="head-actions">
-          ${r.schema_version === 2 && failedJobs.length ? `<button class="btn btn-primary btn-sm" data-rerun-detail data-run="${esc(r.id)}" data-rerun-scope="failed">${ICON.refresh}<span>仅重跑失败 / 停止剧</span></button>` : ""}
-          <button class="btn ${r.schema_version === 2 && failedJobs.length ? "btn-secondary" : "btn-primary"} btn-sm" data-rerun-detail data-run="${esc(r.id)}" data-rerun-scope="all">
+          ${r.schema_version === 2 && failedJobs.length ? `<button type="button" class="btn btn-primary btn-sm" data-rerun-detail data-run="${esc(r.id)}" data-rerun-scope="failed">${ICON.refresh}<span>仅重跑失败 / 停止剧</span></button>` : ""}
+          <button type="button" class="btn btn-primary btn-sm" data-rerun-detail data-run="${esc(r.id)}" data-rerun-scope="all">
             ${ICON.refresh}<span>${r.schema_version === 2 ? "重跑整批" : "按上次参数重跑"}</span></button>
         </div>
       </div>
@@ -1971,7 +2025,7 @@
           ${kv("执行结果", r.exit_code == null ? "-" : (r.exit_code === 0 ? "成功"
                 : `<b class="err">失败（退出码 ${esc(r.exit_code)}）</b>`))}
           ${kv("失败阶段", esc(r.stage ? r.stage.label : "-") + (errorClassText(r) ? " · " + esc(errorClassText(r)) : ""))}
-          ${failReason ? `<div class="kv-item span-2"><span class="k">失败原因</span><span class="v mono err" style="word-break:break-all;white-space:normal">${esc(failReason)}</span></div>` : ""}
+          ${failReason ? `<div class="kv-item span-2"><span class="k">失败原因</span><span class="v mono err wrap-any-normal">${esc(failReason)}</span></div>` : ""}
           ${r.cleaned_at ? (function () {
             const n = Number(r.cleaned_count) || 0;
             const blocked = (Number(r.cleaned_blocked) || 0) + (Number(r.cleaned_failed) || 0);
@@ -2031,10 +2085,10 @@
         <td><span class="chip chip-quiet">${esc(t.source || "")}</span></td>
         <td>${esc(t.series || "—")}</td>
         <td>${esc(t.stage || "—")}
-          <div class="hint" style="margin:2px 0 0">${esc(t.detail || "")}</div></td>
+          <div class="hint mt-2">${esc(t.detail || "")}</div></td>
         <td>${t.percent == null ? "—" : esc(t.percent) + "%"}</td>
         <td>${esc(beat.age_text || "—")}</td>
-        <td class="mono" style="word-break:break-all">${esc(t.task_dir || "—")}</td>
+        <td class="mono wrap-any">${esc(t.task_dir || "—")}</td>
       </tr>`;
     }).join("");
     const body = rows
@@ -2089,9 +2143,9 @@
       <div class="card-head"><div><h2>UI 准入检测</h2>
         <p class="card-sub">判定依据：准入脚本是否成功执行 + 是否生成本环境的校准 json。独立于环境初始化页。</p></div>
         <div>
-          <button class="btn btn-secondary" data-ui-deps>安装 UI 依赖</button>
-          <button class="btn btn-secondary" data-ui-refresh>重新检测</button>
-          <button class="btn btn-primary" data-ui-run ${run ? "disabled" : ""}>运行准入校准</button>
+          <button type="button" class="btn btn-secondary" data-ui-deps>安装 UI 依赖</button>
+          <button type="button" class="btn btn-secondary" data-ui-refresh>重新检测</button>
+          <button type="button" class="btn btn-primary" data-ui-run ${run ? "disabled" : ""}>运行准入校准</button>
         </div></div>
       <div class="card-body">
         <p>${head} <span class="hint">检测时间 ${esc(d.generated_at || "")}</span></p>
@@ -2113,7 +2167,7 @@
         <thead><tr><th>文件</th><th>分辨率</th><th>DPI</th><th>剪映版本</th><th>校准时间</th></tr></thead>
         <tbody>${avail || '<tr><td colspan="5" class="hint">尚无校准文件</td></tr>'}</tbody></table></div>
         ${last ? `<p class="hint">最近准入执行：${esc(last.started_at)} · 退出码 ${last.exit_code} · 耗时 ${last.duration_s}s<br>日志：${esc(last.log_path)}</p>` : ""}
-        ${last && last.log_tail ? `<pre class="hint" style="white-space:pre-wrap;max-height:220px;overflow:auto">失败日志末尾：\n${esc(last.log_tail.join("\n"))}</pre>` : ""}
+        ${last && last.log_tail ? `<pre class="hint log-scroll">失败日志末尾：\n${esc(last.log_tail.join("\n"))}</pre>` : ""}
         <p class="hint">命令行等价：${esc(d.admission_cmd || "")}</p>
       </div>
     </section>`;

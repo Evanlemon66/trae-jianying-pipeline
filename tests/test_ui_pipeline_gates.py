@@ -29,6 +29,28 @@ class _FakeClock:
         self.now += seconds
 
 
+# 颜色判据「窄条噪声」失败态：中性占比高 + 最宽彩色条 70px（< 视宽 10%）。
+# 这是生产里 _judge_selection_by_color 把段边界误判成漏选的形态，select_main_track
+# 会把放行权交给几何证据（_grade_borders）。见 ui_core.select_main_track 的方案 B。
+_SEL_COLOR_NARROW_META = {'neutral_ratio': 0.85, 'worst_run_px': 70, 'width': 1800,
+                          'min_run_px': 44, 'sel_ref_lum': 248, 'theme_guess': 'light'}
+
+
+def _patch_selection_color_narrow_noise(monkeypatch):
+    """把颜色判据钉成「窄条噪声 → 不通过」，使放行完全由几何证据决定。
+
+    select_main_track 的放行 = 时间码 + 颜色，颜色失败时只有"窄条噪声 + 几何通过"
+    才兜底放行（ui_core.select_main_track 方案 B）。颜色判据要读真实时间线 rect 与
+    条带截图，离线不可构造；本文件的几何用例（端点对齐 / 缩放漏数 / 合并比）因此
+    把颜色固定成窄条噪声态，只考核 _grade_borders 的结论。
+    颜色判据本身由 test_judge_selection_by_color_* 与窄条放行用例覆盖。
+    """
+    monkeypatch.setattr(
+        ui_core, '_main_track_selection_state',
+        lambda _win, _ymid, half_h=18, seg_width=None:
+        (False, '主轨有 1 段未选中素材色（窄条噪声）', dict(_SEL_COLOR_NARROW_META)))
+
+
 def test_recognize_selection_uses_actual_single_segment_count(monkeypatch, tmp_path):
     """单集草稿的两条白边就是完整全选，不能落入默认的至少两段判据。"""
     win = object()
@@ -85,6 +107,7 @@ def test_single_track_selection_rejects_only_missing_segments(
     monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
     monkeypatch.setattr(ui_track_ops.pyautogui, 'press', lambda *_args: None)
     monkeypatch.setattr(ui_track_ops.pyautogui, 'hotkey', lambda *_args: None)
+    _patch_selection_color_narrow_noise(monkeypatch)   # 放行权交给端点对齐
 
     assert ui_core.select_main_track(
         settle=0, win=win, main_row={'ymid': 100}, expect_segments=1) is expected_ok
@@ -107,9 +130,16 @@ def test_single_track_selection_rejects_only_missing_segments(
         (32, [246, 304, 1967], None, 60, False),
         # bounds=None 降级 + draft=None → 失败
         (32, [246, 304, 1967], None, None, False),
-        # 合并比 >3.0 防伪通过：exp=61, segs=10, 端点对齐, ratio=6.1 > 3.0 → 失败
+        # 合并比 >3.0 但 draft 真值与 exp 一致 → 大集数缩放漏数，放行
+        # （2026-12 破庙收徒 268 集事故：segs 只数到 5，合并比 53.6，实为重跑全失败）
         (10, [246, 320, 400, 520, 650, 800, 1000, 1200, 1500, 1800, 1967],
-         (246, 1967, 'ok'), 61, False),
+         (246, 1967, 'ok'), 61, True),
+        # 合并比 >3.0 且 draft 段数对不上 → 无真值兜底，仍硬拦截防伪
+        (10, [246, 320, 400, 520, 650, 800, 1000, 1200, 1500, 1800, 1967],
+         (246, 1967, 'ok'), 60, False),
+        # 合并比 >3.0 且 draft=None → 无真值兜底，仍硬拦截
+        (10, [246, 320, 400, 520, 650, 800, 1000, 1200, 1500, 1800, 1967],
+         (246, 1967, 'ok'), None, False),
     ])
 def test_select_main_track_zoom_leak_fallback(
         monkeypatch, observed_segments, line_xs, bounds, draft_n, expected_ok):
@@ -132,6 +162,7 @@ def test_select_main_track_zoom_leak_fallback(
     monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
     monkeypatch.setattr(ui_track_ops.pyautogui, 'press', lambda *_args: None)
     monkeypatch.setattr(ui_track_ops.pyautogui, 'hotkey', lambda *_args: None)
+    _patch_selection_color_narrow_noise(monkeypatch)   # 放行权交给描边几何
 
     assert ui_core.select_main_track(
         settle=0, win=win, main_row={'ymid': 100}, expect_segments=61) is expected_ok
@@ -181,6 +212,24 @@ def test_grade_borders_single_segment(monkeypatch):
     assert ok is False
 
 
+def test_grade_borders_large_episode_zoom_merge():
+    """2026-12 破庙收徒事故复现：exp=268 缩放后 segs=5，合并比 53.6，
+    但 draft 真值 268==exp + 右端对齐 → 必须放行（像素漏数是缩放假象）。"""
+    # bounds 用 4 元组（带素材段列表）走语义漏选判定，与生产口径一致
+    bounds = (205, 1970, '内容 x=[205,1970] 宽 1765px', [(205, 1970)])
+    line_xs = [205, 540, 980, 1420, 1700, 1970]   # 6 条白线 → 5 段，铺满内容宽
+    ok, why = ui_core._grade_borders(
+        segs=5, line_xs=line_xs, exp=268,
+        bounds=bounds, draft_n=268, win=None)
+    assert ok is True, why
+    assert '兜底放行' in why
+    # 同像素但 draft 真值缺失 → 无兜底，仍硬拦截
+    ok2, why2 = ui_core._grade_borders(
+        segs=5, line_xs=line_xs, exp=268,
+        bounds=bounds, draft_n=None, win=None)
+    assert ok2 is False, why2
+
+
 def test_select_main_track_none_exp_degrades_to_draft(monkeypatch):
     """expect_segments=None 时再读 draft，读不到 → 不放行。"""
     win = object()
@@ -204,6 +253,94 @@ def test_select_main_track_none_exp_degrades_to_draft(monkeypatch):
 
     assert ui_core.select_main_track(
         settle=0, win=win, main_row={'ymid': 100}, expect_segments=None) is False
+
+
+# ── 主轨选中态「颜色判据」（_judge_selection_by_color，纯像素、可离线构造）──
+
+def _main_track_band(width=400, height=36, bg=(248, 248, 248)):
+    """主轨行条带：默认整条中性白（实测全选色 RGB≈248,248,248）。"""
+    band = np.zeros((height, width, 3), dtype=np.uint8)
+    band[:, :] = bg
+    return band
+
+
+def _patch_select_track_geometry(monkeypatch, segs, line_xs, bounds, draft_n=1):
+    """select_main_track 的几何/键盘取证全打桩（只留颜色判据由用例自己给）。"""
+    monkeypatch.setattr(ui_core, 'get_window_rect', lambda _win: (0, 0, 200, 200))
+    monkeypatch.setattr(ui_core, 'require_maximized',
+                        lambda _win, expect_rect=None: (True, expect_rect, False))
+    monkeypatch.setattr(ui_core, 'ensure_keyboard_focus', lambda _win: True)
+    monkeypatch.setattr(ui_core, '_read_playhead_timecode',
+                        lambda _win: ('00:00:00:00', '00000000', ''))
+    monkeypatch.setattr(ui_core, '_main_outline_segments',
+                        lambda _win, _ymid: (segs, line_xs, ''))
+    monkeypatch.setattr(ui_core, '_main_track_content_bounds',
+                        lambda _win, _ymid: bounds)
+    monkeypatch.setattr(ui_core, '_read_draft_main_segments', lambda: draft_n)
+    monkeypatch.setattr(ui_core, 'op_mark', lambda *_args: None)
+    monkeypatch.setattr(ui_core, 'dprint', lambda *_args: None)
+    monkeypatch.setattr(ui_core.time, 'sleep', lambda _seconds: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'press', lambda *_args: None)
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'hotkey', lambda *_args: None)
+
+
+def test_judge_selection_by_color_flags_narrow_strip_at_dense_segments():
+    """121 段（段宽≈14.5px）时 70px 彩色窄条仍被判成"未选中素材色"。
+
+    该形态是白描边与缩略图混叠，颜色判据本身证伪不了；放行要看几何证据。
+    """
+    band = _main_track_band()
+    band[:, 200:270] = (40, 160, 120)          # 70px 青绿窄条（五灵根废体实测同形）
+
+    ok, why, meta = ui_core._judge_selection_by_color(band, seg_width=14.5)
+
+    assert ok is False
+    assert '未选中素材色' in why
+    assert meta['min_run_px'] == 44            # max(30, 3×14.5) → 最小 run 随段宽放大
+    assert meta['worst_run_px'] == 70
+    assert meta['neutral_ratio'] > 0.8         # 整条绝大部分仍是选中白
+    assert meta['width'] == 400
+
+
+def test_select_main_track_passes_on_narrow_color_noise_with_geometry(monkeypatch):
+    """颜色失败仅是窄条噪声（中性 85% / 最宽 70px≤视宽 10%）+ 几何通过 → 放行。"""
+    win = object()
+    _patch_select_track_geometry(monkeypatch, segs=4, line_xs=[240, 254],
+                                 bounds=(240, 254, 'ok'), draft_n=1)
+    monkeypatch.setattr(
+        ui_core, '_main_track_selection_state',
+        lambda *_a, **_k: (False, '主轨有 1 段未选中素材色（窄条噪声）',
+                           dict(_SEL_COLOR_NARROW_META)))
+
+    assert ui_core.select_main_track(
+        settle=0, win=win, main_row={'ymid': 100}, expect_segments=1) is True
+
+
+def test_judge_selection_by_color_rejects_fully_colored_track():
+    """整条青绿（中性占比 0）是真漏选：不能因为"没有成片彩色段"以外的原因放过。"""
+    band = _main_track_band(bg=(30, 140, 110))
+
+    ok, why, meta = ui_core._judge_selection_by_color(band, seg_width=14.5)
+
+    assert ok is False
+    assert meta['neutral_ratio'] == 0.0
+    assert meta['worst_run_px'] == 400         # 整条一个彩色 run
+    assert '未选中素材色' in why
+
+
+def test_select_main_track_rejects_fully_colored_track_even_if_geometry_passes(monkeypatch):
+    """真漏选（整条青绿）不许用几何兜底放行：安全门禁不能被几何证据绕过。"""
+    win = object()
+    _patch_select_track_geometry(monkeypatch, segs=4, line_xs=[240, 254],
+                                 bounds=(240, 254, 'ok'), draft_n=1)
+    monkeypatch.setattr(
+        ui_core, '_main_track_selection_state',
+        lambda *_a, **_k: (False, '主轨有 1 段未选中素材色（整条青绿）',
+                           {'neutral_ratio': 0.0, 'worst_run_px': 1800,
+                            'width': 1800, 'min_run_px': 44, 'sel_ref_lum': 93}))
+
+    assert ui_core.select_main_track(
+        settle=0, win=win, main_row={'ymid': 100}, expect_segments=1) is False
 
 
 def test_layout_uses_workdir_draft_name_without_mtime_guess(monkeypatch, tmp_path):
@@ -367,21 +504,29 @@ def _wait_for_artifacts(monkeypatch, video_segments, file_count):
     monkeypatch.setattr(ui_vocal_separate, '_vocal_alg_artifacts',
                         lambda: (file_count, float(file_count)))
     monkeypatch.setattr(ui_vocal_separate, 'dprint', lambda *args: None)
+    # 本组用例只考核「产物完整性 = 主轨段数×2」这一判据：产物数恒定（既不长也不齐）
+    # 的场景由停滞看门狗负责判死（见 test_vocal_stall_watchdog_raises_*），
+    # 这里把停滞阈值放大到硬上限之外，让流程走软上限→硬上限的"仍未齐 → 返回 False"。
+    monkeypatch.setattr(ui_vocal_separate, '_STALL_SECS', 10 ** 9)
     return ui_vocal_separate._wait_vocal_done_by_artifacts(45)
 
 
-@pytest.mark.parametrize('video_segments,file_count,expected_done,expected_files', [
-    (2, 3, False, 4),
-    (2, 4, True, 4),
-    (0, 4, False, 0),
-])
+@pytest.mark.parametrize(
+    'video_segments,file_count,expected_done,expected_files,expected_mb', [
+        (2, 3, False, 4, 3.0),
+        (2, 4, True, 4, 4.0),
+        (0, 4, False, 0, 4.0),
+    ])
 def test_vocal_artifacts_require_complete_expected_stable_set(
-        monkeypatch, video_segments, file_count, expected_done, expected_files):
-    done, files, expected = _wait_for_artifacts(monkeypatch, video_segments, file_count)
+        monkeypatch, video_segments, file_count,
+        expected_done, expected_files, expected_mb):
+    done, files, expected, mb = _wait_for_artifacts(
+        monkeypatch, video_segments, file_count)
 
     assert done is expected_done
     assert files == file_count
     assert expected == expected_files
+    assert mb == expected_mb
 
 
 def test_vocal_expected_recovers_after_transient_draft_read_failure(monkeypatch):
@@ -393,7 +538,48 @@ def test_vocal_expected_recovers_after_transient_draft_read_failure(monkeypatch)
     monkeypatch.setattr(ui_vocal_separate, '_vocal_alg_artifacts', lambda: (4, 4.0))
     monkeypatch.setattr(ui_vocal_separate, 'dprint', lambda *args: None)
 
-    assert ui_vocal_separate._wait_vocal_done_by_artifacts(45) == (True, 4, 4)
+    # expected 由 0 恢复到 4 时已过了部分主预算，靠 D 的 60s 稳定宽限走完 30s 判据
+    assert ui_vocal_separate._wait_vocal_done_by_artifacts(45) == (True, 4, 4, 4.0)
+
+
+def test_vocal_reached_at_timeout_gets_stability_grace(monkeypatch):
+    """D: 主预算到点时产物数已齐、但还没走完 30s 稳定窗 → 追加 60s 宽限，不判失败。
+
+    旧逻辑（无宽限）在主循环结束后直接 return False；本用例主预算 25s 内 4/4 已齐，
+    稳定窗在 t≈40s 才满足，必须靠宽限窗救回。
+    """
+    clock = _FakeClock()
+    monkeypatch.setattr(ui_vocal_separate, 'time', clock)
+    monkeypatch.setattr(ui_vocal_separate, '_draft_video_segment_count', lambda: 2)
+    monkeypatch.setattr(ui_vocal_separate, '_vocal_alg_artifacts', lambda: (4, 4.0))
+    monkeypatch.setattr(ui_vocal_separate, 'dprint', lambda *args: None)
+
+    done, files, expected, mb = ui_vocal_separate._wait_vocal_done_by_artifacts(25)
+    assert done is True
+    assert (files, expected, mb) == (4, 4, 4.0)
+    # 稳定窗在宽限期内才满足：主预算 25s 不够走完 30s，时钟必已推进到 ≥40s
+    assert clock.time() >= 40.0
+
+
+def test_vocal_stall_watchdog_judges_frozen_artifacts_as_dead(monkeypatch):
+    """产物停在 3/4 且 300s 无增长 → 判“分离线程已死”并抛错，不是默默继续等。
+
+    2026-12-15 混沌事故：产物 1 分钟后停在 5/524，窗口仍 Responding，白等 73 分钟。
+    软上限只是“到点还有进展就顺延”，僵死必须由停滞看门狗收口。
+    """
+    clock = _FakeClock()
+    monkeypatch.setattr(ui_vocal_separate, 'time', clock)
+    monkeypatch.setattr(ui_vocal_separate, '_draft_video_segment_count', lambda: 2)
+    monkeypatch.setattr(ui_vocal_separate, '_vocal_alg_artifacts', lambda: (3, 3.0))
+    monkeypatch.setattr(ui_vocal_separate, 'dprint', lambda *args: None)
+    monkeypatch.setattr(ui_vocal_separate, '_check_hung_and_raise', lambda *_a: None)
+    monkeypatch.setattr(ui_vocal_separate, 'save_evidence', lambda *_a, **_k: None)
+    monkeypatch.setattr(ui_vocal_separate, '_safe_ui_call', lambda *_a, **_k: False)
+
+    with pytest.raises(ui_vocal_separate.JianyingHungError) as ei:
+        ui_vocal_separate._wait_vocal_done_by_artifacts(45)
+    assert '停滞' in str(ei.value)
+    assert '3/4' in str(ei.value)
 
 
 def _verify_with_row(monkeypatch, tmp_path, expected_overrides, actual_overrides):
@@ -504,6 +690,53 @@ def test_scroll_all_modes_fail_is_reported(monkeypatch):
     assert [t['mode'] for t in r2['tried']] == ['scrollbar', 'wheel']
 
 
+def test_scroll_waits_and_retries_cursor_move(monkeypatch):
+    moves, sleeps, wheels = [], [], []
+    checks = iter([False, False, True])
+    monkeypatch.setattr(ui_track_ops, '_scroll_anchor', lambda _tr: (100, 120))
+    monkeypatch.setattr(ui_track_ops, '_timeline_top_bands', lambda *_a: {'ok': False})
+    monkeypatch.setattr(ui_track_ops, '_scroll_delivery_problem', lambda *_a: '')
+    monkeypatch.setattr(ui_track_ops, '_cursor_at', lambda *_a: next(checks))
+    monkeypatch.setattr(ui_track_ops, '_cursor_pos', lambda: (90, 95))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'moveTo',
+                        lambda x, y: moves.append((x, y)))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'scroll',
+                        lambda *a, **k: wheels.append((a, k)))
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda s: sleeps.append(s))
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+
+    result = ui_track_ops._scroll_once(object(), 'down', 'wheel', (0, 0, 500, 300))
+
+    assert result['sent'] is True
+    assert moves == [(100, 120)] * 3
+    assert sleeps == [0.15] * 3
+    assert len(wheels) == 1
+
+
+def test_scroll_cursor_failure_reports_target_and_actual(monkeypatch):
+    moves, wheels = [], []
+    monkeypatch.setattr(ui_track_ops, '_scroll_anchor', lambda _tr: (100, 120))
+    monkeypatch.setattr(ui_track_ops, '_timeline_top_bands', lambda *_a: {'ok': False})
+    monkeypatch.setattr(ui_track_ops, '_scroll_delivery_problem', lambda *_a: '')
+    monkeypatch.setattr(ui_track_ops, '_cursor_at', lambda *_a: False)
+    monkeypatch.setattr(ui_track_ops, '_cursor_pos', lambda: (90, 95))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'moveTo',
+                        lambda x, y: moves.append((x, y)))
+    monkeypatch.setattr(ui_track_ops.pyautogui, 'scroll',
+                        lambda *a, **k: wheels.append((a, k)))
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+
+    result = ui_track_ops._scroll_once(object(), 'down', 'wheel', (0, 0, 500, 300))
+
+    assert result['sent'] is False
+    assert result['actual'] == (90, 95)
+    assert 'target=(100,120)' in result['reason']
+    assert 'actual=(90, 95)' in result['reason']
+    assert len(moves) == 3
+    assert wheels == []
+
+
 def test_restore_marks_scroll_unavailable_instead_of_still_locked(monkeypatch):
     win = object()
     row = {'type': 'video', 'ymid': 100, 'hidden': False}
@@ -516,6 +749,10 @@ def test_restore_marks_scroll_unavailable_instead_of_still_locked(monkeypatch):
     monkeypatch.setattr(ui_track_ops, 'scan_tracks', lambda _w: ([row], img, 0, 0, 200, 300))
     monkeypatch.setattr(ui_track_ops, '_light_scan',
                         lambda _w: ([dict(row)], (0, 0, 200, 300), img, 0, 0))
+    # 覆盖预扫走条带轻扫（只数看得见几行）：给 1 行 < expected 2，证明"覆盖不足"
+    monkeypatch.setattr(ui_track_ops, '_strip_scan',
+                        lambda _w, _hint=None, _tr=None:
+                        ([dict(row)], (0, 0, 200, 300), img, 0, 0))
     monkeypatch.setattr(ui_track_ops, 'scroll_timeline_vertical',
                         lambda *a, **k: {'ok': False, 'mode': None,
                                          'tried': [], 'reason': 'all_modes_failed'})
@@ -531,6 +768,108 @@ def test_restore_marks_scroll_unavailable_instead_of_still_locked(monkeypatch):
     assert r['reason'] == 'scroll_unavailable'
     assert r['scroll_unavailable'] is True
     assert r['still_locked'] == []          # 不能报成"仍锁定"
+    assert r['prescan']['attempts'] == 3     # 持续失败才收口，不因单轮抖动终止
+
+
+def test_restore_retries_whole_prescan_before_clicking(monkeypatch):
+    win = object()
+    row = {'type': 'video', 'ymid': 100, 'hidden': False}
+    img = np.zeros((300, 200, 3), dtype=np.uint8)
+    prescans = []
+
+    def fake_prescan(_win, expected):
+        prescans.append(expected)
+        if len(prescans) == 1:
+            return {'ok': False, 'count': 0, 'steps': 1, 'ambiguous': False,
+                    'reason': 'scroll_not_delivered', 'scroll_dead': False}
+        return {'ok': True, 'count': 1, 'steps': 0, 'ambiguous': False,
+                'reason': 'ok', 'scroll_dead': False}
+
+    monkeypatch.setattr(ui_track_ops, '_prescan_track_coverage', fake_prescan)
+    monkeypatch.setattr(ui_track_ops, 'get_window_rect', lambda _w: (0, 0, 200, 300))
+    monkeypatch.setattr(ui_track_ops, '_ensure_geom', lambda *a: None)
+    monkeypatch.setattr(ui_track_ops, '_hdr_x', lambda v: v)
+    monkeypatch.setattr(ui_track_ops, '_draft_track_ledger', lambda: [])
+    monkeypatch.setattr(ui_track_ops, 'scan_tracks',
+                        lambda _w: ([dict(row)], img, 0, 0, 200, 300))
+    monkeypatch.setattr(ui_track_ops, '_light_scan',
+                        lambda _w: ([dict(row)], (0, 0, 200, 300), img, 0, 0))
+    monkeypatch.setattr(ui_track_ops, 'is_row_locked', lambda *a: False)
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+    monkeypatch.setattr(ui_calibration, 'get_param',
+                        lambda _s, key, default=None: 50 if key == 'lock_x' else default)
+
+    result = ui_track_ops.restore_all_tracks(win, max_rounds=1, expected_tracks=1)
+
+    assert prescans == [1, 1]
+    assert result['prescan']['attempts'] == 2
+    assert result['ok'] is True
+
+
+def _patch_restore_scan(monkeypatch):
+    """restore_all_tracks 的通用扫描 mock（不依赖真实 UI/几何）。"""
+    row = {'type': 'video', 'ymid': 100, 'hidden': False}
+    img = np.zeros((300, 200, 3), dtype=np.uint8)
+    monkeypatch.setattr(ui_track_ops, 'get_window_rect', lambda _w: (0, 0, 200, 300))
+    monkeypatch.setattr(ui_track_ops, '_ensure_geom', lambda *a: None)
+    monkeypatch.setattr(ui_track_ops, '_hdr_x', lambda v: v)
+    monkeypatch.setattr(ui_track_ops, '_draft_track_ledger', lambda: [])
+    monkeypatch.setattr(ui_track_ops, 'scan_tracks',
+                        lambda _w: ([dict(row)], img, 0, 0, 200, 300))
+    monkeypatch.setattr(ui_track_ops, '_light_scan',
+                        lambda _w: ([dict(row)], (0, 0, 200, 300), img, 0, 0))
+    monkeypatch.setattr(ui_track_ops, 'is_row_locked', lambda *a: False)
+    monkeypatch.setattr(ui_track_ops.time, 'sleep', lambda _s: None)
+    monkeypatch.setattr(ui_track_ops, 'dprint', lambda *a: None)
+    monkeypatch.setattr(ui_calibration, 'get_param',
+                        lambda _s, key, default=None: 50 if key == 'lock_x' else default)
+
+
+def test_restore_refocuses_when_scroll_not_delivered(monkeypatch):
+    """预扫因光标落不到锚点失败 → 重试前必须主动把剪映拉回前台。"""
+    win = object()
+    refocus = []
+    seq = iter([
+        {'ok': False, 'count': 0, 'steps': 1, 'ambiguous': False,
+         'reason': 'scroll_not_delivered', 'scroll_dead': False},
+        {'ok': True, 'count': 1, 'steps': 0, 'ambiguous': False,
+         'reason': 'ok', 'scroll_dead': False},
+    ])
+    monkeypatch.setattr(ui_track_ops, '_prescan_track_coverage',
+                        lambda _win, expected: next(seq))
+    monkeypatch.setattr(ui_track_ops, '_refocus_jianying',
+                        lambda _win: refocus.append(_win) or True)
+    _patch_restore_scan(monkeypatch)
+
+    result = ui_track_ops.restore_all_tracks(win, max_rounds=1, expected_tracks=1)
+
+    assert result['ok'] is True
+    assert refocus == [win]        # scroll_not_delivered 那一轮触发了一次重聚焦
+
+
+def test_restore_does_not_refocus_for_coverage_shortfall(monkeypatch):
+    """覆盖不足/滚不动等非光标失败 → 不触发重聚焦（避免无谓的窗口抖动）。"""
+    win = object()
+    refocus = []
+    seq = iter([
+        {'ok': False, 'count': 1, 'steps': 1, 'ambiguous': False,
+         'reason': 'coverage_insufficient', 'scroll_dead': False},
+        {'ok': False, 'count': 1, 'steps': 2, 'ambiguous': False,
+         'reason': 'coverage_insufficient', 'scroll_dead': False},
+        {'ok': False, 'count': 1, 'steps': 3, 'ambiguous': False,
+         'reason': 'coverage_insufficient', 'scroll_dead': False},
+    ])
+    monkeypatch.setattr(ui_track_ops, '_prescan_track_coverage',
+                        lambda _win, expected: next(seq))
+    monkeypatch.setattr(ui_track_ops, '_refocus_jianying',
+                        lambda _win: refocus.append(_win) or True)
+    _patch_restore_scan(monkeypatch)
+
+    result = ui_track_ops.restore_all_tracks(win, max_rounds=1, expected_tracks=7)
+
+    assert result['ok'] is False
+    assert refocus == []          # 覆盖不足从不触发重聚焦
 
 
 def test_restore_reflows_stale_hint_before_unlock(monkeypatch):
@@ -546,6 +885,14 @@ def test_restore_reflows_stale_hint_before_unlock(monkeypatch):
     monkeypatch.setattr(ui_track_ops, '_hdr_x', lambda v: v)
     monkeypatch.setattr(ui_track_ops, '_light_scan',
                         lambda _w: ([dict(fresh)], (0, 0, 200, 900), img, 0, 0))
+    # 行位置重排与"点击前重扫"都走条带轻扫（_strip_scan）：必须给出重排后的新 y，
+    # 否则重排拿不到行、旧 ymid=855 会被当成有效坐标。
+    monkeypatch.setattr(ui_track_ops, '_strip_scan',
+                        lambda _w, _hint=None, _tr=None:
+                        ([dict(fresh)], (0, 0, 200, 900), img, 0, 0))
+    # 点击后复检的像素取自 is_row_locked 打桩，不读真实屏幕
+    monkeypatch.setattr(ui_track_ops, '_icon_strip_img',
+                        lambda *_a: img)
     monkeypatch.setattr(ui_track_ops, 'scan_tracks',
                         lambda _w: ([dict(fresh)], img, 0, 0, 200, 900))
     monkeypatch.setattr(ui_track_ops, '_draft_track_count', lambda: 0)
@@ -757,8 +1104,11 @@ def test_recognize_timeout_rejects_only_one_added_chinese_track(monkeypatch, tmp
     existing = {'type': 'text', 'ymid': 100}
     added = {'type': 'text', 'ymid': 140}
     scans = iter([([existing],), ([existing],), ([existing, added],)])
-    text_counts = iter([10, 11])
-    english_counts = iter([0, 1])
+    # 轮询只走 _draft_counts（一次解析出 texts/英文两个数），_draft_texts_count /
+    # _draft_english_text_count 都委托它 → 打桩必须打在 _draft_counts 上，
+    # 否则会去读真实的 draft_content.json（机器上有活动草稿时结果不可控）。
+    # 前两次是识别前的基线取样（texts 10 / 英文 0），轮询里只多一条中文轨（11/1）。
+    draft_counts = [(10, 0), (10, 0), (11, 1)]
     record_calls = []
 
     monkeypatch.setattr(ui_recognize_translate, 'time', clock)
@@ -768,13 +1118,16 @@ def test_recognize_timeout_rejects_only_one_added_chinese_track(monkeypatch, tmp
                         lambda *args, **kwargs: (win, 'edit'))
     monkeypatch.setattr(ui_recognize_translate, 'ensure_maximized', lambda value: value)
     monkeypatch.setattr(ui_recognize_translate, 'scan_tracks', lambda _win: next(scans))
-    monkeypatch.setattr(ui_recognize_translate, '_draft_texts_count',
-                        lambda: next(text_counts))
-    monkeypatch.setattr(ui_recognize_translate, '_draft_english_text_count',
-                        lambda: next(english_counts))
+    monkeypatch.setattr(ui_recognize_translate, '_draft_counts',
+                        lambda: draft_counts.pop(0) if len(draft_counts) > 1
+                        else draft_counts[0])
     monkeypatch.setattr(ui_recognize_translate, '_cal', lambda _key, default: default)
     monkeypatch.setattr(ui_recognize_translate, '_record_subtitle_tracks',
                         lambda *args: record_calls.append(args))
+    # 清选择是真实 UI 动作（要时间线 rect + 背景像素 + 面板复核），不在本条判据范围内：
+    # 这里只钉住"只多出一条中文轨不算识别成功"。
+    monkeypatch.setattr(ui_recognize_translate, 'deselect_all',
+                        lambda _win: {'ok': True})
     monkeypatch.setattr(ui_recognize_translate, 'op_timeline', lambda *args: False)
 
     result = ui_recognize_translate.run_recognize_translate(

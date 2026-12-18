@@ -154,13 +154,20 @@ def _validate_export(exp, mode, job_index):
         _check(resolution in RESOLUTIONS, "bad_resolution",
                f"export.resolution 必须是 {RESOLUTIONS} 或 null",
                job_index, "export.resolution")
-    try:
-        timeout_min = int(exp.get("timeout_min") if exp.get("timeout_min") not in (None, "") else 60)
-    except (TypeError, ValueError):
-        _check(False, "bad_timeout", "export.timeout_min 必须是整数", job_index, "export.timeout_min")
-        timeout_min = 60
-    _check(1 <= timeout_min <= 600, "bad_timeout",
-           "export.timeout_min 应在 1–600 分钟", job_index, "export.timeout_min")
+    raw_t = exp.get("timeout_min")
+    timeout_min = None
+    if raw_t not in (None, ""):
+        try:
+            timeout_min = int(raw_t)
+        except (TypeError, ValueError):
+            _check(False, "bad_timeout", "export.timeout_min 必须是整数", job_index, "export.timeout_min")
+            timeout_min = None
+    if timeout_min is not None and not (1 <= timeout_min <= 600):
+        _check(False, "bad_timeout", "export.timeout_min 应在 1–600 分钟", job_index, "export.timeout_min")
+        timeout_min = None
+    # 留空/非法：UI 与 batch 均已统一为「停滞检测」——
+    # timeout_min 语义 = 零进展窗口下限（None 用各自默认：UI/batch 均 35min），
+    # 有进展就不杀、不按总时长限制（2026-12-16 统一，此前是总时长上限/自适应）。
     try:
         retries = int(exp.get("retries") if exp.get("retries") not in (None, "") else 2)
     except (TypeError, ValueError):

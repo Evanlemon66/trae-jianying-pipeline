@@ -493,6 +493,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/env/presets/detect":
                 qs = parse_qs(urlparse(self.path).query)
                 return self._json(envinit.detect_presets((qs.get("root") or [""])[0]))
+            if path == "/api/env/presets/canvas":
+                qs = parse_qs(urlparse(self.path).query)
+                return self._json(envinit.detect_preset_canvases((qs.get("root") or [""])[0]))
             if path == "/api/console/autostart":
                 return self._json(envinit.autostart_status())
             if path.startswith("/api/"):
@@ -528,6 +531,9 @@ class Handler(BaseHTTPRequestHandler):
                 n = _delete_manual_ops(body.get("ids") or [],
                                        all_=bool(body.get("all")))
                 return self._json({"ok": True, "deleted": n})
+            if path == "/api/runs/purge":
+                out = RUNNER.purge_old()
+                return self._json({"ok": True, "purged": out})
             if path.startswith("/api/runs/") and path.endswith("/delete"):
                 rid = path[len("/api/runs/"):-len("/delete")].strip("/")
                 out = RUNNER.delete_run(rid)
@@ -564,7 +570,8 @@ class Handler(BaseHTTPRequestHandler):
                 rec = RUNNER.get_run(rid)
                 if not rec:
                     return self._err("记录不存在", 404)
-                return self._json(RUNNER.rerun(rid, scope=(body or {}).get("scope") or "all"))
+                return self._json(RUNNER.rerun(rid, scope=(body or {}).get("scope") or "all",
+                                                job_id=(body or {}).get("job_id")))
             if path == "/api/run/export-only":
                 items = body.get("items")
                 if items:
@@ -598,6 +605,10 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/"):
                 return self._err("未知接口", 404)
             return self._text("Not Found", 404)
+        except runner_mod.RerunConflictError as e:
+            return self._json({"error": str(e),
+                               "conflict_run_id": e.conflict_run_id,
+                               "position": e.position, "running": e.running}, 409)
         except runner_mod.batch_contract.BatchContractError as e:
             return self._json({"error": str(e), "contract": e.to_dict()}, 400)
         except ValueError as e:

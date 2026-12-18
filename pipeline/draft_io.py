@@ -128,6 +128,59 @@ def _collect_violations(draft, where, out, depth=0):
                 mat["draft"], f"{where} > materials.drafts[{i}]", out, depth + 1)
 
 
+def relax_photo_durations(draft, _depth=0):
+    """把「图片素材」duration 抬到它实际被引用的末端（落盘前归一化）。
+
+    图片没有固有长度：pyJianYingDraft 建素材时按 3h=10800s 占位，剪映也按
+    material.duration 决定这段图能铺多长。整条时间线超过 3h（或裁剪/预设把
+    source 拉长）时，占位值就成了假天花板：
+      - 不变量把「一张图铺满全片」误判为越界，直接拒绝落盘（混沌灵根 2026-12-15）；
+      - 剪映会按占位时长把图轨提前截断，尾部没有预设层。
+    图片时长是纯元数据、可任意拉长，因此这里按引用末端抬高；视频/音频/文本
+    素材一律不动（它们的时长是真实事实，仍由不变量严格校验）。
+    返回被抬高的素材数。
+    """
+    mats = (draft.get("materials") or {}).get("videos") or []
+    photos = {m.get("id") for m in mats
+              if isinstance(m, dict) and m.get("id") and m.get("type") == "photo"}
+    fixed = 0
+    if photos:
+        fps = _fps_of(draft)
+        need = {}
+        for track in draft.get("tracks") or []:
+            for seg in track.get("segments") or []:
+                mid = seg.get("material_id")
+                if mid not in photos:
+                    continue
+                src = seg.get("source_timerange") or {}
+                tgt = seg.get("target_timerange") or {}
+                need[mid] = max(
+                    need.get(mid, 0),
+                    int(src.get("start") or 0) + int(src.get("duration") or 0),
+                    int(tgt.get("start") or 0) + int(tgt.get("duration") or 0),
+                )
+        for m in mats:
+            if not isinstance(m, dict) or m.get("id") not in need:
+                continue
+            want = ceil_to_frame_us(need[m["id"]], fps)
+            if want > int(m.get("duration") or 0):
+                m["duration"] = want
+                fixed += 1
+    # 组合片段的内层草稿有各自的坐标与素材表，递归处理
+    if _depth < 5:
+        for inner in (draft.get("materials") or {}).get("drafts") or []:
+            sub = inner.get("draft") if isinstance(inner, dict) else None
+            if isinstance(sub, dict):
+                fixed += relax_photo_durations(sub, _depth + 1)
+                inner_span = max(
+                    int((inner.get("duration") or 0)),
+                    int((sub.get("duration") or 0)),
+                )
+                if inner_span > int(inner.get("duration") or 0):
+                    inner["duration"] = inner_span
+    return fixed
+
+
 def assert_draft_invariants(draft, where="draft_content.json"):
     """落盘前不变量校验（所有 draft_content.json 写盘点的统一门禁）。
 
@@ -177,6 +230,9 @@ def write_draft_content(draft, path, *, job_dir=None, writer=None,
     返回实际生成的备份路径；未备份返回 None。
     """
     if validate:
+        # 先把图片素材的占位时长抬到实际引用末端，再做不变量校验：图片无固有
+        # 长度，占位 3h 不该成为「整片铺图」的假天花板（详见 relax_photo_durations）。
+        relax_photo_durations(draft)
         assert_draft_invariants(draft, where=path)
     bak = None
     if backup_suffix:

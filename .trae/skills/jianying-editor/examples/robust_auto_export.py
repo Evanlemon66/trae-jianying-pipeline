@@ -1080,6 +1080,79 @@ class Exporter:
         elapsed = _wait_edit_page(self, editor_s)
         dprint(f"成功进入编辑页 (耗时 {int(elapsed)}s)。")
 
+    def _snap_fail(self, tag=""):
+        """导出按钮定位失败时落一张全屏截图，补上「没有现场」的排查盲区。"""
+        ts = time.strftime('%Y%m%d_%H%M%S')
+        name = f"export_btn_fail_{ts}{tag}.png"
+        here = os.path.dirname(os.path.abspath(__file__))
+        cands = [os.path.join(here, '..', '..', '..', '..', 'pipeline_ui', 'logs'),
+                 os.path.join(os.getcwd(), 'logs'),
+                 os.environ.get('TEMP', '.')]
+        try:
+            from PIL import ImageGrab
+        except Exception as e:
+            dprint(f"  ⚠️ 失败现场截图不可用（PIL 缺失）: {e}")
+            return None
+        for d in cands:
+            try:
+                d = os.path.abspath(d)
+                os.makedirs(d, exist_ok=True)
+                p = os.path.join(d, name)
+                ImageGrab.grab(all_screens=True).save(p)
+                dprint(f"  📸 导出按钮失败现场已存: {p}")
+                return p
+            except Exception:
+                continue
+        dprint("  ⚠️ 失败现场截图未能保存（所有候选目录均失败）")
+        return None
+
+    def _find_export_btn(self, timeout=15, reconnect_every=3):
+        """轮询定位【导出】按钮：desc 优先、Name 兜底，期间定期重连 UIA。
+
+        2026-12-17：旧逻辑 desc 只等 1 秒、Name 兜底 0 秒。复用长时间运行的
+        实例（跑完整套流水线近 1 小时）时 UIA 元素树会陈旧，一次探测失败就
+        直接抛「找不到【导出】按钮」，白付一次强杀 + 80s 冷启动。
+        """
+        t0 = time.time()
+        n = 0
+        while time.time() - t0 < timeout:
+            n += 1
+            try:
+                btn = self.window.TextControl(
+                    searchDepth=5,
+                    Compare=ControlFinder.desc_matcher("MainWindowTitleBarExportBtn"))
+                if btn.Exists(0.5):
+                    dprint(f"  ✅ 导出按钮已定位（desc，第 {n} 次探测）")
+                    return btn
+                btn = self.window.TextControl(searchDepth=5, Name="导出")
+                if btn.Exists(0.5):
+                    dprint(f"  ✅ 导出按钮已定位（Name，第 {n} 次探测）")
+                    return btn
+            except Exception as e:
+                dprint(f"  ⚠️ 导出按钮探测异常（第 {n} 次）: {type(e).__name__}: {e}")
+            if reconnect_every and n % reconnect_every == 0:
+                try:
+                    self.connect(retry=False)
+                    dprint(f"  🔄 已重连 UIA（第 {n} 次探测后），刷新元素树")
+                except Exception as e:
+                    dprint(f"  ⚠️ 重连 UIA 失败: {type(e).__name__}: {e}")
+            time.sleep(1)
+        return None
+
+    def _hotkey_export(self):
+        """Ctrl+E 唤起导出弹窗（剪映原生快捷键，实测可用）。"""
+        try:
+            self.window.SetFocus()
+        except Exception:
+            pass
+        try:
+            import pyautogui
+            pyautogui.hotkey('ctrl', 'e')
+            dprint("  ⌨️ 已发送 Ctrl+E")
+        except Exception as e:
+            self._snap_fail("_hotkey")
+            raise Exception(f"Ctrl+E 唤起导出失败: {type(e).__name__}: {e}")
+
     def export(self, output_path, draft_name, resolution="1080P", framerate=None,
                expected_duration=None, move_output=False):
         """执行导出流程。
@@ -1099,15 +1172,16 @@ class Exporter:
         output_dir = os.path.dirname(os.path.abspath(output_path))
 
         # 2. 点击顶部【导出】按钮
-        export_btn = self.window.TextControl(searchDepth=5, Compare=ControlFinder.desc_matcher("MainWindowTitleBarExportBtn"))
-        if not export_btn.Exists(1):
-            export_btn = self.window.TextControl(searchDepth=5, Name="导出")
-        
-        if not export_btn.Exists(0):
-            raise Exception("找不到【导出】按钮。")
-            
-        export_btn.Click(simulateMove=False)
-        time.sleep(2) 
+        #    三段式（2026-12-17 改）：①15s 内轮询 + 每 3 次重连 UIA；
+        #    ②仍取不到 → Ctrl+E 原生快捷键兜底；③彻底失败先截图再抛异常。
+        export_btn = self._find_export_btn(timeout=15)
+        if export_btn is not None:
+            export_btn.Click(simulateMove=False)
+        else:
+            dprint("  ⌨️ UIA 未取到导出按钮 → 改用 Ctrl+E 快捷键兜底")
+            self._snap_fail("_before_hotkey")
+            self._hotkey_export()
+        time.sleep(2)
 
         # 3. 定位导出弹窗并抓取导出路径
         self.connect(retry=False)
@@ -1176,18 +1250,83 @@ class Exporter:
                 dprint(f"帧率设置失败: {e}")
 
         # 5. 点击【导出】确认按钮
-        confirm_btn = self.window.TextControl(searchDepth=8, Compare=ControlFinder.desc_matcher("ExportOkBtn"))
-        if not confirm_btn.Exists(0):
-            confirm_btn = self.window.ButtonControl(Name="导出")
-        
-        # 大草稿（上百集）弹窗渲染慢，确认按钮最多等 15s，找到就立即点
-        deadline = time.time() + 15
-        while not confirm_btn.Exists(0.5):
-            if time.time() >= deadline:
-                raise Exception("无法在导出弹窗中找到确认按钮（已等待 15s）。")
+        #    2026-12-17：三次尝试全死在「找不到确认按钮」，而循环内零日志，
+        #    无法区分"弹窗没开"和"控件没匹配"。改为：
+        #      ① 四种匹配（Text/Button × desc≈ExportOk / Name≈导出 / Name≈开始导出）
+        #      ② 循环内每 3s 打一条（剩余时间 + 前台窗口标题）
+        #      ③ 等不到 → Enter 兜底（导出弹窗默认焦点就在确认按钮）
+        #      ④ 抛异常前落截图
+        def _fg_title():
+            try:
+                import win32gui
+                h = win32gui.GetForegroundWindow()
+                return (win32gui.GetWindowText(h) or '')[:30] or 'unknown'
+            except Exception:
+                return '?'
 
-        dprint("确认导出...")
-        confirm_btn.Click(simulateMove=False)
+        def _pick_confirm():
+            makers = (
+                lambda: self.window.TextControl(
+                    searchDepth=8, Compare=ControlFinder.desc_matcher("ExportOk")),
+                lambda: self.window.ButtonControl(
+                    searchDepth=8, Compare=ControlFinder.desc_matcher("ExportOk")),
+                lambda: self.window.ButtonControl(searchDepth=8, Name="导出"),
+                lambda: self.window.ButtonControl(searchDepth=8, Name="开始导出"),
+            )
+            for maker in makers:
+                try:
+                    c = maker()
+                    if c.Exists(0.3):
+                        return c
+                except Exception:
+                    continue
+            return None
+
+        deadline = time.time() + 15
+        confirm_btn = None
+        t_last = 0.0
+        while time.time() < deadline:
+            confirm_btn = _pick_confirm()
+            if confirm_btn is not None:
+                dprint(f"  ✅ 确认按钮已定位（剩余 {max(0, int(deadline - time.time()))}s）")
+                break
+            if time.time() - t_last >= 3:
+                t_last = time.time()
+                dprint(f"  ...等待导出弹窗/确认按钮（剩余 {max(0, int(deadline - time.time()))}s）"
+                       f" 前台={_fg_title()}")
+            time.sleep(0.5)
+
+        if confirm_btn is not None:
+            dprint("确认导出...")
+            confirm_btn.Click(simulateMove=False)
+        else:
+            dprint("  ⌨️ 未能取到确认按钮 → 发送 Enter 兜底")
+            try:
+                import pyautogui
+                pyautogui.press('enter')
+                time.sleep(3)
+            except Exception as e:
+                dprint(f"  ⚠️ Enter 兜底失败: {type(e).__name__}: {e}")
+            # Enter 若生效，弹窗会关闭（视为已确认）；若 6s 后弹窗仍在则再点一次。
+            # 两种情况都不抛异常 —— 后续导出进度有停滞看门狗兜底，误杀代价更大。
+            still = None
+            t_end = time.time() + 6
+            while time.time() < t_end:
+                still = _pick_confirm()
+                if still is None:
+                    break
+                time.sleep(0.5)
+            if still is not None:
+                dprint("  ⚠️ Enter 后弹窗仍在 → 再点一次确认按钮")
+                try:
+                    still.Click(simulateMove=False)
+                    time.sleep(2)
+                except Exception as e:
+                    dprint(f"  ⚠️ 二次点击确认失败: {type(e).__name__}: {e}")
+                    _snap_fail("_confirm")
+            else:
+                dprint("  ✅ Enter 后弹窗已关闭（视为已确认导出）")
+                _snap_fail("_confirm_ok")
         _TASK["stage"] = "导出中"
         _flow(f"确认导出，开始编码（分辨率 {resolution or '沿用当前设置'}）")
 

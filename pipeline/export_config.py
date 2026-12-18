@@ -28,6 +28,41 @@ CONFIG_PATH = os.path.join(_HERE, "presets.json")
 # 同一条提示每进程只打一次，避免 watcher 每轮轮询刷屏
 _WARNED = set()
 
+# UI 自动化「策略参数」白名单：只允许时间/次数/倍率类键从 presets.json 的 ui_tuning 读取。
+# 坐标/像素阈值（eye_x、blue_on_min、checkbox_offset…）永远不在此列——它们随分辨率/DPI/
+# 剪映版本变化，只允许存在 ui_calibration.json（带环境指纹），否则换机器会带着错的绝对
+# 坐标去误点。白名单外的键一律忽略并告警一次。
+UI_TUNING_KEYS = frozenset({
+    'export_stall_min', 'export_stall_poll_s',
+    'confirm_poll_timeout', 'confirm_unresponsive_grace_ratio',
+    'uia_connect_timeout', 'uia_rect_timeout',
+    'hang_cpu_quiet_s', 'hang_cpu_sample_s', 'hang_streak', 'hang_min_interval',
+    'ui_call_timeout', 'vocal_stall_secs', 'vocal_reached_grace',
+    'vocal_settle_grace',
+    'vocal_min_timeout', 'vocal_done_timeout', 'vocal_appear_timeout',
+    'timeline_ready_timeout', 'uia_probe_timeout', 'revive_task_timeout',
+    'hang_freeze_samples', 'hang_freeze_sample_s', 'hang_freeze_after_s',
+})
+
+
+def get_ui_tuning(key, default=None):
+    """读 presets.json → ui_tuning.<key>（策略参数）；白名单外的键一律忽略并返回 default。"""
+    if key not in UI_TUNING_KEYS:
+        if key not in _WARNED:
+            _WARNED.add(key)
+            print(f"[presets] ui_tuning.{key} 不在白名单内，已忽略"
+                  f"（坐标/像素类请写 ui_calibration.json）")
+        return default
+    try:
+        with open(CONFIG_PATH, encoding='utf-8') as f:
+            raw = json.load(f)
+    except Exception:
+        return default
+    sec = raw.get('ui_tuning')
+    if isinstance(sec, dict) and sec.get(key) is not None:
+        return sec[key]
+    return default
+
 
 class ConfigError(ValueError):
     """配置缺失或无效：带 key、当前值与修复提示。"""

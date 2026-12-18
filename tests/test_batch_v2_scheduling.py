@@ -292,6 +292,31 @@ def test_failed_rerun_creates_new_parent_with_only_failed_jobs(console, tmp_path
     assert new["jobs"][0]["series_dir"] == run["jobs"][0]["series_dir"]
 
 
+def test_failed_rerun_with_job_id_reruns_only_that_child(console, tmp_path, monkeypatch):
+    """行内「重新执行」指定 job_id：两部都失败时，只重跑被点中的那一条。"""
+    run = _capture_batch(console, console.normalize(_payload(tmp_path)), monkeypatch)
+    _run_fake_batch(console, None, monkeypatch, ["failed", "failed"])
+    monkeypatch.setattr(console, "_enqueue", lambda new: new)
+    target = run["jobs"][1]["id"]
+    new = console.rerun(run["id"], scope="failed", job_id=target)
+    assert new["rerun_of"] == run["id"]
+    assert len(new["jobs"]) == 1
+    # 物化参数取自原批次同序号的 job（index 对齐），即第二部剧
+    assert new["jobs"][0]["series_dir"] == run["jobs"][1]["series_dir"]
+
+
+def test_failed_rerun_with_job_id_rejects_non_failed_child(console, tmp_path, monkeypatch):
+    """指定了 job_id 但该子任务已成功 / 不存在 → 拒绝，避免误重跑成功剧。"""
+    run = _capture_batch(console, console.normalize(_payload(tmp_path)), monkeypatch)
+    _run_fake_batch(console, None, monkeypatch, ["failed", "succeeded"])
+    monkeypatch.setattr(console, "_enqueue", lambda new: new)
+    succeeded_id = run["jobs"][1]["id"]
+    with pytest.raises(ValueError):
+        console.rerun(run["id"], scope="failed", job_id=succeeded_id)
+    with pytest.raises(ValueError):
+        console.rerun(run["id"], scope="failed", job_id="no-such-job")
+
+
 def test_reconcile_unknown_pid_start_window_never_restarts_job(console, tmp_path, monkeypatch):
     run = _capture_batch(console, console.normalize(_payload(tmp_path)), monkeypatch)
     run["status"] = "running"

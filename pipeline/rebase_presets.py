@@ -16,6 +16,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 _REPO = os.path.dirname(_HERE)
@@ -73,6 +74,62 @@ def _draft_duration_s(draft_name):
         return None
 
 
+def _tuning(key, default):
+    """读 presets.json → ui_tuning.<key>（白名单策略参数）；失败/未配用 default。"""
+    try:
+        from export_config import get_ui_tuning
+        v = get_ui_tuning(key, default)
+        return default if v is None else v
+    except Exception:
+        return default
+
+
+# 导出「停滞检测」：有进展就不杀（与 pipeline_ui/ui_pipeline.py、
+# pipeline/batch_runner.py 同口径）。不按总时长截断，慢机器/长剧只要还在写盘就一直导。
+# 真卡死由导出器自带看门狗先判（出产物后 180s、启动最长 1800s 无增长），
+# 本窗口只兜「子进程整体冻死」的极小概率场景，故须 > 1800s。
+_EXPORT_STALL_MIN_S = float(_tuning('export_stall_min', 35)) * 60
+_EXPORT_STALL_POLL_S = float(_tuning('export_stall_poll_s', 5))
+
+
+def _export_stall_metrics(draft_name, out_path, export_root=None):
+    """导出进展指标 {名: 数值}，任一变化即算有进展。
+    用「变化」而非「增大」，兼容重导出时体积/百分比归零重置（也是活动）。"""
+    m = {}
+    bundle = os.path.dirname(out_path)
+    cands = [out_path + '.progress.json',
+             os.path.join(bundle, draft_name + '.progress.json'),
+             os.path.join(os.path.dirname(bundle),
+                          os.path.basename(bundle) + '.progress.json')]
+    if export_root:
+        cands.append(os.path.join(export_root, draft_name + '.progress.json'))
+    for p in cands:
+        try:
+            if not os.path.isfile(p):
+                continue
+            with open(p, encoding='utf-8') as f:
+                rec = json.load(f)
+        except Exception:
+            continue
+        if not isinstance(rec, dict):
+            continue
+        for key, name in (('size', 'jsize'), ('exported_mb', 'mb'),
+                          ('percent_value', 'pct')):
+            try:
+                v = float(rec[key])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if v > 0:
+                m[name] = v
+        break
+    try:
+        if os.path.isfile(out_path):
+            m['mp4'] = float(os.path.getsize(out_path))
+    except OSError:
+        pass
+    return m
+
+
 def _cleanup_export_timeout(proc):
     """超时后定向停止剪映与包装进程；任一状态无法确认都返回 False。"""
     confirmed = True
@@ -118,14 +175,26 @@ def _export(draft_name, export_dir=None, export_timeout_min=None, retries=None):
         cmd += ["--expect-duration", ("%g" % expect_s)]
     print(f"\n🎬 导出: {draft_name} → {out}"
           + (f"（草稿 {expect_s}s，预估约 {expect_s * 1.05:.0f} MB）" if expect_s else ""))
-    timeout_s = float(export_timeout_min) * 60 if export_timeout_min is not None else None
+    # 停滞检测（与 UI/batch 统一）：有进展就不杀，不按总时长截断。
+    # export_timeout_min 语义 = 零进展窗口下限（None 用默认 _EXPORT_STALL_MIN_S）。
+    stall_s = max(_EXPORT_STALL_MIN_S,
+                  float(export_timeout_min) * 60
+                  if export_timeout_min is not None else 0.0)
+    print(f"  导出停滞窗口 {stall_s/60:g}min（有进展就不杀，零进展才判卡死）")
     proc = subprocess.Popen(cmd)
-    try:
-        return proc.wait(timeout=timeout_s) == 0
-    except subprocess.TimeoutExpired:
-        print(f"❌ 导出超时（{export_timeout_min} 分钟）: {draft_name}")
-        # None = 清理未确认；main 用专用退出码阻止 UI 继续下一克隆版。
-        return False if _cleanup_export_timeout(proc) else None
+    prev_metrics = {}
+    last_change = time.time()
+    while proc.poll() is None:
+        cur = _export_stall_metrics(draft_name, out, export_dir)
+        if any(prev_metrics.get(k) != cur[k] for k in cur):
+            last_change = time.time()
+        prev_metrics = cur
+        if time.time() - last_change >= stall_s:
+            print(f"❌ 导出停滞（{stall_s/60:g}min 零进展）: {draft_name}")
+            # None = 清理未确认；main 用专用退出码阻止 UI 继续下一克隆版。
+            return False if _cleanup_export_timeout(proc) else None
+        time.sleep(_EXPORT_STALL_POLL_S)
+    return proc.returncode == 0
 
 
 def main():

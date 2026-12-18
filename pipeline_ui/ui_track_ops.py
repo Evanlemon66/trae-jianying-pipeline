@@ -119,16 +119,60 @@ def get_window_rect(win):
     return WL, WT, int(wr.right) - WL, int(wr.bottom) - WT
 
 
-def get_timeline_rect(win) -> Optional[Tuple[int, int, int, int]]:
+# 时间线 rect 缓存（2026-12-17 性能改造）：
+# 编辑页 UIA 全树 171 节点、遍历一次实测 4.3-4.9s，而 MainTimeLineRoot 的 rect
+# 在同一次编辑会话里只随窗口尺寸变化（面板是悬浮层，不改变 rect 左缘：
+# 全程实测 TR_L=13）。缓存键与 _HDR_KEY 同口径（窗口矩形），TTL 默认 8s
+# （ui_calibration scan.timeline_rect_ttl 可调）；取不到 rect 时只缓存 1s，
+# 免得"时间线稍后才渲染好"被 8s 的错误缓存挡住。
+_TR_CACHE = {}
+_TR_TTL_DEFAULT = 8.0
+_TR_TTL_MISS = 1.0
+
+
+def _tr_key(win):
+    """rect 缓存键：(hwnd, WL, WT, WW, WH)。取窗口矩形失败时退化为只用 hwnd。"""
+    try:
+        return (int(getattr(win, 'NativeWindowHandle', 0) or 0),) + tuple(get_window_rect(win))
+    except Exception:
+        return (int(getattr(win, 'NativeWindowHandle', 0) or 0),)
+
+
+def invalidate_timeline_rect(win=None):
+    """丢 rect 缓存（窗口/布局变化、连扫不到行时调用）。"""
+    if win is None:
+        _TR_CACHE.clear()
+    else:
+        _TR_CACHE.pop(_tr_key(win), None)
+
+
+def get_timeline_rect(win, ttl=None) -> Optional[Tuple[int, int, int, int]]:
+    """时间线 rect（MainTimeLineRoot），带缓存：见 _TR_CACHE 注释。
+
+    ttl=0 强制重取。调用方拿到 rect 后应原样复用，别再逐次重取。
+    """
+    key = _tr_key(win)
+    if ttl is None:
+        try:
+            ttl = float(get_param('scan', 'timeline_rect_ttl', _TR_TTL_DEFAULT))
+        except Exception:
+            ttl = _TR_TTL_DEFAULT
+    now = time.time()
+    hit = _TR_CACHE.get(key)
+    if hit and (now - hit[0]) <= (ttl if hit[1] else _TR_TTL_MISS):
+        return hit[1]
+    rect = None
     nodes = _find_nodes_by_desc(win, 'maintimelineroot')
     for n in nodes:
         try:
             r = n.BoundingRectangle
             if r.right - r.left > 400:
-                return (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                rect = (int(r.left), int(r.top), int(r.right), int(r.bottom))
+                break
         except Exception:
             pass
-    return None
+    _TR_CACHE[key] = (now, rect)
+    return rect
 
 
 def get_eye_x(WL, WW):
@@ -243,15 +287,17 @@ def count_blue(img, WL, WT, WW, ymid) -> int:
 # ============ 类型分类（片段颜色 + UIA 细分）============
 def classify_row_color(img, WL, WT, ymid, TR_L) -> Optional[str]:
     """
-    采样该行片段区域主导色调：
+    采样该行片段区域主导色调，**只用于判定字幕轨**：
       字幕轨片段 = 橙红 (R 显著大于 G/B) → 'text'
-      视频/音频片段 = 青 (G/B >= R)       → 'nontext'
-      无明显片段（行被隐藏/空白）          → None
+      其余一律 'nontext'（不再区分 video / audio）
+
+    ⚠️ 2026-12-17 去掉 audio 判定：旧规则「深蓝 RGB(29,65,98) = 分离音频轨」把
+    青绿色调的**视频**缩略图判成了音频轨（丹途仙路实测 RGB(1,77,82)，B-R=+81、
+    G-R=+76），导致主轨丢失 + 布局自检硬失败。缩略图颜色由素材画面决定，
+    本质无法反推轨道类型；类型改由 UIA 判定，猜不出就 unknown。
     """
     # S1-6：颜色判据阈值可校准（calibration track_classify.*；缺省=硬编码实测值，行为不变）
     text_margin = float(get_param('track_classify', 'text_r_over_gb', 40))
-    audio_b_margin = float(get_param('track_classify', 'audio_b_over_r', 30))
-    audio_g_margin = float(get_param('track_classify', 'audio_g_over_r', 20))
     x0 = (TR_L - WL) + int(round(60 * _HDR_SCALE))
     x1 = min((TR_L - WL) + int(round(560 * _HDR_SCALE)), img.shape[1])
     if x1 <= x0:
@@ -265,14 +311,173 @@ def classify_row_color(img, WL, WT, ymid, TR_L) -> Optional[str]:
     # 字幕橙红实测 R-G≈67/R-B≈82；暖色视频缩略图 R-G≈16/R-B≈20；阈值 40 区分
     if r_m > g_m + text_margin and r_m > b_m + text_margin:
         return 'text'
-    # 分离音频轨片段 = 深蓝（实测 RGB(29,65,98)：B-R≈+69, G-R≈+36）→ 'audio'
-    # 视频缩略图偏灰 B-R≈0，不会误判
-    if b_m > r_m + audio_b_margin and g_m > r_m + audio_g_margin:
-        return 'audio'
     return 'nontext'
 
 
-def classify_track_ys(win) -> List[Tuple[str, float]]:
+# 轨道类型聚类缓存（2026-12-17 性能改造）：全树遍历一次实测 4.7-5.3s，
+# 而"哪一行是什么类型"在一次编辑会话内不变（新轨出现时行数会变 → 键变 → 自动重取，
+# 覆盖 人声分离加音频轨 / 识别字幕加 2 条 text 轨 两种真实变化）。
+_TYPE_CACHE = {}
+_TYPE_TTL = 90.0
+
+
+def invalidate_track_types():
+    _TYPE_CACHE.clear()
+
+
+# ============ 行类型提示：draft tracks 事实源（三道门 + 自动回退）============
+# 2026-12-17 性能改造（#1 低风险版）：
+#   问题：scan_tracks 每步都调 classify_track_ys() 走 UIA 全树，268 段草稿实测
+#         单次 50–110s（≈24ms/节点），是 [extract] 阶段 956s 的最大头。
+#   方案：用 draft_content.json 的 tracks 作为"行类型提示"，**只在三道门全过时**
+#         采用，任何一条不满足就退回原 UIA 路径（行为与改造前逐字一致）：
+#     ① 轨道数 == 像素扫描行数，且 draft 字幕轨数 == 像素橙红字幕行数；
+#     ② 字幕轨以像素为准：像素判 text 的行一律 text，且映射必须让这些位置
+#        正好落在 draft 的 text 轨上（对不上 → 不采用，绝不覆盖像素结论）；
+#     ③ 映射方向不写死：正序/反序各算一遍，**只有唯一自洽那个**才采用
+#        （两边都自洽或都不自洽 → 回退 UIA）。数组顺序约定靠证据投票，不靠假设。
+#   词表与改造前一致（text/audio/video/unknown）；sticker 等归入 video（同为预设轨，
+#   点击/隐藏语义一致）。
+_TYPE_HINT_CACHE = {}
+_HINT_LOG_SIG = None
+
+
+def _draft_tracks_cached():
+    """[(type, n_segments)]（draft 数组顺序）＋失败原因。按 (路径,mtime,size) 缓存。
+
+    解析成本实测 43MB / 0.74s，远低于一次 UIA 全树（50s+），且文件不变时命中缓存。
+    """
+    from ui_extract_audio import _draft_path
+    p = _draft_path()
+    try:
+        st = os.stat(p)
+        key = (p, getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)), st.st_size)
+    except Exception as e:
+        return None, f'draft 不可读({type(e).__name__})'
+    hit = _TYPE_HINT_CACHE.get(key)
+    if hit is not None:
+        return hit, ''
+    try:
+        import io as _io
+        d = json.load(_io.open(p, encoding='utf-8'))
+        trs = [(str(t.get('type') or ''), len(t.get('segments') or []))
+               for t in (d.get('tracks') or [])]
+    except Exception as e:
+        return None, f'draft 解析失败({type(e).__name__})'
+    if len(_TYPE_HINT_CACHE) > 4:
+        _TYPE_HINT_CACHE.clear()
+    _TYPE_HINT_CACHE[key] = trs
+    return trs, ''
+
+
+def _norm_track_type(t: str) -> str:
+    """draft 轨道类型 → 现有行类型词表（text/audio/video）。"""
+    if t == 'text':
+        return 'text'
+    if t == 'audio':
+        return 'audio'
+    return 'video'
+
+
+def _type_hint_topdown(n_rows: int, text_mask: List[bool]):
+    """draft tracks → 屏幕自上而下的行类型列表；不可靠时返回 (None, 原因)。
+
+    调用方必须把 None 当作"回退 UIA"，不得自己猜。
+    """
+    global _HINT_LOG_SIG
+    trs, why = _draft_tracks_cached()
+    if not trs:
+        return None, why
+    if len(trs) != n_rows:
+        return None, f'轨道数不等({len(trs)}≠{n_rows})'
+    arr = [_norm_track_type(t) for t, _n in trs]
+    n_pix_text = sum(1 for m in text_mask if m)
+    if arr.count('text') != n_pix_text:
+        return None, f'字幕轨数不等(draft={arr.count("text")}≠像素={n_pix_text})'
+    cands = []
+    for name, seq in (('反序', list(reversed(arr))), ('正序', list(arr))):
+        if all(seq[i] == 'text' for i in range(n_rows) if text_mask[i]):
+            cands.append((name, seq))
+    pos = [i for i, m in enumerate(text_mask) if m]
+    if len(cands) != 1 and cands and not pos:
+        # 第二证据（仅当没有像素字幕可投票时启用）：主轨恒在最底行是
+        # find_main_track 的既有几何约定，据此看"段数唯一最多的 track"
+        # 落在数组首（→数组自底向上→屏幕顺序=反序）还是数组尾（→正序）。
+        # 证据不唯一（并列/在中间）→ 不回退猜测，交给 UIA。
+        segs = [n for _t, n in trs]
+        mx = max(segs)
+        if segs.count(mx) == 1:
+            i_main = segs.index(mx)
+            want = '反序' if i_main == 0 else ('正序' if i_main == n_rows - 1 else None)
+            if want:
+                cands = [c for c in cands if c[0] == want]
+                if cands:
+                    dprint(f"  🧭 映射方向依据主轨证据：段数最多({mx})的 track 在数组"
+                           f"{'首' if i_main == 0 else '尾'} → {want}")
+    if len(cands) != 1:
+        return None, f'映射不唯一自洽(字幕行={pos},候选={[c[0] for c in cands]})'
+    name, seq = cands[0]
+    sig = (n_rows, tuple(seq), name)
+    if sig != _HINT_LOG_SIG:
+        _HINT_LOG_SIG = sig
+        dprint(f"  🧭 行类型取自 draft tracks（映射={name}，{n_rows} 轨）："
+               f"{'/'.join(seq)}（跳过 UIA 全树）")
+    return seq, ''
+
+
+def _cap_pixel_text(prelim):
+    """像素字幕行数 > draft 文本轨数时，只认最靠上的 N 行，其余降级为 video。
+
+    2026-12-18 事故（五灵根废体）：draft 只有 4 轨 video/video/sticker/video（无 text 轨），
+    但 classify_row_color 把 sticker 轨（ymid=1046）判成 text —— 贴纸的橙红色与字幕条
+    同色，颜色上无法区分。若不修正，_cluster_text_rows 的"顶部 text 簇"会把贴纸轨并进
+    字幕簇，[6] 阶段"只隐藏中文轨"时贴纸被一直留在隐藏态（成品丢贴纸）。
+
+    只在**轨道数一致**时才裁剪（关键安全条件）：
+      - 一致 → draft 与界面同步，pixel 的 text 就是误判，按 draft 的文本轨数裁剪；
+      - 不一致（如字幕轨刚识别完还没落盘）→ 不动，保留 pixel 结论走 UIA 路径，
+        避免把真的字幕轨降级成 video（那会让成品带硬字幕）。
+    保留"最靠上"的 N 行：剪映字幕轨恒在预设轨之上，贴纸/视频轨恒在下方。
+    """
+    if not prelim:
+        return prelim
+    trs, _why = _draft_tracks_cached()
+    if not trs or len(trs) != len(prelim):
+        return prelim
+    n_text = sum(1 for t, _n in trs if _norm_track_type(t) == 'text')
+    idx = [i for i, p in enumerate(prelim) if p['pix_text']]
+    if len(idx) <= n_text:
+        return prelim
+    keep = set(idx[:n_text])
+    dropped = []
+    for i in idx:
+        if i not in keep:
+            prelim[i]['pix_text'] = False
+            dropped.append(prelim[i]['ymid'])
+    dprint(f"  ⚠️ 像素字幕行 {len(idx)} 条 > draft 文本轨 {n_text} 条（轨道数一致）→ "
+           f"只认最靠上的 {n_text} 行，其余降级 video：ymid={dropped}")
+    return prelim
+
+
+def classify_track_ys(win, n_rows=None) -> List[Tuple[str, float]]:
+    """带缓存的类型聚类（口径见 _classify_track_ys_uncached）。
+
+    n_rows：当前亮度检测出的行数，用于把"行结构变了"纳入缓存键；
+    取不到行数时传 0（与真实行数不同 → 单独一条缓存，不会串味）。
+    """
+    key = (_tr_key(win), get_timeline_rect(win), int(n_rows or 0))
+    now = time.time()
+    hit = _TYPE_CACHE.get(key)
+    if hit and (now - hit[0]) <= _TYPE_TTL:
+        return hit[1]
+    out = _classify_track_ys_uncached(win)
+    if len(_TYPE_CACHE) > 8:
+        _TYPE_CACHE.clear()
+    _TYPE_CACHE[key] = (now, out)
+    return out
+
+
+def _classify_track_ys_uncached(win) -> List[Tuple[str, float]]:
     """
     扫描时间线片段，按 Y 聚类成 (类型, y_center) 列表，按 y 排序。
     类型: 'video' | 'audio' | 'text'（字幕片段 UIA 不稳定，仅作细分参考）
@@ -330,6 +535,7 @@ def scan_tracks(win) -> Tuple[list, np.ndarray, int, int, int, int]:
     tr = get_timeline_rect(win)
     if not tr:
         dprint("scan_tracks: 找不到 MainTimeLineRoot")
+        invalidate_timeline_rect(win)
         _set_header_geom(win, WL, None, WW, WT, WH)   # 兜底：origin=窗口左缘
         return [], None, WL, WT, WW, 0
     TR_T, TR_B = tr[1], tr[3]
@@ -338,11 +544,34 @@ def scan_tracks(win) -> Tuple[list, np.ndarray, int, int, int, int]:
     img = np.array(capture_region(WL, WT, WW, WH))
     raw_rows = detect_track_rows(img, WL, WT, WW, TR_T, TR_B, tr[0], _HDR_SCALE)
 
-    # UIA 优先（video/audio 检测稳定）；UIA 无信息时用颜色判 text
-    type_ys = classify_track_ys(win)
-    rows = []
+    # 先出像素行（颜色只判字幕 + 眼睛状态），再尝试用 draft tracks 定类型；
+    # 提示不可靠 → 完整走改造前的 UIA 路径（三道门见 _type_hint_topdown）
+    prelim = []
     for a, b in raw_rows:
         ymid = (a + b) // 2
+        prelim.append({
+            'y_top': a, 'y_bot': b, 'ymid': ymid,
+            'pix_text': classify_row_color(img, WL, WT, ymid, tr[0]) == 'text',
+            'hidden': is_row_hidden(img, WL, WT, WW, ymid),
+        })
+    # 像素字幕误判裁剪（贴纸轨橙红与字幕条同色，见 _cap_pixel_text）
+    prelim = _cap_pixel_text(prelim)
+    hint, hint_why = _type_hint_topdown(len(prelim), [p['pix_text'] for p in prelim])
+    if hint is not None:
+        return ([{'type': hint[i], 'y_top': p['y_top'], 'y_bot': p['y_bot'],
+                  'ymid': p['ymid'], 'hidden': p['hidden']}
+                 for i, p in enumerate(prelim)],
+                img, WL, WT, WW, get_eye_x(WL, WW))
+    if hint_why and prelim:
+        dprint(f"  ↪️ 行类型提示不可用（{hint_why}）→ 回退 UIA 全树")
+
+    # ---- 以下为改造前的 UIA 路径（保留对照，提示不可用时逐字生效）----
+    # UIA 优先（video/audio 检测稳定）；UIA 无信息时用颜色判 text
+    # n_rows 进类型缓存键：行结构一变（加音频轨/加字幕轨）就重取，不吃旧缓存
+    type_ys = classify_track_ys(win, n_rows=len(prelim))
+    rows = []
+    for p in prelim:
+        ymid = p['ymid']
         uia_cat = None
         best_d = 30
         for t, ty in type_ys:
@@ -355,19 +584,15 @@ def scan_tracks(win) -> Tuple[list, np.ndarray, int, int, int, int]:
         elif uia_cat == 'text':
             cat = 'text'
         else:
-            color_cat = classify_row_color(img, WL, WT, ymid, tr[0])
-            if color_cat == 'text':
-                cat = 'text'
-            elif color_cat == 'audio':
-                cat = 'audio'
-            elif color_cat == 'nontext':
-                cat = 'video'
-            else:
-                cat = 'unknown'
+            # 方案A（2026-12-17）：UIA 没给类型时，颜色**只判字幕**（橙红稳定），
+            # 不再由颜色推断 video/audio —— 青绿素材会被误判成音频轨（见
+            # classify_row_color 注释）。猜不出就是 unknown，布局自检对 unknown
+            # 只 warn 不硬失败；主轨定位也改成了几何法（find_main_track）。
+            cat = 'text' if p['pix_text'] else 'unknown'
         rows.append({
             'type': cat,
-            'y_top': a, 'y_bot': b, 'ymid': ymid,
-            'hidden': is_row_hidden(img, WL, WT, WW, ymid),
+            'y_top': p['y_top'], 'y_bot': p['y_bot'], 'ymid': ymid,
+            'hidden': p['hidden'],
         })
     return rows, img, WL, WT, WW, get_eye_x(WL, WW)
 
@@ -493,6 +718,35 @@ def _click_icon(win, x, y) -> bool:
             time.sleep(0.15)
             u.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0003)   # 取消置顶
     return True
+
+
+def _refocus_jianying(win) -> bool:
+    """best-effort 把剪映拉回前台。
+
+    光标落不到滚动锚点（scroll_not_delivered / cursor_not_at_anchor）大多不是
+    坐标算错，而是前台被别的应用抢走：moveTo 到位后瞬间被系统/别的窗口挪走，
+    0.15s 后的读回就判未到位。重试前先把剪映激活回前台，比盲目重扫同一个失焦
+    状态更可能恢复。复用 _click_icon 验证过的置顶激活绕法；任何异常都吞掉，
+    绝不阻断主流程，拿不到 hwnd 直接返回 False。
+    """
+    u = ctypes.windll.user32
+    try:
+        hwnd = int(getattr(win, 'NativeWindowHandle', 0) or 0)
+    except Exception:
+        hwnd = 0
+    if not hwnd:
+        return False
+    try:
+        if u.GetForegroundWindow() == hwnd:
+            return True
+        u.SetWindowPos(hwnd, -1, 0, 0, 0, 0, 0x0003)   # HWND_TOPMOST, NOSIZE|NOMOVE
+        u.BringWindowToTop(hwnd)
+        u.SetForegroundWindow(hwnd)
+        time.sleep(0.15)
+        u.SetWindowPos(hwnd, -2, 0, 0, 0, 0, 0x0003)   # 取消置顶
+        return True
+    except Exception:
+        return False
 
 
 def _set_row_hidden(win, eye_x, ymid, want_hidden: bool, label="", max_retry=10) -> bool:
@@ -671,6 +925,52 @@ def _light_scan(win):
     return rows, tr, img, WL, WT
 
 
+def _icon_strip_img(win, WL, WT, WW, WH):
+    """只截时间线左侧图标列条带（整窗高）。
+
+    为什么截条带：行检测/隐藏判定/锁定判定全部只读 x∈[0,140 逻辑px] 的图标列，
+    全窗截图 0.07s 本来就是廉价项，真正贵的是 UIA 取 rect（4.5s）。
+    条带 + rect 缓存后，单次扫描降到 ~0.02s，可以代替逐行 _light_scan。
+    口径不变：截图起点 = 窗口左缘、高度 = 整窗，所以图内 x/y 下标仍是
+    "窗口相对"，detect_track_rows / is_row_hidden / is_row_locked 可原样复用。
+    """
+    w = min(int(WW), max(int(round(260 * _HDR_SCALE)), int(_hdr_x(140)) + 10))
+    return np.array(capture_region(WL, WT, w, WH))
+
+
+def _strip_scan(win, rows_hint=None, tr=None):
+    """条带轻扫：返回 (rows, tr, img, WL, WT)。行类型沿用 rows_hint（自己不跑 UIA 聚类）。
+
+    与 _light_scan 的区别只有一个：不截全窗、不重新枚举 UIA（rect 走缓存）。
+    rows_hint 只用于把"这一行是什么类型"接续下来，探测到的 y/隐藏态仍以本次实测为准。
+    """
+    WL, WT, WW, WH = get_window_rect(win)
+    tr = tr or get_timeline_rect(win)
+    if not tr:
+        invalidate_timeline_rect(win)
+        tr = get_timeline_rect(win, ttl=0)
+    if not tr:
+        return [], None, None, WL, WT
+    try:
+        _set_header_geom(win, WL, tr[0], WW, WT, WH)
+        img = _icon_strip_img(win, WL, WT, WW, WH)
+        spans = detect_track_rows(img, WL, WT, WW, tr[1], tr[3], tr[0], _HDR_SCALE)
+    except Exception as e:
+        dprint(f"  ⚠️ 条带行检测失败: {e}")
+        return [], tr, None, WL, WT
+    rows = []
+    for a, b in spans:
+        ymid = (a + b) // 2
+        cat = 'unknown'
+        if rows_hint:
+            cand = min(rows_hint, key=lambda r: abs(r['ymid'] - ymid))
+            if abs(cand['ymid'] - ymid) <= 40:
+                cat = cand.get('type') or 'unknown'
+        rows.append({'type': cat, 'y_top': a, 'y_bot': b, 'ymid': ymid,
+                     'hidden': is_row_hidden(img, WL, WT, WW, ymid)})
+    return rows, tr, img, WL, WT
+
+
 def _ymid_present(ymid, spans, tol=6) -> bool:
     """ymid 是否落在某个已检测到的行带内（容差 tol）"""
     return any(a - tol <= int(ymid) <= b + tol for a, b in spans)
@@ -758,16 +1058,24 @@ def _root_hwnd(h) -> int:
         return 0
 
 
-def _cursor_at(x, y, tol=3) -> bool:
-    """系统光标是否已落在 (x, y)（±tol）；用于确认 moveTo 真的生效。"""
+def _cursor_pos():
+    """读取系统光标坐标；API 异常返回 None（由调用方决定是否放行）。"""
     try:
         class POINT(ctypes.Structure):
             _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
         p = POINT()
         ctypes.windll.user32.GetCursorPos(ctypes.byref(p))
-        return abs(int(p.x) - int(x)) <= tol and abs(int(p.y) - int(y)) <= tol
+        return int(p.x), int(p.y)
     except Exception:
+        return None
+
+
+def _cursor_at(x, y, tol=3) -> bool:
+    """系统光标是否已落在 (x, y)（±tol）；用于确认 moveTo 真的生效。"""
+    pos = _cursor_pos()
+    if pos is None:
         return True     # API 异常时不误判为未送达
+    return abs(pos[0] - int(x)) <= tol and abs(pos[1] - int(y)) <= tol
 
 
 def _scroll_delivery_problem(win, x, y, tr) -> str:
@@ -797,8 +1105,37 @@ def _scroll_delivery_problem(win, x, y, tr) -> str:
     except Exception:
         h = 0
     if not (h == hwnd or (h and _root_hwnd(h) == hwnd)):
-        return f'point_not_on_jianying(hwnd_at_point={h})'
+        # 2026-12-17：只打 hwnd 无法定位是谁在遮挡。实测命中窗口是
+        # MiniHomePagePro.exe 的 'RocketView'（62x225 小窗压在音频面板滚动条上），
+        # 导致 scrollbar/wheel 两种模态全部 not_delivered。这里补上进程名与标题。
+        _who = ''
+        try:
+            import win32gui
+            import win32process
+            import psutil
+            _title = (win32gui.GetWindowText(h) or '')[:40]
+            _, _pid = win32process.GetWindowThreadProcessId(h)
+            _pname = psutil.Process(_pid).name() if _pid else '?'
+            _r = win32gui.GetWindowRect(h)
+            _who = f' title={_title!r} proc={_pname} pid={_pid} rect={_r}'
+        except Exception:
+            pass
+        return f'point_not_on_jianying(hwnd_at_point={h}{_who})'
     return ''
+
+
+def _point_owned(win, x, y) -> bool:
+    """该屏幕点是否真的属于剪映窗口（顶层祖先比对）。API 异常时放行（不误判）。"""
+    hwnd = int(getattr(win, 'NativeWindowHandle', 0) or 0)
+    if not hwnd:
+        return True
+    try:
+        class POINT(ctypes.Structure):
+            _fields_ = [('x', ctypes.c_long), ('y', ctypes.c_long)]
+        h = int(ctypes.windll.user32.WindowFromPoint(POINT(int(x), int(y))) or 0)
+    except Exception:
+        return True
+    return h == hwnd or (h and _root_hwnd(h) == hwnd)
 
 
 def _scroll_once(win, direction, mode, tr):
@@ -809,6 +1146,13 @@ def _scroll_once(win, direction, mode, tr):
         调用方必须记 not_sent，不能当成"执行了但零位移"；
       - sent=True  → 事件已发出，是否有位移由调用方用 _light_scan 前后比对。
     未知模态仍抛 ValueError（配置错误，不是送达问题）。
+
+    2026-12-17：落点归属自选。实测 MiniHomePagePro.exe 的 'RocketView'
+    小窗（2468,630)-(2561,968）长驻在时间线右缘，scrollbar 模态固定落点
+    (right-10, top+60) 正好被它压住 → 每次上滚都 not_delivered 白试一轮。
+    改为在候选落点里挑"确实归剪映"的那个：scrollbar 先换抓取端（上/下镜像），
+    再向右缘内侧微移；wheel 依次向时间线中部内移。全都归别人的话仍按原落点
+    上报 not_sent（不伪装成功）。
     """
     left, top, right, bottom = (int(v) for v in tr[:4])
     down = direction == 'down'
@@ -818,25 +1162,58 @@ def _scroll_once(win, direction, mode, tr):
         y, adjusted = _avoid_icon_row(_timeline_top_bands(win, tr), y)
         if adjusted:
             dprint(f"  ⚠️ wheel 落点落在图标行内，已下移到 y={y}（标尺带）")
+        # 轮子落点内移候选（避开右缘常驻悬浮窗）
+        span = max(1, right - left)
+        primary = x
+        for cand in (primary, right - span // 4, left + span // 2, left + span // 3):
+            if _point_owned(win, cand, y):
+                if cand != primary:
+                    dprint(f"  📌 wheel 落点被遮挡 → 内移 x={primary} → {cand}")
+                x = cand
+                break
     elif mode == 'scrollbar':
-        x = right - 10
         bands = _timeline_top_bands(win, tr)
-        y = (bottom - 60) if down else (top + 60)
-        y_to = (bottom - 160) if down else (top + 160)
-        y, a1 = _avoid_icon_row(bands, y)
-        y_to, a2 = _avoid_icon_row(bands, y_to)
-        if a1 or a2:
-            dprint(f"  ⚠️ scrollbar 落点落在图标行内，已下移：{y}→{y_to}")
+        ys = [((bottom - 60), (bottom - 160))] if down else [((top + 60), (top + 160))]
+        ys.append(((top + 60), (top + 160)) if down else ((bottom - 60), (bottom - 160)))
+        xs = [right - 10, right - 16, right - 22, right - 30]
+        chosen = None
+        for (gy, ty) in ys:
+            gy, a1 = _avoid_icon_row(bands, gy)
+            ty, a2 = _avoid_icon_row(bands, ty)
+            if a1 or a2:
+                dprint(f"  ⚠️ scrollbar 落点落在图标行内，已下移：{gy}→{ty}")
+            for cx in xs:
+                if _point_owned(win, cx, gy):
+                    chosen = (cx, gy, ty)
+                    break
+            if chosen:
+                break
+        if chosen:
+            x, y, y_to = chosen
+            if (x, y) != (right - 10, (bottom - 60) if down else (top + 60)):
+                dprint(f"  📌 scrollbar 落点被遮挡 → 改用 ({x},{y})→拖到 ({x},{y_to})")
+        else:
+            x = right - 10
+            y = (bottom - 60) if down else (top + 60)
+            y_to = (bottom - 160) if down else (top + 160)
+            dprint(f"  ⚠️ scrollbar 候选落点全部归其它窗口（遮挡）→ 仍按原落点上报")
     else:
         raise ValueError(f'未知滚动模态 {mode}')
 
     why = _scroll_delivery_problem(win, x, y, tr)
     if why:
         return {'sent': False, 'reason': why, 'x': x, 'y': y}
-    pyautogui.moveTo(x, y)
-    if not _cursor_at(x, y):
-        return {'sent': False, 'reason': f'cursor_not_at_anchor({x},{y})',
-                'x': x, 'y': y}
+    actual = None
+    for attempt in range(1, 4):
+        pyautogui.moveTo(x, y)
+        time.sleep(0.15)   # 等 Windows 完成异步光标移动，再读取位置
+        if _cursor_at(x, y):
+            break
+        actual = _cursor_pos()
+        dprint(f"  ⚠️ 光标未到位（第 {attempt}/3 次）：目标=({x},{y})，实际={actual}")
+    else:
+        reason = f'cursor_not_at_anchor(target=({x},{y}), actual={actual}, attempts=3)'
+        return {'sent': False, 'reason': reason, 'x': x, 'y': y, 'actual': actual}
 
     if mode == 'wheel':
         pyautogui.scroll(-600 if down else 600, x=x, y=y)
@@ -1275,7 +1652,10 @@ def _reflow_rows(win, rows, tr=None):
     这是"解锁点了没反应、复检仍锁定"的主因。
     返回 (new_rows, drifted, img, WT)；检测不到行时原样返回 drifted=False。
     """
-    fresh, tr2, img, WL, WT = _light_scan(win)
+    # 2026-12-17 性能改造：改走 _strip_scan（条带截图 + rect 缓存 ~0.02s）；
+    # 旧实现 _light_scan 单次 4.6-5.3s，逐行/逐轮调用是 extract 阶段的主要开销。
+    fresh, tr2, img, WL, WT = _strip_scan(win, rows)
+    # fresh, tr2, img, WL, WT = _light_scan(win)   # 旧实现（保留对照）
     tr = tr or tr2
     if not fresh:
         return rows, False, img, WT
@@ -1413,7 +1793,11 @@ def _restore_dirty_row(win, kind, y_prev, rows_hint, lock_x, eye_x,
 
     while res['attempts'] < max_attempts:
         WL, WT, WW, WH = get_window_rect(win)
-        fresh, _tr, img, _wl, _wt = _light_scan(win)
+        # 2026-12-17 性能改造：点击前重扫改走 _strip_scan（条带截图 + rect 缓存，
+        # ~0.02s），原来是 _light_scan（全窗截图 + UIA 取 rect，实测 4.6-5.3s）。
+        # 判据完全没变：仍是"重扫定位该行 → 用扫描到的 ymid 点 → 点后复检"。
+        fresh, _tr_now, img, _wl, _wt = _strip_scan(win, rows_hint)
+        # fresh, _tr, img, _wl, _wt = _light_scan(win)   # 旧实现（保留对照）
         if not fresh or img is None:
             res['reason'] = 'no_image'
             return res
@@ -1454,11 +1838,28 @@ def _restore_dirty_row(win, kind, y_prev, rows_hint, lock_x, eye_x,
             res['reason'] = 'not_foreground'
             return res
 
-        time.sleep(0.5 if kind == 'lock' else 0.7)
-        img2 = np.array(capture_region(WL, WT, WW, WH))
-        if _row_target_state(img2, WL, WT, WW, kind, target):
+        # 点击后复检（2026-12-17 性能改造）：
+        # 原来「固定 sleep 0.5/0.7 → 一次全窗截图判定」，翻转没抓到就整轮重扫
+        # （再吃 4.6s 的 _light_scan）→ 单行慢行 10s、但日志里最终都是 already/flipped
+        # （说明点击其实生效了，只是复检取样太早）。
+        # 改为条带截图轮询（单次 ~0.02s）：每 120ms 取一次，最多 20 次（≈2.4s），
+        # 一翻转立刻返回；真的不翻转才进下一轮重扫。
+        # 实测（2026-12-17 冒烟）：点击→隐藏态翻转 0.63s 被检出，旧实现固定
+        # 0.5s + 一次取样正好卡在临界点 → 常判"未翻转"白跑一轮。
+        flipped = False
+        for _ in range(20):
+            time.sleep(0.12)
+            img2 = _icon_strip_img(win, WL, WT, WW, WH)
+            if _row_target_state(img2, WL, WT, WW, kind, target):
+                flipped = True
+                break
+        if flipped:
             res.update(ok=True, reason='flipped')
             return res
+        # 旧实现（保留对照）：time.sleep(0.5 if kind == 'lock' else 0.7)
+        #                    img2 = np.array(capture_region(WL, WT, WW, WH))
+        #                    if _row_target_state(img2, WL, WT, WW, kind, target):
+        #                        res.update(ok=True, reason='flipped'); return res
         # 未翻转：下一轮循环重扫，若行又漂移会重新对齐（①），否则继续判不响应（②）
 
     res['reason'] = 'unresponsive'
@@ -1493,10 +1894,31 @@ def _count_distinct_ys(ys, tol=10) -> List[float]:
     return out
 
 
+_SIG_CACHE = {}   # (path, mtime_ns, size) -> sig
+
+
 def _draft_sig_now():
-    """当前草稿的破坏性签名（复用 ui_extract_audio 的读取口径与字段）。"""
+    """当前草稿的破坏性签名（复用 ui_extract_audio 的读取口径与字段）。
+
+    2026-12-17 性能改造：按 (路径, mtime_ns, size) 缓存。draft_content.json 实测
+    19.4MB / 解析一次 0.27s，而主轨守卫是**逐行**调用的（8 行 = 2.2s）。
+    文件没变 → 签名必然相同，缓存与重读语义完全等价（不会放宽任何判据）。
+    """
     from ui_extract_audio import _draft_sig, _draft_path
-    return _draft_sig(_draft_path())
+    p = _draft_path()
+    try:
+        st = os.stat(p)
+        key = (p, getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)), st.st_size)
+    except Exception:
+        return _draft_sig(p)      # 拿不到文件属性就不缓存（不猜）
+    hit = _SIG_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
+    sig = _draft_sig(p)
+    if len(_SIG_CACHE) > 4:
+        _SIG_CACHE.clear()
+    _SIG_CACHE[key] = dict(sig)
+    return sig
 
 
 def _main_track_guard(before_sig, tag):
@@ -1538,17 +1960,16 @@ def _prescan_track_coverage(win, expected_tracks, max_steps=12) -> dict:
 
     主轨硬保护：预扫每滚一步都比对草稿签名，主轨段数下降立即抛错中止。
     """
-    rows, _img, _wl, _wt, _ww, _eye = scan_tracks(win)
+    # 2026-12-17 性能改造：预扫只数"看得见几行"，不需要 UIA 类型聚类 →
+    # 用 _strip_scan（0.02s）替代 scan_tracks（8.7s）。
+    rows, _tr, _img, _wl, _wt = _strip_scan(win)
+    # rows, _img, _wl, _wt, _ww, _eye = scan_tracks(win)   # 旧实现（保留对照）
     if not rows:
         return {'ok': False, 'count': 0, 'steps': 0, 'ambiguous': False,
                 'reason': 'no_rows', 'scroll_dead': False}
-    before_sig = None
-    try:
-        before_sig = _draft_sig_now()
-        dprint(f"  主轨守卫: 预扫前 主轨 {before_sig['main_segments']} 段 / "
-               f"videos {before_sig['n_videos']}")
-    except Exception as e:
-        dprint(f"  ⚠️ 主轨守卫取样失败（预扫前）: {type(e).__name__}: {e}")
+    # 2026-12-17 性能改造（#3 主轨守卫每步只 1 次）：预扫**只滚不点**，物理上不可能
+    # 破坏主轨（唯一能改轨道的是点击），所以这里不再取签名、也不再每滚一步比对——
+    # 守卫留给真正会点击的 restore_all_tracks（恢复前取样 + 恢复后复核）。
     acc = [float(r['ymid']) for r in rows]
     uniq = _count_distinct_ys(acc)
     dprint(f"  覆盖预扫起点: 本屏 {len(rows)} 行，累计不同行 "
@@ -1585,7 +2006,6 @@ def _prescan_track_coverage(win, expected_tracks, max_steps=12) -> dict:
             dprint(f"  覆盖预扫[{direction}] 滚不动（{rr.get('reason')}）→ 该端到头")
             continue
         moved_any = True
-        _main_track_guard(before_sig, f'覆盖预扫[{direction}]第{steps}步')
         rows, _img, _wl, _wt, _ww, _eye = scan_tracks(win)
         if not rows:
             continue
@@ -1675,7 +2095,21 @@ def restore_all_tracks(win, max_rounds=6, scan_hint=None, expected_tracks=None) 
     prescan = {'ok': True, 'count': 0, 'steps': 0, 'ambiguous': False,
                'reason': 'skipped'}
     if expected_tracks:
-        prescan = _prescan_track_coverage(win, expected_tracks)
+        # 光标异步移动/窗口焦点抖动会偶发中断预扫。每次从头重扫，而不是沿用
+        # 失败轮次的坐标；仍失败才上报，绝不降级成未覆盖也硬点。
+        prescan_attempts = max(1, int(get_param('track_restore', 'prescan_attempts', 3)))
+        for attempt in range(1, prescan_attempts + 1):
+            prescan = _prescan_track_coverage(win, expected_tracks)
+            prescan['attempts'] = attempt
+            if prescan.get('ok') or attempt >= prescan_attempts:
+                break
+            dprint(f"  ⚠️ 覆盖预扫第 {attempt}/{prescan_attempts} 轮失败"
+                   f"（{prescan.get('reason')}）→ 重新扫描整段，本轮尚未点击任何轨道")
+            # 光标落不到锚点 → 多半前台被抢；重试前主动把剪映拉回前台，
+            # 而不是盲目重扫同一个失焦状态。其它失败原因（覆盖不够/滚不动）不触发。
+            if prescan.get('reason') == 'scroll_not_delivered':
+                _refocus_jianying(win)
+            time.sleep(0.5)
         dprint(f"  覆盖预扫结果: {prescan}")
         if not prescan.get('ok'):
             # 区分「滚不动」与「能滚但覆盖不够」：前者是视野拿不到（看不见 ≠ 锁着），
@@ -1927,41 +2361,45 @@ def hide_text_tracks_only(win) -> List[int]:
 
 def find_main_track(win, rows, img=None):
     """
-    主轨识别（双重校验，两项都过才算主轨）：
-      M1: type=='video' 且 ymid 最大（剪映主轨恒在时间线最底部）
-      M2: 该行 cover_x_range 区间对比度列数 >= min_cols（主轨专属 📌封面按钮）
-    返回 (main_row, m2_ok)；无 video 行或 M2 未过 → (None, False)。
+    主轨识别（方案B，2026-12-17）：**几何定性，不再依赖 type=='video'**。
 
-    ⚠️ 不再"M2 未过也按 M1 采用"：上一轮主轨片段被转成音频后主轨变空行，
-    最底 video 行实际是下方预设轨，M1 把它当主轨 → 后面的判据全部跟着错。
-    宁可返回 None 让调用方报错/人工复核，也不拿预设轨顶替主轨。
+      M2（不变）：该行 cover_x_range 区间对比度列数 >= min_cols（主轨专属 📌封面按钮）
+      候选顺序：从最底行往上最多 4 行，第一个通过 M2 的即主轨。
+
+    为什么不再用 type：轨道类型现在只信 UIA，UIA 无信息时是 unknown；
+    用「type=='video' 且 ymid 最大」会在类型判错时直接选到预设轨。
+    改几何法后，即使最底行是分离出的音频轨（无封面按钮），也会自然上移到真正的
+    主轨；类型判 unknown 不影响主轨定位。
+
+    ⚠️ 仍不做"仅凭位置就采用"：M2 不过一律拒绝，宁可返回 None 让调用方报错。
     """
     WL, WT, WW, WH = get_window_rect(win)
     _ensure_geom(win, WL, WT, WW, WH)   # S3-B1：封面列同样锚定时间线左缘
     if img is None:
         img = np.array(capture_region(WL, WT, WW, WH))
-    video_rows = [r for r in rows if r['type'] == 'video']
-    if not video_rows:
-        dprint("find_main_track: 无 video 类型行")
+    if not rows:
+        dprint("find_main_track: 时间线无轨道行")
         return None, False
-    main = max(video_rows, key=lambda r: r['ymid'])
+    cands = sorted(rows, key=lambda r: r['ymid'], reverse=True)[:4]
     cxr = get_param('main_track', 'cover_x_range', [120, 160])
     cx0, cx1 = _hdr_x(cxr[0]), _hdr_x(cxr[1])
     ct = get_param('main_track', 'contrast_threshold', 15)
     mc = int(get_param('main_track', 'min_cols', 3))
     h = img.shape[0]
-    y0 = max(0, main['ymid'] - WT - 25)
-    y1 = min(h, main['ymid'] - WT + 25)
-    m2_ok = False
-    if y1 > y0 and cx1 > cx0:
-        strip = img[y0:y1, cx0:cx1, :3].astype(int)
-        m2_ok = int(((strip.max(axis=(0, 2)) - strip.min(axis=(0, 2))) > ct).sum()) >= mc
-    if not m2_ok:
-        dprint(f"  ❌ 主轨校验失败: 最底 video 行 ymid={main['ymid']} 未通过 M2 封面按钮校验，"
-               f"判为下方预设轨而非主轨（拒绝顶替）")
-        return None, False
-    dprint(f"  ✅ 主轨双重校验通过: ymid={main['ymid']} (M1最底video + M2封面按钮)")
-    return main, True
+    for i, main in enumerate(cands, 1):
+        y0 = max(0, main['ymid'] - WT - 25)
+        y1 = min(h, main['ymid'] - WT + 25)
+        m2_ok = False
+        if y1 > y0 and cx1 > cx0:
+            strip = img[y0:y1, cx0:cx1, :3].astype(int)
+            m2_ok = int(((strip.max(axis=(0, 2)) - strip.min(axis=(0, 2))) > ct).sum()) >= mc
+        if m2_ok:
+            dprint(f"  ✅ 主轨校验通过: ymid={main['ymid']} type={main['type']}"
+                   f"（自最底行起第 {i} 行 + M2封面按钮）")
+            return main, True
+        dprint(f"  ℹ️ 候选 ymid={main['ymid']} type={main['type']} 无封面按钮，上移一行继续")
+    dprint(f"  ❌ 主轨校验失败: 最底 {len(cands)} 行均无封面按钮（M2 全不过），拒绝顶替主轨")
+    return None, False
 
 
 def _strip_mean(img, WT, ymid, strip, half_h=12):
@@ -2071,29 +2509,40 @@ def hide_preset_tracks(win):
     if not rows:
         dprint("hide_preset_tracks: 没找到轨道行")
         return None, []
-    main, m2_ok = find_main_track(win, rows, img)
-    if main is None:
-        return None, []
-    all_presets = [r for r in rows if r is not main]
-    dprint(f"预设轨 {len(all_presets)} 条待 锁定+隐藏（主轨 ymid={main['ymid']}, M2={'过' if m2_ok else '未过'}）")
-
+    # 2026-12-17：这里原本先 find_main_track 一次、循环里又重扫再 find 一次，
+    # 前者的结果只用于打印就被覆盖 —— 白花 1.5~1.7s（M2 封面校验含截图+像素判定）。
+    # 改为只在循环第一轮算一次，打印与 all_presets 都基于同一次结果。
+    all_presets = []
     for rnd in range(3):
         rows, img, WL, WT, WW, eye_x = scan_tracks(win)
-        main, _ = find_main_track(win, rows, img)
+        main, m2_ok = find_main_track(win, rows, img)
         if main is None:
+            if rnd == 0:
+                return None, []
             dprint("  ⚠️ 重扫后主轨丢失，中止预设轨整理")
             break
+        if rnd == 0:
+            all_presets = [r for r in rows if r is not main]
+            dprint(f"预设轨 {len(all_presets)} 条待 锁定+隐藏"
+                   f"（主轨 ymid={main['ymid']}, M2={'过' if m2_ok else '未过'}）")
         todo = [r for r in rows if r is not main and not r['hidden']]
         if not todo:
             break
         if rnd:
             dprint(f"  第 {rnd + 1} 轮重扫：仍有 {len(todo)} 条未隐藏")
         # 从下往上（ymid 降序）：隐藏靠下的行不影响上方行的位置
+        failed = 0
         for r in sorted(todo, key=lambda x: -x['ymid']):
             lock_track(win, r['ymid'], want_locked=True)
             if not _set_row_hidden(win, eye_x, r['ymid'], True,
                                    f"预设轨[{r['type']}] ymid={r['ymid']}"):
+                failed += 1
                 dprint(f"  ⚠️ 预设轨 ymid={r['ymid']} 隐藏失败，下轮重试")
+        # 2026-12-17：本轮全部成功就跳过下一轮"空转验证扫描"——
+        # _set_row_hidden 内部已是「读状态→点→点完再验证」，返回 True 即达标。
+        # 这样主轨校验从 4 次降到 2 次（rnd0 决策 + 末尾保可见前重扫），省约 3.4s。
+        if not failed:
+            break
 
     # 主轨保可见（用最新扫描的 ymid）
     rows, img, WL, WT, WW, eye_x = scan_tracks(win)

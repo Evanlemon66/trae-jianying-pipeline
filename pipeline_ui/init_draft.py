@@ -19,7 +19,7 @@ CLI（不带参数时 --draft-name/--video-dir/--limit 等默认值同样来自 
   py -3.12 pipeline_ui/init_draft.py
   py -3.12 pipeline_ui/init_draft.py --draft-name X --video-dir "<素材目录>" --limit 5 --no-open
 """
-import os, sys, glob, time, unicodedata, re
+import os, sys, glob, time, unicodedata, re, json
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
@@ -36,10 +36,11 @@ from pipeline import (
     find_preset_by_name,
     resolve_presets,
     save_draft,
-    set_cover_composition,
-    set_draft_cover,
+    apply_draft_cover,
     write_preset_manifest,
     DRAFT_ROOT,
+    cover_writing_enabled,
+    default_workdir_for_draft,
 )
 
 # ====== 默认配置 ======
@@ -236,7 +237,9 @@ def init_draft(draft_name: str = None,
                cover_image: str = None,
                cover_any_image: bool = False,
                normalize: bool = False,
-               open_after: bool = True) -> dict:
+               open_after: bool = True,
+               workdir=None,
+               write_cover=None) -> dict:
     """构建并（可选）打开测试草稿。返回 {'ok': bool, 'episodes': int, 'duration_s': float, 'error': str|None}
     normalize=False 时直接引用原始视频（HEVC/非常规尺寸也不重编码，剪映原生支持），省去逐集编码。
     draft_name/video_dir 传 None 时从 presets.json 的 admission 段推导，推导失败返回 ok=False。"""
@@ -249,7 +252,8 @@ def init_draft(draft_name: str = None,
                     'error': f'无法从 presets.json 的 admission 段推导默认值: {e}'}
         draft_name = draft_name or _d['draft_name']
         video_dir = video_dir or _d['video_dir']
-    if presets is None:
+    presets_from_config = presets is None
+    if presets_from_config:
         try:
             presets, _src = resolve_presets(preset_profile)
         except RuntimeError as e:
@@ -296,21 +300,66 @@ def init_draft(draft_name: str = None,
         return {'ok': False, 'episodes': 0, 'duration_s': 0,
                 'error': '创建草稿失败（未找到模板草稿 default/pipeline_test/demo_test）'}
 
+    # ── Step 2.5: 解析封面来源并落盘计划（实际写封面统一移到 step_export 终检后导出前）──
+    # 与串流 run_pipeline 同口径（① 上传 > ② 剧目录契约图/封面.* > ③ 任意图 > ④ 抽帧），
+    # 但这里只解析来源、不写文件；write_cover=False 时整段跳过，草稿不带封面。
+    _cover_plan = None
+    if cover_writing_enabled(write_cover):
+        cover_src = cover_image or find_series_cover(
+            video_dir, allow_any_image=cover_any_image, profile=preset_profile)
+        if cover_src:
+            _cover_plan = {"cover_image": cover_src,
+                           "extract_from_video": None, "video_start_s": 0.0}
+            _src_kind = "上传图" if cover_image else "剧目录现成图"
+            print(f"  🖼️ 封面来源：{_src_kind} {os.path.basename(cover_src)}"
+                  "（终检后导出前写入）")
+        else:
+            # 既没上传、剧目录也没有现成封面图：从首集视频抽帧生成草稿封面。
+            _cover_plan = {"cover_image": None,
+                           "extract_from_video": episodes[0],
+                           "video_start_s": float(cut_s or 0.0)}
+            print(f"  🖼️ 封面来源：首集抽帧 {os.path.basename(episodes[0])}"
+                  "（未上传封面、剧目录无现成图；终检后导出前写入）")
+    # 计划存 workdir，step_export（终检后、导出前）消费它真正写封面
+    _wd = workdir or default_workdir_for_draft(draft_name)
+    os.makedirs(_wd, exist_ok=True)
+    _plan_path = os.path.join(_wd, "_cover_plan.json")
+    if _cover_plan:
+        with open(_plan_path, "w", encoding="utf-8") as _f:
+            json.dump(_cover_plan, _f, ensure_ascii=False)
+    else:
+        if os.path.isfile(_plan_path):
+            try:
+                os.remove(_plan_path)
+            except OSError:
+                pass
+        print("  🚫 封面写入已关闭（write_cover=False）：草稿不带封面")
+    _phase('解析封面计划')
+
     # ── Step 3: 注入视频 + 合并预设 ──
     print(f"\n🎬 注入视频")
     episodes_info = inject_videos_into_draft(draft, episodes, normalize=normalize)
     _phase(f'注入视频（ffprobe {len(episodes)} 集）')
-    if not normalize:
-        # 直接引用原始视频时素材尺寸混杂（如 540×960 与 1080×1920），
-        # 与手动导入对齐：画布固定 1080×1920，剪映对 scale=1.0 的素材自动适配。
-        draft['canvas_config'] = {'height': 1920, 'ratio': 'original', 'width': 1080}
-        print(f"   画布: 1080x1920（对齐手动导入）")
+    if presets_from_config:
+        # 注入后画布已取首集真实分辨率，此时再决定 presets_<组>_landscape 是否生效。
+        canvas = draft.get('canvas_config') or {}
+        orientation = ('landscape' if float(canvas.get('width') or 0) >
+                       float(canvas.get('height') or 0) else 'portrait')
+        try:
+            presets, _src = resolve_presets(preset_profile, orientation=orientation)
+        except RuntimeError as e:
+            print(f"❌ {e}")
+            return {'ok': False, 'episodes': 0, 'duration_s': 0, 'error': str(e)}
+        if _src:
+            print(f"🧩 按目标画布解析预设: {_src}")
     total_us = draft.get("duration", 0)
     print(f"   总时长: {total_us/1e6:.1f}s")
 
     preset_manifest = {"profile": preset_profile, "presets": [], "tracks": [], "materials": {},
                        "built_at": time.strftime("%Y-%m-%d %H:%M:%S")}
-    for pn, alpha in presets:
+    for preset_item in presets:
+        pn, alpha = preset_item[:2]
+        layout = preset_item[2] if len(preset_item) > 2 else {}
         pp = find_preset_by_name(pn)
         if not pp:
             print(f"  ⚠️ 未找到预设: {pn}，跳过")
@@ -318,8 +367,8 @@ def init_draft(draft_name: str = None,
         print(f"\n🎨 合并预设: {pn}" + (f" (clip.alpha={alpha})" if alpha is not None else ""))
         one = {}
         merge_preset_into_draft(draft, pp, stretch_to_duration_us=total_us,
-                                clip_alpha=alpha, out_manifest=one)
-        preset_manifest["presets"].append({"name": pn, "alpha": alpha})
+                                clip_alpha=alpha, out_manifest=one, layout=layout)
+        preset_manifest["presets"].append({"name": pn, "alpha": alpha, **layout})
         preset_manifest["tracks"].extend(one.get("tracks") or [])
         for _mk, _ids in (one.get("materials") or {}).items():
             preset_manifest["materials"].setdefault(_mk, []).extend(_ids)
@@ -367,57 +416,6 @@ def init_draft(draft_name: str = None,
         print(f"  ✂️ 发布前裁剪 {float(cut_s):g}s：裁段 {len(cut_segs)} 条，左移 {moved} 段，"
               f"总时长 → {total_us/1e6:.1f}s")
         _phase('发布前时间线裁剪')
-
-    # ── Step 3.6: 封面（① 上传 > ② 剧目录契约图/封面.* > ③ 任意图（开关）> ④ 抽帧）──
-    cover_src = cover_image or find_series_cover(
-        video_dir, allow_any_image=cover_any_image, profile=preset_profile)
-    if cover_src:
-        if cover_image:
-            print(f"  🖼️ 封面来源：上传图 {os.path.basename(cover_src)}")
-        else:
-            print(f"  🖼️ 封面来源：剧目录现成图 {os.path.basename(cover_src)}（未上传封面）")
-        # 只写 draft_cover.jpg 不够：剪映 5.9 打开草稿时若顶层 cover 字段为 None，
-        # 会用首帧覆盖 draft_cover.jpg（实测 cover_job 设计图 1080x1920 被换成
-        # 405x720 首帧）。必须同时建 composition 材质 + 顶层 cover 字段，并随
-        # 下方 save_draft 一起落盘，设计封面才能活到导出成品上（与串流侧同口径）。
-        try:
-            comp_ok = set_cover_composition(draft, stage_dir, cover_src)
-        except Exception as e:
-            comp_ok = False
-            print(f"  ⚠️ 封面 composition 异常（已忽略，继续发布）: {e}")
-        if not comp_ok:
-            print("  ⚠️ 封面 composition 未写入：剪映打开草稿时可能用首帧覆盖封面")
-        try:
-            cover_ok = set_draft_cover(stage_dir, cover_image=cover_src)
-        except Exception as e:
-            cover_ok = False
-            print(f"  ⚠️ 封面写入异常（已忽略，继续发布）: {e}")
-        if cover_ok:
-            print(f"  🖼️ 已写入封面: {os.path.basename(cover_src)}")
-        else:
-            print("  ⚠️ 封面写入失败，继续（导出将用剪映默认首帧封面）")
-    else:
-        # 既没上传、剧目录也没有现成封面图：从首集视频抽帧生成草稿封面。
-        # 不抽帧会导致导出后「缺封面」把整条 pipeline 判失败（剪映 5.9 不再自动落封面图）。
-        try:
-            cover_ok = set_draft_cover(stage_dir, extract_from_video=episodes[0],
-                                       video_start_s=float(cut_s or 0.0))
-        except Exception as e:
-            cover_ok = False
-            print(f"  ⚠️ 抽帧封面异常（已忽略，继续发布）: {e}")
-        if cover_ok:
-            print(f"  🖼️ 封面来源：首集抽帧 {os.path.basename(episodes[0])}"
-                  "（未上传封面、剧目录无现成图）")
-            # 抽帧结果同样要建 composition：否则剪映打开草稿会用第 0 帧覆盖掉
-            # 智能选帧挑出来的封面。
-            try:
-                set_cover_composition(draft, stage_dir,
-                                      os.path.join(stage_dir, 'draft_cover.jpg'))
-            except Exception as e:
-                print(f"  ⚠️ 抽帧封面 composition 异常（已忽略，继续发布）: {e}")
-        else:
-            print("  ⚠️ 抽帧封面失败，继续（导出将用剪映默认首帧封面）")
-    _phase('写入封面')
 
     # ── Step 4: 保存到暂存区 ──
     save_draft(draft, jp_new)
@@ -486,6 +484,8 @@ def main():
     ap.add_argument('--profile', default=None, metavar='A',
                     help='预设组名（presets.json 里的 presets_<组名>），多账号各用各的预设')
     ap.add_argument('--no-open', action='store_true', help='只发布，不在剪映中打开')
+    ap.add_argument('--no-cover', action='store_true',
+                    help='不写草稿封面（草稿不带 draft_cover.jpg / cover composition，导出走首帧缩略图）')
     ap.add_argument('--cover-any-image', action='store_true',
                     help='封面兜底允许用剧目录里任意图片（默认关闭：只认 cover_job 契约图 / 封面.*，'
                          '都没有则抽帧）')
@@ -503,7 +503,8 @@ def main():
                    video_limit=args.limit if args.limit is not None else d['video_limit'],
                    video_range=args.video_range if args.video_range is not None else d['video_range'],
                    cover_any_image=args.cover_any_image,
-                   open_after=not args.no_open)
+                   open_after=not args.no_open,
+                   write_cover=not args.no_cover)
     if not r['ok']:
         print(f"❌ {r['error']}")
         sys.exit(1)

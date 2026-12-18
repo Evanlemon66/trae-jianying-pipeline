@@ -25,7 +25,10 @@ if _HERE not in sys.path:
 from pipeline import (  # noqa: E402
     DRAFT_ROOT,
     _STAGING_ROOT,
+    _preset_parts,
     _write_pipeline_backup,
+    apply_draft_cover,
+    canvas_orientation,
     find_draft_by_name,
     find_preset_by_name,
     gen_uuid,
@@ -41,7 +44,6 @@ from pipeline import (  # noqa: E402
 )
 
 import job_manifest as jm  # noqa: E402  # 版本封面解析（与 ingest/契约共用一套组目录规则）
-from jy_cover import set_cover_composition, set_draft_cover  # noqa: E402
 
 LEGACY_PRESET_MATERIAL_PREFIX = "我的预设"
 
@@ -332,11 +334,7 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     （台账记 cover.source=source_draft）。返回统计 dict。
     """
     src_dir, _src_content, src_name = _resolve_source(source)
-    if presets is None:
-        presets, src_desc = resolve_presets(preset_profile)
-        print(f"🧩 B 预设来源: {src_desc or '无（不合并预设）'}")
-    else:
-        src_desc = "显式传入"
+    src_desc = "显式传入" if presets is not None else ""
 
     if not target_name:
         # 组名归一化（presets_b / Presets_B → b），保证与 watcher 推导的克隆名一致
@@ -360,6 +358,10 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     # 不影响复制）。先读源草稿并做完校验，再复制文件：避免白复制一份，也避免把自动
     # 保存写到一半的 JSON 复制进新草稿。
     src_draft = _read_stable_source(_src_content)
+    if presets is None:
+        presets, src_desc = resolve_presets(
+            preset_profile, orientation=canvas_orientation(src_draft))
+        print(f"🧩 B 预设来源: {src_desc or '无（不合并预设）'}")
     missing = _missing_media_paths(src_draft)
     if missing:
         raise RuntimeError(
@@ -394,37 +396,8 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
 
     content_path = os.path.join(stage_dir, "draft_content.json")
 
-    new_manifest = {
-        "profile": preset_profile,
-        "presets": [],
-        "tracks": [],
-        "materials": {},
-        "source_draft": src_name,
-        "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-    }
-    main_dur = get_main_video_duration(draft)
-    for name, alpha in presets:
-        pp = find_preset_by_name(name)
-        if not pp:
-            print(f"  ⚠️ 找不到预设目录，跳过: {name}")
-            continue
-        one = {}
-        nt, nm = merge_preset_into_draft(
-            draft, pp, offset_us=0, stretch_to_duration_us=main_dur,
-            clip_alpha=alpha, out_manifest=one)
-        new_manifest["presets"].append({"name": name, "alpha": alpha})
-        new_manifest["tracks"].extend(one.get("tracks") or [])
-        for mk, ids in (one.get("materials") or {}).items():
-            new_manifest["materials"].setdefault(mk, []).extend(ids)
-        print(f"  ✅ 合并预设: {name} (+{nt} 轨 / +{nm} 素材)"
-              + (f" clip.alpha={alpha}" if alpha is not None else ""))
-
-    if presets and not new_manifest["presets"]:
-        raise RuntimeError("新预设组一个都没找到（预设库名称不匹配）：生成 B 草稿会完全没有预设，已中止")
-    if presets and not new_manifest["tracks"]:
-        print("  ⚠️ 新预设合并后没有任何轨道，请检查预设内容是否为组合预设")
-
-    # 版本封面：克隆不会自动带封面（draft_cover 是目录级文件，A/B 会共用同一张），
+    # ── 版本封面（统一在合并预设前写，与串流/UI 同口径：剥离后、合并前）──
+    # 克隆不会自动带封面（draft_cover 是目录级文件，A/B 会共用同一张），
     # 必须按该组自己的竖版封面重写 composition + draft_cover.jpg。
     # B/C 组缺组封面时绝不沿用源草稿（=A 版）的封面：先用源草稿主轨视频抽帧兜底
     # （台账记 cover.source=frame，不冒充生成图）；连可抽帧的视频都没有就硬失败。
@@ -438,23 +411,20 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     cover_written = False
     if not cover_src and _is_version_profile(preset_profile):
         if cover_fallback == "source":
-            # 开关打开：组封面缺失时直接沿用源草稿封面（stage 是完整拷贝，无需重写）
             cover_source = "source_draft"
-            cover_written = False
             print(f"  ℹ️ 预设组 {_profile} 缺竖版封面：复用源草稿封面"
                   "（cover.source=source_draft）")
         else:
             cover_frame_video = _first_local_video(draft)
-            frame_ok = False
-            if cover_frame_video:
-                try:
-                    frame_ok = set_draft_cover(stage_dir,
-                                               extract_from_video=cover_frame_video)
-                except Exception as e:  # ffmpeg 失败/无 ffmpeg 都落到下面的硬失败
-                    print(f"  ⚠️ 抽帧兜底失败: {e}")
-            if not frame_ok:
+            if not cover_frame_video:
                 raise RuntimeError(_missing_group_cover_message(
-                    job_dir, _profile, cover_frame_video))
+                    job_dir, _profile, None))
+            _cover_res = apply_draft_cover(
+                draft, stage_dir, extract_from_video=cover_frame_video)
+            if not _cover_res["ok"]:
+                raise RuntimeError(_missing_group_cover_message(
+                    job_dir, _profile, cover_frame_video,
+                    reason=f"从 {os.path.basename(cover_frame_video)} 抽帧失败"))
             cover_src = os.path.join(stage_dir, "draft_cover.jpg")  # 抽帧已直接落盘
             cover_source = "frame"
             cover_written = True
@@ -462,8 +432,43 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
                   f"{os.path.basename(cover_frame_video)} 抽帧兜底（cover.source=frame）")
     elif not cover_src:
         print("  ⚠️ 未指定扩展版本组（A/基础版）：沿用源草稿封面")
-    if cover_src:
-        set_cover_composition(draft, stage_dir, cover_src)
+    if cover_src and not cover_written:
+        _cover_res = apply_draft_cover(draft, stage_dir, cover_image=cover_src)
+        if _cover_res["ok"]:
+            print(f"  🖼️ 版本封面: {os.path.basename(cover_src)} → composition + draft_cover.jpg")
+        else:
+            print("  ⚠️ 版本封面写入失败（composition / draft_cover 缺失）")
+
+    new_manifest = {
+        "profile": preset_profile,
+        "presets": [],
+        "tracks": [],
+        "materials": {},
+        "source_draft": src_name,
+        "built_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    main_dur = get_main_video_duration(draft)
+    for preset_item in presets:
+        name, alpha, layout = _preset_parts(preset_item)
+        pp = find_preset_by_name(name)
+        if not pp:
+            print(f"  ⚠️ 找不到预设目录，跳过: {name}")
+            continue
+        one = {}
+        nt, nm = merge_preset_into_draft(
+            draft, pp, offset_us=0, stretch_to_duration_us=main_dur,
+            clip_alpha=alpha, out_manifest=one, layout=layout)
+        new_manifest["presets"].append({"name": name, "alpha": alpha, **layout})
+        new_manifest["tracks"].extend(one.get("tracks") or [])
+        for mk, ids in (one.get("materials") or {}).items():
+            new_manifest["materials"].setdefault(mk, []).extend(ids)
+        print(f"  ✅ 合并预设: {name} (+{nt} 轨 / +{nm} 素材)"
+              + (f" clip.alpha={alpha}" if alpha is not None else ""))
+
+    if presets and not new_manifest["presets"]:
+        raise RuntimeError("新预设组一个都没找到（预设库名称不匹配）：生成 B 草稿会完全没有预设，已中止")
+    if presets and not new_manifest["tracks"]:
+        print("  ⚠️ 新预设合并后没有任何轨道，请检查预设内容是否为组合预设")
 
     now_us = int(time.time() * 1_000_000)
     draft["id"] = gen_uuid()
@@ -480,9 +485,6 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
         "extracted_from": cover_frame_video,
     }
     write_preset_manifest(stage_dir, new_manifest)
-    if cover_src and not cover_written:
-        set_draft_cover(stage_dir, cover_image=cover_src)
-        print(f"  🖼️ 版本封面: {os.path.basename(cover_src)} → draft_cover.jpg")
 
     target, final_content = publish_staged_draft(
         stage_dir, target_name, draft.get("duration", 0))

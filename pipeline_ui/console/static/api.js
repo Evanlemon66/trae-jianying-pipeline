@@ -58,8 +58,10 @@
     runUiAdmission: () => post("/api/ui/admission/run", {}),
     runDetail: (id, childId) => get("/api/runs/" + encodeURIComponent(id)
       + (childId ? "?child=" + encodeURIComponent(childId) : "")),
-    rerun: (id, scope) => post("/api/runs/" + encodeURIComponent(id) + "/rerun", { scope: scope || "all" }),
+    rerun: (id, scope, jobId) => post("/api/runs/" + encodeURIComponent(id) + "/rerun",
+      { scope: scope || "all", job_id: jobId || "" }),
     deleteRun: (id) => post("/api/runs/" + encodeURIComponent(id) + "/delete", {}),
+    purgeRuns: () => post("/api/runs/purge", {}),
     deleteManualOps: (ids, all) => post("/api/manual-ops/delete", {
       ids: ids || [], all: !!all
     }),
@@ -81,6 +83,8 @@
     envJob: () => get("/api/env/job"),
     envPresets: () => get("/api/env/presets"),
     envDetectPresets: (root) => get("/api/env/presets/detect"
+      + (root ? "?root=" + encodeURIComponent(root) : "")),
+    envPresetCanvases: (root) => get("/api/env/presets/canvas"
       + (root ? "?root=" + encodeURIComponent(root) : "")),
     envPickDir: (initial) => post("/api/env/pick-dir", { initial: initial || "" }),
     envMkdirDeps: () => post("/api/env/mkdir-deps", {}),

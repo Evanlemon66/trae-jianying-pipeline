@@ -19,7 +19,7 @@
       draft_prefix: "",
       versions: [newVersion("")],
       presets_empty: false,   // true = 未勾选任何预设，回落到默认预设组
-      export: { enabled: true, dir: "", resolution: null, timeout_min: 60,
+      export: { enabled: true, dir: "", resolution: null, timeout_min: null,
                 retries: 2, delay_s: null, verify: true },
       ui: { vocal_mode: "none", normalize: false, subtitle_align: true }
     };
@@ -83,14 +83,14 @@
 
   // ── toast / busy ───────────────────────────────────────────────
   let toastTimer = null;
-  function toast(msg, type) {
+  function toast(msg, type, duration) {
     const el = $("#toast");
     const text = $("#toast-msg");
     if (!el || !text) return;
     text.textContent = msg;
     el.className = "toast show " + (type || "info");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => { el.className = "toast"; }, 4200);
+    toastTimer = setTimeout(() => { el.className = "toast"; }, duration || 4200);
   }
 
   function setBusy(btn, on) {
@@ -99,22 +99,50 @@
     btn.disabled = !!on;
   }
 
-  // ── 主题 ───────────────────────────────────────────────────────
-  function applyTheme(t) {
-    document.documentElement.dataset.theme = t;
-    try { localStorage.setItem("jy-console-theme", t); } catch (e) {}
+  // ── 主题（三态：浅色 / 深色 / 跟随系统）────────────────────────
+  // 存储的是「偏好」，dataset.theme 始终是解析后的 light|dark，
+  // 这样 CSS 只需要认识两套 token，不必为 system 再复制一份深色变量。
+  var THEME_PREFS = ["light", "dark", "system"];
+  var THEME_LABEL = { light: "浅色", dark: "深色", system: "跟随系统" };
+
+  function currentPref() {
+    var p = document.documentElement.dataset.themePref;
+    return THEME_PREFS.indexOf(p) >= 0 ? p : "system";
+  }
+
+  function systemPrefersDark() {
+    return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  }
+
+  function applyTheme(pref) {
+    if (THEME_PREFS.indexOf(pref) < 0) pref = "system";
+    var dark = pref === "system" ? systemPrefersDark() : pref === "dark";
+    document.documentElement.dataset.themePref = pref;
+    document.documentElement.dataset.theme = dark ? "dark" : "light";
+    try { localStorage.setItem("jy-console-theme", pref); } catch (e) {}
     const label = $("#theme-label");
-    if (label) label.textContent = t === "dark" ? "深色" : "浅色";
+    if (label) label.textContent = THEME_LABEL[pref];
+    const btn = $("#theme-toggle");
+    if (btn) {
+      btn.title = pref === "system"
+        ? "主题：跟随系统（点击切换）"
+        : "主题：" + THEME_LABEL[pref] + "（点击切换）";
+    }
   }
 
   function initTheme() {
-    let t = document.documentElement.dataset.theme;
-    if (t !== "dark" && t !== "light") t = "light";
-    applyTheme(t);
+    applyTheme(currentPref());
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const onSystemChange = () => { if (currentPref() === "system") applyTheme("system"); };
+      if (mq.addEventListener) mq.addEventListener("change", onSystemChange);
+      else if (mq.addListener) mq.addListener(onSystemChange);
+    }
     const btn = $("#theme-toggle");
     if (btn) {
       btn.addEventListener("click", () => {
-        applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
+        const i = THEME_PREFS.indexOf(currentPref());
+        applyTheme(THEME_PREFS[(i + 1) % THEME_PREFS.length]);
       });
     }
   }
@@ -514,7 +542,7 @@
       // 多预设导出会克隆新草稿，导出根固定取 presets.json
       export_dir: (state.exMultiPreset || !dirEl) ? "" : dirEl.value.trim(),
       cover_fallback: (state.exMultiPreset && state.exCoverFallback) ? "source" : "",
-      export_timeout: toEl ? Number(toEl.value) || 60 : 60
+      export_timeout: toEl ? (Number(toEl.value) || null) : null
     };
   }
 
@@ -551,6 +579,49 @@
     const manual = $("#series-manual", page);
     if (manual) state.form.series_manual = manual.value.trim();
     $$('[data-job-index][data-path]', page).forEach(collectInput);
+    saveForm();
+  }
+
+  // ── 表单持久化：刷新 / 重开页面后恢复选剧与参数（不存 error 等瞬时态） ──
+  const FORM_STORAGE_KEY = "jy-console-form-v1";
+
+  function _mergeFormObj(base, stored) {
+    // 模板兜底：base 提供默认键，stored 覆盖并保留额外键（如 series_dir / open / presets_empty）
+    const out = copyData(base);
+    if (stored && typeof stored === "object") {
+      for (const k in stored) out[k] = copyData(stored[k]);
+    }
+    return out;
+  }
+
+  function restoreForm() {
+    try {
+      const raw = localStorage.getItem(FORM_STORAGE_KEY);
+      if (!raw) return;
+      const data = JSON.parse(raw);
+      if (!data || typeof data !== "object") return;
+      if (data.mode === "ui" || data.mode === "batch") state.form.mode = data.mode;
+      if (typeof data.seriesQuery === "string") state.form.seriesQuery = data.seriesQuery;
+      if (typeof data.series_manual === "string") state.form.series_manual = data.series_manual;
+      if (typeof data.defaultsOpen === "boolean") state.form.defaultsOpen = data.defaultsOpen;
+      if (data.defaults) state.form.defaults = _mergeFormObj(newJobTemplate(), data.defaults);
+      if (Array.isArray(data.jobs)) {
+        state.form.jobs = data.jobs.map((j) => _mergeFormObj(newJobTemplate(), j));
+      }
+    } catch (e) { /* 坏数据 / 隐私模式：忽略，回落到空表单 */ }
+  }
+
+  function saveForm() {
+    try {
+      localStorage.setItem(FORM_STORAGE_KEY, JSON.stringify({
+        mode: state.form.mode,
+        seriesQuery: state.form.seriesQuery,
+        series_manual: state.form.series_manual,
+        defaultsOpen: state.form.defaultsOpen,
+        defaults: state.form.defaults,
+        jobs: state.form.jobs,
+      }));
+    } catch (e) { /* 存储失败忽略 */ }
   }
 
   function clearPreview() {
@@ -698,9 +769,14 @@
     }
     const start = $("#btn-start", page);
     if (start) {
-      start.disabled = !state.form.jobs.length;
-      start.title = active ? "提交后进入队列；当前任务结束后按剧卡顺序执行"
-        : (multi ? "先自动检查批次，再确认提交" : "先自动检查任务，再确认提交");
+      const hasJobs = !!state.form.jobs.length;
+      start.disabled = !hasJobs;
+      if (!hasJobs) {
+        start.title = "请先在左侧勾选至少一部剧";
+      } else {
+        start.title = active ? "提交后进入队列；当前任务结束后按剧卡顺序执行"
+          : (multi ? "先自动检查批次，再确认提交" : "先自动检查任务，再确认提交");
+      }
       const startLabel = start.querySelector("span");
       if (startLabel) startLabel.textContent = multi ? "开始批次" : "开始任务";
     }
@@ -712,6 +788,7 @@
     }
     const dockNote = $(".action-dock .dock-note", page);
     if (dockNote) dockNote.textContent = (multi ? "严格按剧卡序号串行" : "单剧任务") + " · 子命令固定 --no-watch";
+    saveForm();
   }
 
   function numberOrNull(v) {
@@ -798,6 +875,15 @@
     updateStatusbar();
   }
 
+  // 批次进入终态后，自动折叠展开的子任务卡片（运行中为看日志展开的，完成后收回）
+  function collapseTerminalBatch() {
+    ["#status-area", "#status-area-export"].forEach((sel) => {
+      const area = $(sel);
+      if (!area) return;
+      area.querySelectorAll("details.batch-child").forEach((el) => { el.open = false; });
+    });
+  }
+
   // 提交结果：忙时进入队列（第 N 位），空闲时立即执行
   function syncSubmitted(res) {
     state.run = res.run;
@@ -810,6 +896,36 @@
     const id = (res && (res.submitted || (res.run && res.run.id))) || "";
     if (pos > 0) toast("已加入队列（第 " + pos + " 位）：" + id, "warn");
     else toast(label + "：" + id, "ok");
+  }
+
+  // 重跑提交成功后：同步状态、跳运行页、提示并入队位次、滚到排队列表，
+  // 让用户立刻看到任务已入队，避免误以为「没排队」而重复点击。
+  function afterRerunOk(res, label) {
+    syncSubmitted(res);
+    location.hash = "#/run";
+    updateStatus();
+    submittedToast(res, label);
+    if (res && res.queued_position > 0) {
+      requestAnimationFrame(() => {
+        const box = document.querySelector("#status-area .pending-box");
+        if (box) box.scrollIntoView({ behavior: "smooth", block: "center" });
+      });
+    }
+    refreshLock();
+  }
+
+  // 重跑提交失败：重复重跑冲突用模态框强提示（必须确认），其它错误用长时 toast。
+  async function reportRerunError(err) {
+    const msg = (err && err.message) || "重跑提交失败";
+    if (err && err.data && err.data.conflict_run_id) {
+      await window.Dialog.alert({
+        title: "重跑未提交：已有相同重跑在队列中",
+        msg: msg,
+        confirmText: "知道了"
+      });
+    } else {
+      toast(msg, "err", 10000);
+    }
   }
 
   // ── 逐版本封面上传：jobIndex=-1 表示顶部默认模板 ────────────────
@@ -910,6 +1026,7 @@
       }
       if (e.target.id === "series-manual") {
         state.form.series_manual = e.target.value;
+        saveForm();
         return;
       }
       if (e.target.dataset && e.target.dataset.jobIndex != null && e.target.dataset.path
@@ -1208,7 +1325,7 @@
                     : "缺组封面时抽帧，失败则中止")
                 : "不涉及"),
               "导出目录：" + (p.export_dir || "（presets.json 默认）"),
-              "单条超时：" + p.export_timeout + " 分钟"
+              "单条超时：" + (p.export_timeout ? p.export_timeout + " 分钟（无进展判负）" : "停滞检测（有进展就不杀）")
             ],
             confirmText: "开始导出"
           });
@@ -1586,9 +1703,11 @@
     try { saved = JSON.parse(localStorage.getItem("jy-history-cols") || "null"); } catch (e) {}
     if (Array.isArray(saved) && saved.length === cols.length) {
       saved.forEach((w, i) => {
-        if (Number(w) > 40) cols[i].style.width = Math.round(w) + "px";
+        if (i < cols.length - 1 && Number(w) > 40) cols[i].style.width = Math.round(w) + "px";
       });
     }
+    // 操作列不开放拖拽，也不沿用旧缓存里可能过窄的宽度；按钮在列内自动换行。
+    cols[cols.length - 1].style.width = HISTORY_COL_DEFAULT[cols.length - 1] + "px";
 
     function saveWidths() {
       const widths = ths.map((th) => Math.round(th.getBoundingClientRect().width));
@@ -1863,6 +1982,36 @@
           }
           return;
         }
+        // 历史行内「重新执行」：失败/停止的子任务或单任务，按本条相同配置重跑
+        const rerunRowBtn = e.target.closest("[data-rerun-run]");
+        if (rerunRowBtn) {
+          e.stopPropagation();
+          const rid = rerunRowBtn.dataset.rerunRun;
+          const scope = rerunRowBtn.dataset.rerunScope || "all";
+          const jobId = rerunRowBtn.dataset.rerunJob || "";
+          const conf = await window.Dialog.confirm({
+            title: "确认重新执行",
+            subtitle: jobId ? "只重跑这条失败/停止的子任务，用它上次相同的配置参数"
+                            : "按本次任务的历史物化参数重新提交",
+            details: [
+              "运行记录：" + rid,
+              jobId ? ("子任务：" + jobId) : ("范围：" + scope),
+              "提示：若上次失败是草稿损坏或剪映卡死，可先点「清理」再重跑；常规重跑无需清理。",
+            ],
+            confirmText: "重新执行",
+          });
+          if (!conf.ok) return;
+          setBusy(rerunRowBtn, true);
+          try {
+            const res = await API.rerun(rid, scope, jobId);
+            afterRerunOk(res, jobId ? "该子任务已重新提交" : "已按上次参数重跑");
+          } catch (err) {
+            await reportRerunError(err);
+          } finally {
+            setBusy(rerunRowBtn, false);
+          }
+          return;
+        }
         const rerunBtn = e.target.closest("[data-rerun-detail]");
         if (rerunBtn) {
           e.stopPropagation();
@@ -1878,13 +2027,9 @@
           setBusy(rerunBtn, true);
           try {
             const res = await API.rerun(rid, scope);
-            syncSubmitted(res);
-            location.hash = "#/run";
-            updateStatus();
-            submittedToast(res, scope === "failed" ? "失败剧已重新提交" : "已按上次参数重跑");
-            refreshLock();
+            afterRerunOk(res, scope === "failed" ? "失败剧已重新提交" : "已按上次参数重跑");
           } catch (err) {
-            toast(err.message, "err");
+            await reportRerunError(err);
           } finally {
             setBusy(rerunBtn, false);
           }
@@ -1901,7 +2046,7 @@
           subtitle: profile ? "按预设重建克隆后导出" : "草稿已就绪，直接串行导出（不重建草稿）",
           text: `草稿：${draft}\n`
             + (profile ? `预设：${profile}（先克隆再导出）\n` : "")
-            + `导出根：默认 export_dir\n超时 60min/份`,
+            + `导出根：默认 export_dir\n超时：停滞检测（有进展就不杀）/份`,
           confirmText: "开始仅导出"
         });
         if (!res.ok) return;
@@ -1973,6 +2118,30 @@
     });
     const reload = $("#btn-reload-history");
     if (reload) reload.addEventListener("click", loadHistory);
+    const purge = $("#btn-purge-history");
+    if (purge) purge.addEventListener("click", async () => {
+      const conf = await window.Dialog.confirm({
+        title: "清理过期数据",
+        subtitle: "删除 30 天前的日志 / 截图 / 工作目录，以及 90 天前的任务记录",
+        details: ["运行中或排队中的任务不会被清理", "此操作不可恢复"],
+        confirmText: "开始清理"
+      });
+      if (!conf.ok) return;
+      try {
+        purge.disabled = true;
+        purge.textContent = "清理中…";
+        const res = await API.purgeRuns();
+        const p = res.purged || {};
+        const freed = p.freed_bytes ? (p.freed_bytes / 1024 / 1024).toFixed(1) + " MB" : "0 MB";
+        toast(`清理完成：删 ${p.records_removed || 0} 条记录 · ${p.logs_removed || 0} 个日志 · ${p.evidence_removed || 0} 张截图 · ${p.workdirs_removed || 0} 个工作目录 · 释放约 ${freed}`, "ok");
+        loadHistory();
+      } catch (err) {
+        toast(err.message, "err");
+      } finally {
+        purge.disabled = false;
+        purge.textContent = "清理过期数据";
+      }
+    });
     // 筛选：搜索 + 状态；重渲染后把焦点还给输入框
     const q = $("#f-history-q");
     if (q) {
@@ -2010,14 +2179,34 @@
       if (!conf.ok) return;
       try {
         const res = await API.rerun(rid, scope);
-        syncSubmitted(res);
-        updateStatus();
-        submittedToast(res, "已重新提交");
-        refreshLock();
+        afterRerunOk(res, "已重新提交");
       } catch (err) {
-        toast(err.message, "err");
+        await reportRerunError(err);
       }
     });
+    // 终态后从左侧勾选里剔除本轮成功的剧；失败/停止/未跑的保留，便于重跑。
+    // 映射靠 series_dir（提交时与 form.jobs 同源）；单剧任务 run.jobs 为空，退回顶层 run.series_dir。
+    function pruneSucceededJobs(run) {
+      const jobs = state.form.jobs;
+      if (!run || !jobs || !jobs.length) return;
+      const okDirs = new Set();
+      const children = run.jobs || [];
+      if (children.length) {
+        children.forEach((c) => {
+          if (c && c.status === "succeeded" && c.series_dir) okDirs.add(c.series_dir);
+        });
+      } else if (run.status === "succeeded" && run.series_dir) {
+        okDirs.add(run.series_dir);
+      }
+      if (!okDirs.size) return;
+      const before = jobs.length;
+      state.form.jobs = jobs.filter((j) => !okDirs.has(j.series_dir));
+      if (state.form.jobs.length !== before) {
+        saveForm();
+        clearPreview();
+        renderEditor();
+      }
+    }
     const es = API.events();
     es.onopen = () => setService(true);
     es.onerror = () => setService(false);
@@ -2036,6 +2225,9 @@
             && (state.run.status === "succeeded" || state.run.status === "failed"
                 || state.run.status === "stopped")) {
           refreshLock();
+          collapseTerminalBatch();
+          // 只清掉本轮成功的剧，失败/停止/未跑的保留勾选便于重跑
+          pruneSucceededJobs(state.run);
         }
       } catch (err) { /* 忽略坏帧 */ }
     };
@@ -2075,6 +2267,7 @@
     } catch (err) {
       toast("初始化失败：" + err.message, "err");
     }
+    restoreForm();   // 刷新 / 重开页面后恢复上次选剧与参数，避免「完成后无法直接再跑」
     renderRun();
     // 首屏快速盘点：有失败/警告时在任务页给一条引导，而不是让用户自己找
     API.envInventory().then((inv) => {

@@ -7,13 +7,18 @@
   <title>剪映工作流 Console</title>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%232563eb'/%3E%3Cpath d='M12 9l11 7-11 7z' fill='white'/%3E%3C/svg%3E">
   <script>
-    /* 首屏应用已保存的主题，避免闪烁（不连外网） */
+    /* 首屏解析主题偏好（浅色/深色/跟随系统），避免闪烁；不连外网。
+       dataset.theme 只存解析结果 light|dark，dataset.themePref 存用户偏好。 */
     try {
-      var t = localStorage.getItem("jy-console-theme");
-      if (t === "dark" || t === "light") document.documentElement.dataset.theme = t;
+      var p = localStorage.getItem("jy-console-theme") || "system";
+      if (p !== "light" && p !== "dark") p = "system";
+      var dark = p === "dark" ||
+        (p === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+      document.documentElement.dataset.theme = dark ? "dark" : "light";
+      document.documentElement.dataset.themePref = p;
     } catch (e) {}
   </script>
-  <link rel="stylesheet" href="/static/style.css?v=20261201g">
+  <link rel="stylesheet" href="/static/style.css?v=20261216i">
 </head>
 <body>
   <div class="app">
@@ -29,23 +34,23 @@
       </div>
 
       <nav class="nav" aria-label="主导航">
-        <button class="nav-item active" data-page="run">
+        <button type="button" class="nav-item active" data-page="run">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 4.5h14a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1v-13a1 1 0 0 1 1-1z"/><path d="M8 9h8M8 13h5"/></svg>
           <span>任务</span>
         </button>
-        <button class="nav-item" data-page="env">
+        <button type="button" class="nav-item" data-page="env">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7l8-4 8 4-8 4-8-4z"/><path d="M4 12l8 4 8-4M4 17l8 4 8-4"/></svg>
           <span>环境初始化</span>
         </button>
-        <button class="nav-item" data-page="ui">
+        <button type="button" class="nav-item" data-page="ui">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="13" rx="1.5"/><path d="M8 21h8M12 17v4M9 10.5l2 2 4-4"/></svg>
           <span>UI 准入</span>
         </button>
-        <button class="nav-item" data-page="archive">
+        <button type="button" class="nav-item" data-page="archive">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 8h16v11.5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V8z"/><path d="M3 4h18v4H3z"/><path d="M10 12h4"/></svg>
           <span>归档清理</span>
         </button>
-        <button class="nav-item" data-page="history">
+        <button type="button" class="nav-item" data-page="history">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>
           <span>历史</span>
         </button>
@@ -102,10 +107,10 @@
     <span id="toast-msg"></span>
   </div>
 
-  <script src="/static/api.js?v=20261207a"></script>
-  <script src="/static/dialog.js?v=20261207a"></script>
-  <script src="/static/view.js?v=20261207a"></script>
-  <script src="/static/env.js?v=20261207a"></script>
-  <script src="/static/app.js?v=20261207a"></script>
+  <script src="/static/api.js?v=20261216i"></script>
+  <script src="/static/dialog.js?v=20261216i"></script>
+  <script src="/static/view.js?v=20261216i"></script>
+  <script src="/static/env.js?v=20261216i"></script>
+  <script src="/static/app.js?v=20261216i"></script>
 </body>
 </html>

@@ -2,6 +2,7 @@
 """UI 平台边界回归测试；全部使用静态检查或内存替身。"""
 import ast
 import importlib
+import json
 import os
 import sys
 import types
@@ -237,15 +238,33 @@ def test_open_draft_updates_current_window_to_new_editor(monkeypatch):
     assert selected == [edit_win]
 
 
-def test_empty_cut_track_is_blocked_before_save_or_publish(monkeypatch):
-    pipeline = types.ModuleType('pipeline')
-    for name in ('create_empty_draft', 'inject_videos_into_draft',
-                 'merge_preset_into_draft', 'publish_staged_draft',
-                 'find_preset_by_name', 'save_draft',
-                 'resolve_presets', 'set_draft_cover', 'set_cover_composition',
-                 'write_preset_manifest'):
-        setattr(pipeline, name, lambda *args, **kwargs: None)
-    pipeline.DRAFT_ROOT = 'unused'
+_PIPELINE_STUB_NAMES = (
+    'create_empty_draft', 'inject_videos_into_draft', 'merge_preset_into_draft',
+    'publish_staged_draft', 'find_preset_by_name', 'save_draft', 'resolve_presets',
+    'set_draft_cover', 'set_cover_composition', 'write_preset_manifest',
+    # init_draft 的 import 清单 = 契约：缺一个就直接 ImportError（假模块没有 __file__，
+    # 报错形如 "from 'pipeline' (unknown location)"）。新增导入必须同时补这里。
+    'cover_writing_enabled', 'default_workdir_for_draft',
+)
+
+
+def _make_pipeline_stub(workdir):
+    """init_draft 依赖的 pipeline 占位模块（不 import 真实 pipeline/不碰 UI）。"""
+    stub = types.ModuleType('pipeline')
+    for name in _PIPELINE_STUB_NAMES:
+        setattr(stub, name, lambda *args, **kwargs: None)
+    stub.DRAFT_ROOT = 'unused'
+    stub.apply_draft_cover = lambda *a, **k: {"ok": True, "cover_image": None,
+                                              "extracted_from": None}
+    # 封面开关：本组用例只验证"计划怎么落盘"，默认按开处理
+    stub.cover_writing_enabled = lambda explicit=None: True
+    # 未显式传 workdir 时 init_draft 会往这里写 _cover_plan.json → 给 tmp 目录
+    stub.default_workdir_for_draft = lambda _name: str(workdir)
+    return stub
+
+
+def test_empty_cut_track_is_blocked_before_save_or_publish(monkeypatch, tmp_path):
+    pipeline = _make_pipeline_stub(tmp_path)
     monkeypatch.setitem(sys.modules, 'pipeline', pipeline)
     monkeypatch.delitem(sys.modules, 'init_draft', raising=False)
     module = importlib.import_module('init_draft')
@@ -318,24 +337,16 @@ def test_wmi_launch_reports_return_code(monkeypatch):
     assert ui_core._wmi_launch(r'C:\fake\JianyingPro.exe') is False
 
 
-def _load_init_draft(monkeypatch):
+def _load_init_draft(monkeypatch, tmp_path):
     """用 pipeline 占位模块加载 init_draft（不 import 真实 pipeline/不碰 UI）。"""
-    pipeline = types.ModuleType('pipeline')
-    for name in ('create_empty_draft', 'inject_videos_into_draft',
-                 'merge_preset_into_draft', 'publish_staged_draft',
-                 'find_preset_by_name', 'save_draft',
-                 'resolve_presets', 'set_draft_cover', 'set_cover_composition',
-                 'write_preset_manifest'):
-        setattr(pipeline, name, lambda *args, **kwargs: None)
-    pipeline.DRAFT_ROOT = 'unused'
-    monkeypatch.setitem(sys.modules, 'pipeline', pipeline)
+    monkeypatch.setitem(sys.modules, 'pipeline', _make_pipeline_stub(tmp_path))
     monkeypatch.delitem(sys.modules, 'init_draft', raising=False)
     return importlib.import_module('init_draft')
 
 
 def test_init_draft_defaults_derive_from_admission_config(monkeypatch, tmp_path):
     """独立 CLI 缺省值：draft_name / 剧集目录 / glob / limit / range 全部来自 admission 段。"""
-    module = _load_init_draft(monkeypatch)
+    module = _load_init_draft(monkeypatch, tmp_path)
     root = tmp_path / 'root'
     series = root / 'B_有视频'
     series.mkdir(parents=True)
@@ -356,9 +367,9 @@ def test_init_draft_defaults_derive_from_admission_config(monkeypatch, tmp_path)
     assert d['video_range'] == '2-4'
 
 
-def test_init_draft_missing_config_fails_explicitly(monkeypatch):
+def test_init_draft_missing_config_fails_explicitly(monkeypatch, tmp_path):
     """admission 段缺失：推导直接报错，不回落写死剧名/路径。"""
-    module = _load_init_draft(monkeypatch)
+    module = _load_init_draft(monkeypatch, tmp_path)
     monkeypatch.setitem(sys.modules, 'export_config', types.SimpleNamespace(
         get_admission_config=lambda: {},
         get_watch_config=lambda: {},
@@ -372,14 +383,15 @@ def test_init_draft_missing_config_fails_explicitly(monkeypatch):
     assert 'admission' in result['error']
 
 
-def test_init_draft_cover_composition_saved_with_draft(monkeypatch, tmp_path):
-    """封面回归：composition 必须先于 save_draft 写进内存 draft。
+def test_init_draft_cover_plan_written_and_draft_cover_left_empty(monkeypatch, tmp_path):
+    """建稿阶段只落封面计划，不往草稿里写 cover。
 
-    只写 draft_cover.jpg 时，剪映 5.9 打开草稿发现顶层 cover 为 None，会用首帧
-    覆盖掉设计封面（实测 1080x1920 设计图 → 405x720 首帧）。这里钉住两件事：
-    composition 在 save_draft 之前执行，且它写入的 cover 字段随草稿一起落盘。
+    建稿期写封面会被剪映打开时的首帧覆盖/回滚（实测 1080x1920 设计图 → 405x720 首帧），
+    所以现在统一改为：init_draft 把封面来源写进 workdir/_cover_plan.json，由
+    step_export 终检后导出前消费（真正写封面见 tests/test_cover_switch.py D 组）。
+    这里钉住：计划先于保存落盘、草稿 cover 保持 None、建稿期不再调 apply_draft_cover。
     """
-    module = _load_init_draft(monkeypatch)
+    module = _load_init_draft(monkeypatch, tmp_path)
     draft = {'duration': 10_000_000, 'tracks': [
         {'type': 'video', 'segments': [
             {'target_timerange': {'start': 0, 'duration': 10_000_000}}]},
@@ -395,19 +407,15 @@ def test_init_draft_cover_composition_saved_with_draft(monkeypatch, tmp_path):
 
     calls = []
 
-    def fake_composition(d, _draft_dir, image):
-        assert image == str(cover)
-        calls.append('composition')
-        d['cover'] = {'type': 'image', 'sub_type': 'local'}
-        return True
+    def forbidden_apply(*_a, **_k):
+        raise AssertionError('建稿阶段不得直接写封面（应由 step_export 消费计划）')
 
+    monkeypatch.setattr(module, 'apply_draft_cover', forbidden_apply)
     monkeypatch.setattr(module, 'create_empty_draft',
                         lambda *a, **k: (str(stage), 'content-path', draft))
     monkeypatch.setattr(module, 'inject_videos_into_draft',
-                        lambda *a, **k: [{'duration_us': 10_000_000}])
-    monkeypatch.setattr(module, 'set_cover_composition', fake_composition)
-    monkeypatch.setattr(module, 'set_draft_cover',
-                        lambda *a, **k: calls.append('draft_cover') or True)
+                        lambda *a, **k: (calls.append('inject') or
+                                         [{'duration_us': 10_000_000}]))
     monkeypatch.setattr(module, 'save_draft',
                         lambda d, _p: calls.append(('save', d.get('cover'))))
     monkeypatch.setattr(module, 'publish_staged_draft', lambda *a, **k: ('target', 'content'))
@@ -418,7 +426,12 @@ def test_init_draft_cover_composition_saved_with_draft(monkeypatch, tmp_path):
                                cover_image=str(cover), open_after=False)
 
     assert result['ok'] is True, result
+    # 封面计划落在 default_workdir_for_draft（占位模块 → tmp_path）
+    plan = json.loads((tmp_path / '_cover_plan.json').read_text(encoding='utf-8'))
+    assert plan['cover_image'] == str(cover)
+    assert plan['extract_from_video'] is None
+    # 草稿本身不带 cover：写封面推迟到导出前
     saves = [c for c in calls if isinstance(c, tuple) and c[0] == 'save']
-    assert saves and saves[0][1] == {'type': 'image', 'sub_type': 'local'}, calls
-    assert calls.index('composition') < calls.index(saves[0]), calls
+    assert saves and saves[0][1] is None, calls
+    assert 'inject' in calls, calls
 

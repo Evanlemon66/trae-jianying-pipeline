@@ -417,6 +417,34 @@ def validate_calibration(calib: dict = None) -> dict:
 # 优先级：calibration JSON 实测值 > DEFAULTS 集中默认 > 调用方显式传入的 default > None
 # 新硬编码常量必须先在此声明，再加 get_param('section', 'key') 调用——杜绝散落硬编码。
 DEFAULTS = {
+    # UI 自动化「策略参数」（时间/窗口/次数/倍率）默认值。
+    # 读取入口是 get_tuning()：presets.json 的 ui_tuning > calibration 的 ui_tuning > 本表。
+    # 坐标/像素阈值不在这里——那些走下面的各 section（且只认 calibration JSON）。
+    'ui_tuning': {
+        'export_stall_min': 35,                    # 导出零进展判负窗口（分钟）
+        'export_stall_poll_s': 5,                  # 导出进展轮询间隔（秒）
+        'confirm_poll_timeout': 20,                # 人声开关确认窗口下限（秒，实际取 max(本值, 时长×0.05)，封顶 240）
+        'confirm_unresponsive_grace_ratio': 3,     # 始终连不上 UIA 的总上限 = 窗口 × 本值
+        'uia_connect_timeout': 10,                 # 单次 connect_jianying 超时（秒）
+        'uia_rect_timeout': 8,                     # 取窗口矩形超时（秒）
+        'hang_cpu_quiet_s': 60,                    # UIA 无响应多久后开始判「忙/假死」（秒）
+        'hang_cpu_sample_s': 1.0,                  # CPU 采样时长（秒）
+        'hang_streak': 2,                          # 连续命中多少次才认定假死
+        'hang_min_interval': 3.0,                  # 两次假死检测最小间隔（秒）
+        'ui_call_timeout': 8.0,                    # 单次 UI 调用（OCR/截图）超时（秒）
+        'vocal_stall_secs': 300,                   # 分离产物连续无增长判死（秒）
+        'vocal_reached_grace': 60,                 # 到达目标位置后的宽限（秒）
+        'vocal_settle_grace': 60,                  # 分离产物稳定窗（秒）
+        'vocal_min_timeout': 90,                   # 分离等待的绝对下限（秒）
+        'vocal_done_timeout': 600,                 # 等分离完成的最长（秒）
+        'vocal_appear_timeout': 120,               # 等「处理中/百分比」出现的最长（秒）
+        'timeline_ready_timeout': 90,              # 草稿打开后等时间线渲染（秒）
+        'uia_probe_timeout': 15,                   # 终局复核/唤醒前的探测超时（秒）
+        'revive_task_timeout': 40,                 # 唤醒分离任务的超时（秒）
+        'hang_freeze_samples': 5,                  # 假死判定：连续采样次数
+        'hang_freeze_sample_s': 3,                 # 假死判定：采样间隔（秒）
+        'hang_freeze_after_s': 10,                 # 假死判定：无响应多久后开始采样（秒）
+    },
     # --- 人声分离面板 ---
     'vocal_switch': {
         'scroll_delta': -800,           # 滚轮幅度（滚到底/回顶）
@@ -493,6 +521,45 @@ def get_param(section: str, key: str, default=None):
     # DEFAULTS 也没有 → 调用方显式传入的 default（可能还是 None）
     _TRACE.append({'section': section, 'key': key, 'value': default, 'source': 'none'})
     return default
+
+
+def get_tuning(key, default=None):
+    """读 UI 自动化「策略参数」（时间/窗口/次数/倍率）——唯一入口。
+
+    优先级：presets.json 的 ui_tuning > ui_calibration.json 的 ui_tuning > DEFAULTS['ui_tuning']。
+
+    为什么 presets 最高：这些是「用户显式意图」，改一处立即生效最符合直觉；而白名单
+    （export_config.UI_TUNING_KEYS）已把坐标/像素类排除在外，所以不存在「手写值污染实测
+    坐标 → 换机器误点」的风险。非白名单键永远读不到 presets，只走 calibration/DEFAULTS。
+    """
+    import sys
+    pipe = os.path.normpath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                         '..', 'pipeline'))
+    if pipe not in sys.path:
+        sys.path.insert(0, pipe)
+    try:
+        from export_config import get_ui_tuning
+        v = get_ui_tuning(key)
+        if v is not None:
+            _TRACE.append({'section': 'ui_tuning', 'key': key,
+                           'value': v, 'source': 'presets.json'})
+            return v
+    except Exception:
+        pass
+    try:
+        calib = load_calibration()
+    except Exception:
+        calib = None
+    if calib:
+        sec = calib.get('ui_tuning') or {}
+        if isinstance(sec, dict) and sec.get(key) is not None:
+            _TRACE.append({'section': 'ui_tuning', 'key': key,
+                           'value': sec[key], 'source': 'json'})
+            return sec[key]
+    v = DEFAULTS.get('ui_tuning', {}).get(key, default)
+    _TRACE.append({'section': 'ui_tuning', 'key': key, 'value': v,
+                   'source': 'defaults' if key in DEFAULTS.get('ui_tuning', {}) else 'none'})
+    return v
 
 
 def update_param(section: str, key: str, value, coord_tolerance: int = 5):
