@@ -2198,6 +2198,87 @@ def job_status():
     return _job_view(job)
 
 
+def _resolve_install_python():
+    """解析 UI 依赖安装应使用的 Python 解释器，保证装到项目锁定的 3.12 venv。
+
+    1. <deps_root>\\venv\\Scripts\\python.exe 存在且是 3.12 → 直接用
+    2. 否则找一个 3.12 基解释器（py -3.12 → 候选路径 → sys.executable 仅当 3.12），
+       找到 → 用它在 <deps_root> 下创建 3.12 venv，再用 venv 装依赖
+    3. 系统连 3.12 都没有 → 抛错提示跑全量 install_deps.ps1（会自动 winget 装 3.12）
+    绝不静默降级到 3.13/3.14：rapidocr 1.4.4 不支持，装错版本只会更乱。
+    deps_root 解析顺序：JY_DEPS_ROOT 环境变量 → presets.json 的 deps_root → DEFAULT_DEPS_ROOT。
+    与 pipeline\\install_deps.ps1 的 Ensure-DepsVenv / Get-Py312Base 规则保持一致。
+    """
+    deps_root = (os.environ.get("JY_DEPS_ROOT") or "").strip()
+    if not deps_root:
+        deps_root = str(_cfg().get("deps_root") or "").strip()
+    if not deps_root:
+        deps_root = DEFAULT_DEPS_ROOT
+
+    def _ver(exe):
+        try:
+            out = subprocess.run(
+                [exe, "-c", "import sys;print('%d.%d' % sys.version_info[:2])"],
+                capture_output=True, text=True, timeout=15,
+                creationflags=_NO_WINDOW)
+            if out.returncode == 0:
+                line = (out.stdout or "").strip().splitlines()[-1].strip()
+                parts = [int(x) for x in line.split(".")[:2] if x.isdigit()]
+                if len(parts) == 2:
+                    return (parts[0], parts[1])
+        except Exception:
+            return None
+        return None
+
+    venv_py = os.path.join(deps_root, "venv", "Scripts", "python.exe")
+    if _ver(venv_py) == (3, 12):
+        return os.path.abspath(venv_py)
+
+    # 找 3.12 基解释器：py -3.12 → 固定候选路径 → sys.executable（仅当 3.12）
+    base = None
+    py_launcher = shutil.which("py") or shutil.which("py.exe")
+    if py_launcher:
+        try:
+            out = subprocess.run(
+                [py_launcher, "-3.12", "-c", "import sys;print(sys.executable)"],
+                capture_output=True, text=True, timeout=20,
+                creationflags=_NO_WINDOW)
+            if out.returncode == 0:
+                exe = (out.stdout or "").strip().splitlines()[-1].strip().strip('"')
+                if exe and _ver(exe) == (3, 12):
+                    base = exe
+        except Exception:
+            pass
+    if not base:
+        local = os.environ.get("LOCALAPPDATA", "")
+        for c in (os.path.join(local, "Programs", "Python", "Python312", "python.exe"),
+                  r"D:\Python312\python.exe", r"C:\Python312\python.exe"):
+            if c and _ver(c) == (3, 12):
+                base = c
+                break
+    if not base and sys.executable and _ver(sys.executable) == (3, 12):
+        base = sys.executable
+
+    if not base:
+        raise ValueError(
+            "未找到 Python 3.12，无法创建项目 venv。请先运行 pipeline\\install_deps.ps1 "
+            "（会自动 winget 安装 3.12 并建 venv），或手动安装 Python 3.12 后重试。"
+            "项目锁定 3.12，不会把依赖装到 3.13/3.14。")
+
+    # 用 3.12 基解释器在 deps_root 下建 venv（坏 venv 用 --clear 重建，--upgrade-deps 升 pip）
+    os.makedirs(deps_root, exist_ok=True)
+    try:
+        subprocess.run(
+            [base, "-m", "venv", os.path.join(deps_root, "venv"),
+             "--upgrade-deps", "--clear"],
+            check=True, timeout=120, creationflags=_NO_WINDOW)
+    except Exception as e:
+        raise ValueError(f"创建依赖目录 venv 失败（基解释器 {base}）: {e}")
+    if _ver(venv_py) != (3, 12):
+        raise ValueError(f"venv 已创建但版本不是 3.12: {venv_py}")
+    return os.path.abspath(venv_py)
+
+
 def start_install(kind="full"):
     """启动全量安装：普通权限探测 → 按需一次 UAC 提权 → 普通权限主安装。
 
@@ -2216,7 +2297,8 @@ def start_install(kind="full"):
         os.makedirs(d, exist_ok=True)
         wrapper = os.path.join(d, "wrapper.ps1")
         if kind == "ui":
-            py = sys.executable or "python"
+            # 强制锁定到项目 venv / 3.12，绝不跟着 Console 的启动解释器跑偏
+            py = _resolve_install_python()
             if py.lower().endswith("pythonw.exe"):
                 py = py[:-len("pythonw.exe")] + "python.exe"
             pkg_args = ",".join("'" + p.replace("'", "''") + "'"

@@ -52,6 +52,56 @@ function Warn($m)  { Write-Host "  [WARN] $m" -ForegroundColor Yellow }
 function Fail($m)  { Write-Host "  [FAIL] $m" -ForegroundColor Red }
 function Step($n,$t,$m) { Write-Host ""; Info "[$n/$t] $m" }
 
+function Test-PyVersion($exe, $major, $minor) {
+    if (-not $exe -or -not (Test-Path $exe)) { return $false }
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'SilentlyContinue'
+    try {
+        $v = & $exe --version 2>&1
+        $s = ($v | Out-String).Trim()
+        return ($s -match "^Python $major\.$minor(\.|$)")
+    } catch { return $false }
+    finally { $ErrorActionPreference = $saved }
+}
+
+function Get-Py312Base {
+    # 项目锁定 3.12（rapidocr 1.4.4 不支持 3.13+）。只认 3.12，拒绝 3.13/3.14。
+    # 1) py launcher -3.12（最准，能定位任意盘符安装的 3.12）
+    $pyCmd = Get-Command py -ErrorAction SilentlyContinue
+    if ($pyCmd) {
+        $out = & $pyCmd.Source -3.12 -c "import sys;print(sys.executable)" 2>$null
+        if ($LASTEXITCODE -eq 0 -and $out) {
+            $p = (($out | Select-Object -Last 1) -as [string]).Trim().Trim('"')
+            if (Test-PyVersion $p 3 12) { return $p }
+        }
+    }
+    # 2) 固定候选路径（含自定义盘符安装，如 D:\Python312）
+    foreach ($c in @(
+        (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
+        "D:\Python312\python.exe",
+        "C:\Python312\python.exe"
+    )) { if (Test-PyVersion $c 3 12) { return $c } }
+    # 3) PATH 上的 python（只接受 3.12，不会误拿 3.14）
+    $cmd = Get-Command python -ErrorAction SilentlyContinue
+    if ($cmd -and (Test-PyVersion $cmd.Source 3 12)) { return $cmd.Source }
+    return $null
+}
+
+function Ensure-DepsVenv($basePy, $depsRoot) {
+    # 保证 <deps_root>\venv 是一个 3.12 venv：合格则复用，否则用基解释器创建（坏 venv 用 --clear 重建）。
+    $venvPy = Join-Path $depsRoot "venv\Scripts\python.exe"
+    if (Test-PyVersion $venvPy 3 12) { return $venvPy }
+    if (-not $basePy) { throw "未找到 Python 3.12 基解释器，无法在 $depsRoot 创建 venv" }
+    if (-not (Test-Path $depsRoot)) { New-Item -ItemType Directory -Force -Path $depsRoot | Out-Null }
+    Ok "创建依赖目录 venv（基解释器 $basePy）→ $depsRoot\venv"
+    $saved = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    & $basePy -m venv (Join-Path $depsRoot "venv") --upgrade-deps --clear
+    $ErrorActionPreference = $saved
+    if (-not (Test-PyVersion $venvPy 3 12)) { throw "venv 创建失败或版本不是 3.12：$venvPy" }
+    return $venvPy
+}
+
 $TOTAL = 10
 $summary = [System.Collections.Generic.List[string]]::new()
 
@@ -59,31 +109,20 @@ $summary = [System.Collections.Generic.List[string]]::new()
 Step 1 $TOTAL "环境探测（Python / GPU / 内存 / 磁盘）"
 # ============================================================
 
-# --- Python：优先 memory 固定路径 -> PATH -> py launcher -> winget 安装 ---
+# --- Python：项目锁定 3.12（rapidocr 1.4.4 不支持 3.13+）。先找/装一个 3.12 基解释器，再用它建 venv ---
 $Py = $null; $PyPre = @()
-$pyCandidates = @(
-    (Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"),
-    (Join-Path $env:LOCALAPPDATA "Programs\Python\Python313\python.exe")
-)
-foreach ($c in $pyCandidates) { if (Test-Path $c) { $Py = $c; break } }
-if (-not $Py) {
-    $cmd = Get-Command python -ErrorAction SilentlyContinue
-    if ($cmd) { $Py = $cmd.Source }
-}
-if (-not $Py) {
-    $cmd = Get-Command py -ErrorAction SilentlyContinue
-    if ($cmd) { $Py = $cmd.Source; $PyPre = @("-3.12") }
-}
-if (-not $Py) {
-    Warn "未找到 Python，尝试用 winget 安装 Python 3.12 ..."
+$basePy = Get-Py312Base
+if (-not $basePy) {
+    Warn "未找到 Python 3.12，尝试用 winget 安装 ..."
     winget install Python.Python.3.12 --accept-source-agreements --accept-package-agreements
-    $Py = Join-Path $env:LOCALAPPDATA "Programs\Python\Python312\python.exe"
-    if (-not (Test-Path $Py)) { throw "Python 安装失败，请手动安装 Python 3.12 后重跑本脚本" }
-    Warn "Python 已安装，请重新打开终端后再运行本脚本（PATH 需刷新）"
+    $basePy = Get-Py312Base
+    if (-not $basePy) { throw "Python 3.12 安装失败，请手动安装 Python 3.12 后重跑本脚本" }
+    Warn "Python 3.12 已安装，继续创建 venv"
 }
-$pyVer = & $Py @PyPre --version 2>&1
-Ok "Python: $pyVer ($Py)"
-$summary += "Python: $pyVer"
+$Py = $basePy
+$pyVer = & $Py --version 2>&1
+Ok "Python 3.12 基解释器: $pyVer ($Py)"
+$summary += "Python base: $pyVer"
 
 # --- GPU 探测 ---
 $gpuName = ""; $gpuDriver = 0; $gpuVramGB = 0
@@ -125,18 +164,10 @@ if ($presetDeps -and ($DepsRoot -ne $presetDeps)) {
 Ok "DepsRoot: $DepsRoot"
 $summary += "DepsRoot: $DepsRoot"
 
-# --- Python 解释器优先用依赖目录里的 venv，避免污染系统 Python ---
-$venvPy = Join-Path $DepsRoot "venv\Scripts\python.exe"
-if (Test-Path $venvPy) {
-    if ($Py -ne $venvPy) {
-        $Py = $venvPy
-        $PyPre = @()
-        Ok "Python: 使用依赖目录 venv ($Py)"
-        $summary += "Python: venv ($Py)"
-    }
-} else {
-    Warn "依赖目录未发现 venv（$venvPy），本次安装会写入系统 Python"
-}
+# --- 依赖必须装进 <deps_root>\venv（3.12）：合格则复用，否则用基解释器创建，绝不写入系统 Python ---
+$Py = Ensure-DepsVenv $basePy $DepsRoot
+Ok "Python: 使用依赖目录 venv ($Py)"
+$summary += "Python: venv ($Py)"
 
 # --- torch channel 决策 ---
 if ($TorchChannel -eq "auto") {
