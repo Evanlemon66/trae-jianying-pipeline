@@ -70,25 +70,10 @@
   "default_preset_profile": "presets_a",
   "presets_a": [
     {
-      "name": "我的logo",
-      "anchor": "top-right",
-      "reference_width": 1080,
-      "reference_height": 1920
+      "name": "我的logo"
     },
     {
       "name": "我的角标贴纸"
-    },
-    {
-      "name": "我的滤镜",
-      "alpha": 0.03
-    }
-  ],
-  "presets_a_landscape": [
-    {
-      "name": "我的横屏logo",
-      "anchor": "top-right",
-      "reference_width": 1920,
-      "reference_height": 1080
     },
     {
       "name": "我的滤镜",

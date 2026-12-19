@@ -28,7 +28,6 @@ from pipeline import (  # noqa: E402
     _preset_parts,
     _write_pipeline_backup,
     apply_draft_cover,
-    canvas_orientation,
     find_draft_by_name,
     find_preset_by_name,
     gen_uuid,
@@ -359,8 +358,7 @@ def clone_draft_with_presets(source, target_name=None, preset_profile=None,
     # 保存写到一半的 JSON 复制进新草稿。
     src_draft = _read_stable_source(_src_content)
     if presets is None:
-        presets, src_desc = resolve_presets(
-            preset_profile, orientation=canvas_orientation(src_draft))
+        presets, src_desc = resolve_presets(preset_profile)
         print(f"🧩 B 预设来源: {src_desc or '无（不合并预设）'}")
     missing = _missing_media_paths(src_draft)
     if missing:

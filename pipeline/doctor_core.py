@@ -48,6 +48,7 @@ CORE_MODULES = {
     "psutil": "psutil",
     "requests": "requests",
     "websockets": "websockets",
+    "win32gui": "pywin32",
 }
 # AI/增强链路（缺了只影响对应功能，不阻塞基础剪辑/导出）
 AI_MODULES = {

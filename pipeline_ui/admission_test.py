@@ -524,6 +524,18 @@ def _build_admission_draft(cfg, presets):
     """
     series_dir, hits = resolve_series_dir(cfg['video'])
     dprint(f"  素材来源: {series_dir}（匹配 {hits} 个视频）")
+    # 重建前先删干净旧草稿（目录 + root_meta 索引），让 publish_staged_draft 走
+    # 「目标不存在 → 直接 move」的干净创建路径，而不是 rename-replace 替换路径——
+    # 后者会让剪映冷启动时判定草稿被外部篡改而清理掉（003439 失败根因）。
+    draft_dir = _admission_draft_dir(cfg)
+    if os.path.isdir(draft_dir):
+        from admission_draft import delete_draft_completely
+        res = delete_draft_completely(draft_dir, cfg['draft_name'])
+        dprint(f"  🗑 重建前删除旧草稿: 目录={'已删' if res['deleted_dir'] else '失败'} "
+               f"root_meta={'已清' if res['removed_meta'] else '无/未变'}"
+               + (f"（{res['detail']}）" if res['detail'] else ""))
+        if not res['deleted_dir'] and os.path.isdir(draft_dir):
+            raise RuntimeError(f'重建前删除旧草稿失败，中止: {res["detail"] or draft_dir}')
     from init_draft import init_draft
     r = init_draft(draft_name=cfg['draft_name'], video_dir=series_dir,
                    presets=presets, preset_profile=cfg['preset_profile'],
@@ -752,6 +764,10 @@ def calibrate(stop_after='export', vocal_mode='vocal', target_screen=None):
         if main is None:
             raise RuntimeError('主轨识别失败（无 video 行或 M2 封面校验未过）')
         rows_chk, *_ = scan_tracks(win)
+        # 主轨恒在时间线最底：主轨下方的行是底部亮带误检（见 hide_preset_tracks），
+        # 不计入轨道数对账——否则会出现 5≠4 硬失败。
+        _main_y_chk = int(main['ymid'])
+        rows_chk = [r for r in rows_chk if int(r['ymid']) <= _main_y_chk]
         if len(rows_chk) != _expected_tracks:
             raise RuntimeError(
                 f'轨道数 {len(rows_chk)} != 预期 {_expected_tracks}'

@@ -1374,6 +1374,31 @@ def _scroll_once(win, direction, mode, tr):
     return {'sent': True, 'reason': '', 'x': x, 'y': y}
 
 
+def _moved_toward(sig0, sig1, direction):
+    """sig1 相对 sig0 是否朝 direction 方向有**实质**位移。
+
+    只看「sig 变了没」会被反向位移蒙混：到顶后 wheel 已零位移，但
+    scrollbar 若朝反方向推（行数减少 / 顶部行被推走），sig 也会变，
+    于是被误判为「生效」，导致回顶 / 覆盖预扫永远不收敛。
+
+    up  = 看上方：应露出更靠上的新行（min 减小），或行整体下移；
+    down= 看下方：应露出更靠下的新行（max 增大），或行整体上移。
+    方向相反或原地抖动 → 不算有效位移。
+    """
+    if not sig0 or sig1 == sig0:
+        return False
+    if direction == 'up':
+        new_above = any(y < min(sig0) for y in sig1)
+        shifted = (len(sig1) == len(sig0) and
+                   (sum(sig1) - sum(sig0)) > len(sig0))  # 平均每行下移 >1px
+        return bool(new_above or shifted)
+    else:
+        new_below = any(y > max(sig0) for y in sig1)
+        shifted = (len(sig1) == len(sig0) and
+                   (sum(sig0) - sum(sig1)) > len(sig0))
+        return bool(new_below or shifted)
+
+
 def scroll_timeline_vertical(win, direction='down', modes=SCROLL_MODES) -> dict:
     """
     多态纵向滚动时间线：wheel / scrollbar **轮转起手**，谁有位移就用谁。
@@ -1419,7 +1444,7 @@ def scroll_timeline_vertical(win, direction='down', modes=SCROLL_MODES) -> dict:
         time.sleep(0.6)
         rows1, _tr, _img1, _wl1, _wt1 = _light_scan(win)
         sig1 = tuple(r['ymid'] for r in rows1)
-        moved = bool(sig0) and sig1 != sig0
+        moved = _moved_toward(sig0, sig1, direction)
         tried.append({'mode': mode, 'ok': moved,
                       'status': 'moved' if moved else 'zero', 'error': ''})
         dprint(f"  {'✅' if moved else '⚠️'} 滚动模态 {mode} "
@@ -1748,6 +1773,8 @@ def scroll_timeline_to_top(win, max_steps=8, source='') -> dict:
     zero_streak = 0
     already_top = False
     steps = max(1, int(max_steps))
+    nd_retry = 0          # not_delivered（窗口失焦）重试计数，限次避免死循环
+    ND_RETRY_MAX = 2
     for i in range(steps):
         r = scroll_timeline_vertical(win, direction='up')
         if r.get('ok'):
@@ -1758,6 +1785,19 @@ def scroll_timeline_to_top(win, max_steps=8, source='') -> dict:
                         'already_top': already_top, 'zero_streak': 0, 'sig': sig,
                         'cached': False, 'elapsed_s': round(time.time() - t0, 2),
                         'evidence': '回顶过程中时间线 rect 丢失'}
+            continue
+        # 滚动未送达（窗口被抢前台，如剪映常驻窗口 fg≠hwnd）→ 不直接判失败，
+        # 重新激活剪映到前台后重试本轮。复用 _refocus_jianying 的置顶激活绕法，
+        # 异常吞掉；限次内重试不消耗 zero_streak（失焦不等于真的滚动了）。
+        if r.get('reason') == 'not_delivered' and nd_retry < ND_RETRY_MAX:
+            nd_retry += 1
+            dprint(f"  🔄 滚动未送达（窗口失焦），重新激活前台后重试"
+                   f"（第 {nd_retry}/{ND_RETRY_MAX} 次）")
+            try:
+                _refocus_jianying(win)
+            except Exception:
+                pass
+            time.sleep(0.4)
             continue
         if r.get('reason') != 'all_modes_failed':
             dprint(f"  ⚠️ 回顶中止：滚动不可用（{r.get('reason')}）")
@@ -2673,6 +2713,12 @@ def hide_preset_tracks(win):
                 return None, []
             dprint("  ⚠️ 重扫后主轨丢失，中止预设轨整理")
             break
+        # 主轨恒在时间线最底：主轨 ymid 以下的行是底部刻度/空轨占位/分离音频
+        # 等非数据 UI（剪映 5.9 主轨下方的横向亮带会被 detect_track_rows 误判成
+        # 轨道行：亮度仅 ~130，刚过 row_brightness_thresh=90），既非主轨也非
+        # 预设轨——统一排除，避免误点 + 轨道数对账虚高（准入 5≠4 失败的根因）。
+        _main_y = int(main['ymid'])
+        rows = [r for r in rows if int(r['ymid']) <= _main_y]
         if rnd == 0:
             all_presets = [r for r in rows if r is not main]
             dprint(f"预设轨 {len(all_presets)} 条待 锁定+隐藏"

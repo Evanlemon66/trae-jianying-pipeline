@@ -1988,7 +1988,7 @@
   function batchDetailJobs(r) {
     if (r.schema_version !== 2) return "";
     return `<div class="batch-detail-jobs"><h3>子任务（执行顺序）</h3>${(r.jobs || []).map((j, i) => {
-      const reason = failureReason(j);
+      const reason = (j.status === "failed" || j.status === "stopped") ? failureReason(j) : "";
       return `<details class="acc batch-detail-job" data-batch-child="${esc(j.id)}" data-parent-run="${esc(r.id)}">
         <summary><h2>${esc(j.title || `${String(i + 1).padStart(2, "0")} · ${baseName(j.series_dir)}`)}</h2>
           <span class="acc-hint">${esc(j.stage ? j.stage.label : "—")}</span>${badge(j.status || "queued")}</summary>
@@ -2007,7 +2007,8 @@
   function historyDetail(d) {
     if (!d) return "";
     const r = d.run || {};
-    const failReason = bestFailureReason(r, d);
+    // 成功任务的 error_line 为空，bestFailureReason 会回退到日志末行，误标成失败原因。
+    const failReason = (r.status === "failed" || r.status === "stopped") ? bestFailureReason(r, d) : "";
     const failedJobs = (r.jobs || []).filter((j) => j.status === "failed" || j.status === "stopped");
     function kv(k, v, mono) {
       return `<div class="kv-item"><span class="k">${esc(k)}</span>
@@ -2133,6 +2134,10 @@
       ? '<span class="tag ok">可以执行 UI 自动剪辑</span>'
       : '<span class="tag fail">暂不能执行 UI 自动剪辑</span>';
     const run = d.running;
+    const stopping = !!(run && run.status === "stopping");
+    const stopBtn = run
+      ? `<button type="button" class="btn btn-danger" data-ui-stop ${stopping ? "disabled" : ""}>${stopping ? "停止中…" : "停止"}</button>`
+      : "";
     const rows = (d.checks || []).map((c) => {
       const tag = c.status === "ok" ? '<span class="tag ok">通过</span>'
         : c.status === "fail" ? '<span class="tag fail">未通过</span>'
@@ -2156,6 +2161,7 @@
           <button type="button" class="btn btn-secondary" data-ui-deps>安装 UI 依赖</button>
           <button type="button" class="btn btn-secondary" data-ui-refresh>重新检测</button>
           <button type="button" class="btn btn-primary" data-ui-run ${run ? "disabled" : ""}>运行准入校准</button>
+          ${stopBtn}
         </div></div>
       <div class="card-body">
         <p>${head} <span class="hint">检测时间 ${esc(d.generated_at || "")}</span></p>

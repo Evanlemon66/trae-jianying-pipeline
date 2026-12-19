@@ -201,7 +201,7 @@
     const res = await window.Dialog.confirm({
       title: "安装 UI 依赖",
       subtitle: "只装界面自动化基础包，使用当前 Python 3.12",
-      text: "将按 requirements.txt 安装 pyautogui、uiautomation、rapidocr_onnxruntime、opencv-python 等。\n不会安装 torch / demucs 等 AI 大包，也不会下载模型或 Chromium。",
+      text: "将按 requirements.txt 安装 pyautogui、uiautomation、pywin32、rapidocr_onnxruntime、opencv-python 等。\n不会安装 torch / demucs 等 AI 大包，也不会下载模型或 Chromium。",
       confirmText: "开始安装",
       danger: false
     });
@@ -219,6 +219,26 @@
     document.addEventListener("click", async (e) => {
       if (e.target.closest("[data-ui-deps]")) { installUiDeps(); return; }
       if (e.target.closest("[data-ui-refresh]")) { loadUiAdmission(); return; }
+      const sp = e.target.closest("[data-ui-stop]");
+      if (sp) {
+        if (sp.disabled) return;
+        const res = await window.Dialog.confirm({
+          title: "停止准入校准",
+          subtitle: "确认停止当前执行？",
+          text: "将强制结束准入脚本及其拉起的剪映进程。\n停止后可重新运行；未完成的校准不会保留。",
+          confirmText: "停止",
+          danger: true
+        });
+        if (!res.ok) return;
+        try {
+          const r = await API.stopUiAdmission();
+          toast(r.message || "已停止", r.ok ? "ok" : "err");
+          loadUiAdmission();
+        } catch (err) {
+          toast(err.message || String(err), "err");
+        }
+        return;
+      }
       const rn = e.target.closest("[data-ui-run]");
       if (!rn) return;
       const res = await window.Dialog.confirm({

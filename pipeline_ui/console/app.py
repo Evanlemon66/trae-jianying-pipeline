@@ -505,9 +505,6 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/env/presets/detect":
                 qs = parse_qs(urlparse(self.path).query)
                 return self._json(envinit.detect_presets((qs.get("root") or [""])[0]))
-            if path == "/api/env/presets/canvas":
-                qs = parse_qs(urlparse(self.path).query)
-                return self._json(envinit.detect_preset_canvases((qs.get("root") or [""])[0]))
             if path == "/api/console/autostart":
                 return self._json(envinit.autostart_status())
             if path.startswith("/api/"):
@@ -538,6 +535,10 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/ui/admission/run":
                 import ui_admission
                 ok, msg = ui_admission.start()
+                return self._json({"ok": ok, "message": msg})
+            if path == "/api/ui/admission/stop":
+                import ui_admission
+                ok, msg = ui_admission.stop()
                 return self._json({"ok": ok, "message": msg})
             if path == "/api/manual-ops/delete":
                 n = _delete_manual_ops(body.get("ids") or [],

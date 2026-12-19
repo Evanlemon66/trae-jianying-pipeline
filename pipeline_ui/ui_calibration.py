@@ -326,8 +326,12 @@ REQUIRED_PARAMS = {
                      'eye_strip': 2, 'blue_threshold': 0, 'lock_strip': 2,
                      'icon_l_ratio': 0, 'icon_r_ratio': 0, 'main_seg_click_x': 0},
     'audio_tab': {'coord': 2, 'ocr_region': 4},
-    'vocal_switch': {'switch_coord': 2, 'switch_click_coord': 2,
-                     'checkbox_offset': 2, 'blue_check': 0, 'appear_timeout': 0},
+    # vocal_switch 不列入必填（errors）：运行期 ensure_vocal_on 靠 OCR 定位行 +
+    # 默认值兜底——switch_coord / blue_check 根本不被读取；checkbox_offset 默认
+    # [-8,0]、appear_timeout 默认 90；switch_click_coord 是首次开启后自学习落盘。
+    # 且准入 --stop-after export 路径不会写 switch_coord 等（locate OCR 仅在
+    # stop_after=locate 时执行），与 switch_click_coord 不可能同一次写全，
+    # 列入必填会与准入产物矛盾、误阻断 pipeline。缺失统一在下方 warnings 提示。
     'recognize': {'subtitle_tab_center': 2, 'translate_switch_center': 2,
                   'translate_dropdown_center': 2, 'translate_english_center': 2,
                   'translate_list_region': 4, 'translate_value_region': 4,
@@ -402,9 +406,12 @@ def validate_calibration(calib: dict = None) -> dict:
     if not (th.get('lock_on_mean') and th.get('lock_off_mean')):
         warnings.append('track_header.lock_on/off_mean 未学习，锁定检测先用蓝像素规则')
     vs = calib.get('vocal_switch') or {}
-    for k in ('arrow_dx', 'arrow_dy'):
+    if not vs.get('switch_click_coord'):
+        warnings.append('vocal_switch.switch_click_coord 未学习，首次开启人声分离时用 OCR 定位')
+    for k in ('switch_coord', 'checkbox_offset', 'blue_check', 'appear_timeout',
+              'arrow_dx', 'arrow_dy'):
         if k not in vs:
-            warnings.append(f'vocal_switch.{k} 未落盘，用默认值')
+            warnings.append(f'vocal_switch.{k} 未落盘，用默认值/OCR 兜底（不阻断）')
 
     for s in _SNAPSHOT_SECTIONS:
         info.append(f"快照 {s}: {'有' if s in calib else '无'}（运行期重写，不阻断）")
