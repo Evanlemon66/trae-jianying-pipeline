@@ -36,6 +36,7 @@
     historyQuery: "",
     historyStatus: "all",
     historyPage: 1,
+    historyError: "",     // 历史接口失败原因（空串=正常）；失败时三张列表一起清空并出重试按钮
     historyTab: "console", // console / external / manual
     externalPage: 1,
     pageSize: 20,        // 历史 / 外部任务记录每页条数
@@ -1663,12 +1664,17 @@
       state.history = res.runs || [];
       state.externalHistory = res.external || [];
       state.manualHistory = res.manual_ops || [];
+      state.historyError = "";
       state.detail = null;
       renderHistoryPage();
     } catch (err) {
       toast(err.message, "err");
+      // 三个来源同一次请求失败，必须一起清空：只清前两个会留下上次的「归档清理 21」，
+      // 造出「0 / 0 / 21」的半新半旧视图（2026-12-19 实测：后端没起时页面显示 21 条）。
       state.history = [];
       state.externalHistory = [];
+      state.manualHistory = [];
+      state.historyError = err.message || "请求失败";
       renderHistoryPage();
     }
   }
@@ -2118,6 +2124,8 @@
     });
     const reload = $("#btn-reload-history");
     if (reload) reload.addEventListener("click", loadHistory);
+    const retry = $("#btn-retry-history");
+    if (retry) retry.addEventListener("click", loadHistory);
     const purge = $("#btn-purge-history");
     if (purge) purge.addEventListener("click", async () => {
       const conf = await window.Dialog.confirm({
