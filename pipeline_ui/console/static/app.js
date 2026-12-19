@@ -183,6 +183,11 @@
       const d = await API.uiAdmission();
       state.uiAdmission = d;
       el.innerHTML = View.uiAdmission(d);
+      // 执行中：日志自动滚到底部，用户实时看到最新进展
+      if (d.running) {
+        const logEl = document.getElementById("ui-run-log");
+        if (logEl) logEl.scrollTop = logEl.scrollHeight;
+      }
       // 准入执行中：轮询直到结束，用户能直接看到退出码与新生成的 json
       if (d.running && state.page === "ui") {
         setTimeout(() => { if (state.page === "ui") loadUiAdmission(); }, 4000);

@@ -2208,7 +2208,8 @@ def _restore_streams_before_export(draft_name):
 
 
 def run(draft_name, output_path, move_output=False, expected_duration=None,
-        keep_open=False, fallback_dir=None, cold_start=False, resolution=None):
+        keep_open=False, fallback_dir=None, cold_start=False, resolution=None,
+        reuse_edit=False):
     # 进度上下文每次任务重来：采样/已通知档位清零；预期总量在导出开始前采样一次
     # （旧成品此刻还在原地，量到的就是上一版 size，等价于 job outputs 里那个数）
     _PROGRESS_SAMPLES.clear()
@@ -2258,31 +2259,46 @@ def run(draft_name, output_path, move_output=False, expected_duration=None,
         _flow(f"素材预检通过：{ok_n} 个源文件通过校验")
         _PREFLIGHT_DONE[0] = True
 
-    # 2. 确保实例可用：三个入口（watcher / series_runner / 直调本脚本）都只表达
-    #    意图，是否复用、是否干净重启由实例管理器的唯一口径判定；复用前提是
-    #    "首页真能用"（能枚举到可交互控件），假死实例一律重启，不再带病复用。
+    # 2. 确保实例可用：reuse_edit 时草稿已在编辑页且刚操作完，直接绑定窗口导出，
+    #    跳过「软关回首页 → 重开草稿」（剪映 5.9 上软关后立即重开同一草稿，
+    #    is_edit_page 会长时间 False，触发 80s 打开草稿超时反复失败）；
+    #    其余入口仍由实例管理器判定复用/重启，前提是首页真能用。
     _TASK["phase"] = "cold_start"
     exporter = Exporter(auto_connect=False)
-    try:
-        ok = _get_manager(exporter).ensure_for_export(force_clean=cold_start)
-    except jy_instance.JyInstanceError as e:
-        raise Exception(f"冷启动失败：{e}")
-    if not ok:
-        raise Exception("冷启动失败：剪映未能停在可交互首页")
-    _rebind_from_manager(exporter)
-    dprint("✅ 实例就绪（可交互首页），开始导出流程")
-    _flow("实例就绪：可交互首页（复用/重启由管理器判定）")
+    reused_edit = False
+    if reuse_edit:
+        try:
+            exporter.connect(retry=True)
+            reused_edit = bool(exporter.is_edit_page())
+        except Exception as e:
+            dprint(f"⚠️ 复用编辑页探测失败，回退常规流程: {e}")
+        if reused_edit:
+            dprint("✅ 复用当前编辑页（跳过软关回首页/重开草稿），开始导出流程")
+            _flow("实例就绪：复用当前编辑页")
+        else:
+            dprint("⚠️ 声明复用但当前不在编辑页，回退到常规「首页→打开草稿」流程")
+    if not reused_edit:
+        try:
+            ok = _get_manager(exporter).ensure_for_export(force_clean=cold_start)
+        except jy_instance.JyInstanceError as e:
+            raise Exception(f"冷启动失败：{e}")
+        if not ok:
+            raise Exception("冷启动失败：剪映未能停在可交互首页")
+        _rebind_from_manager(exporter)
+        dprint("✅ 实例就绪（可交互首页），开始导出流程")
+        _flow("实例就绪：可交互首页（复用/重启由管理器判定）")
 
     # 3. 导出前修复：剪映可能在 pipeline 发布后打开过草稿，
-    # 自动合并串流 video segments 导致 crop 元数据丢失 → 音画不同步
+    #    自动合并串流 video segments 导致 crop 元数据丢失 → 音画不同步
     restored = _restore_streams_before_export(draft_name)
     _flow("导出前轨道检查：已从备份恢复串流片段" if restored else "导出前轨道检查：轨道正常，无需恢复")
 
-    # 2. 打开草稿
-    _TASK["stage"] = "打开草稿"
-    _TASK["phase"] = "open_draft"
-    exporter.open_draft(draft_name)
-    _flow("已进入编辑页")
+    if not reused_edit:
+        # 打开草稿：reuse_edit 时已在编辑页，跳过
+        _TASK["stage"] = "打开草稿"
+        _TASK["phase"] = "open_draft"
+        exporter.open_draft(draft_name)
+        _flow("已进入编辑页")
 
     # 2.5 磁盘预检（移植自老脚本）：目标盘余量不足预估成品 1.2 倍时直接拒绝启动
     _check_disk_space(output_path, expected_duration)
@@ -2437,6 +2453,9 @@ if __name__ == "__main__":
     parser.add_argument("--cover-fallback-image", default=None, metavar="图片",
                         help="剪映未生成 <剧名>-封面.jpg 时用它补位（通常是草稿里的 draft_cover.jpg，"
                              "即用户上传的自定义封面），避免导出成功却因缺封面判失败")
+    parser.add_argument("--reuse-edit", action="store_true",
+                        help="复用当前已打开的编辑页直接导出（跳过软关回首页/重开草稿）；"
+                             "仅当草稿确实在编辑页时生效，否则自动回退常规流程。准入场景使用")
 
     args = parser.parse_args()
 
@@ -2460,7 +2479,8 @@ if __name__ == "__main__":
                 move_output=args.move, expected_duration=args.expect_duration,
                 keep_open=args.keep_open, fallback_dir=args.fallback_dir,
                 cold_start=args.cold_start and attempt == 1,
-                resolution=args.resolution)
+                resolution=args.resolution,
+                reuse_edit=args.reuse_edit)
             if os.environ.get("JY_GUARD_PARENT") != "1":
                 gate_ok, gate_brief = _post_export_gate(
                     args.draft_name, args.output_path, require_cover=not args.no_cover,
