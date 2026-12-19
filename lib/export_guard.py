@@ -40,12 +40,21 @@ EXPORT_CONFIG_NAME = "export_config.json"
 
 # ── 守卫 1：崩溃回收 ─────────────────────────────────────────────
 
-def progress_mtime(mp4_path: str) -> float:
-    """导出进度文件 mtime（心跳）：运行中在剧名目录同级，完成后在 mp4 旁。"""
+def progress_paths(mp4_path: str) -> list[str]:
+    """导出进度侧写的候选位置：运行中在剧名目录同级，完成后搬到 mp4 旁。
+
+    所有需要**读**进度文件的地方都应走这里，避免各处自己拼路径导致口径漂移
+    （batch_runner 曾只拼 mp4 旁那一份，运行中永远读不到，UI 也就等不到失败信号）。
+    """
     out_dir = os.path.dirname(os.path.abspath(mp4_path))
     side = os.path.join(os.path.dirname(out_dir), os.path.basename(out_dir) + ".progress.json")
+    return [side, mp4_path + ".progress.json"]
+
+
+def progress_mtime(mp4_path: str) -> float:
+    """导出进度文件 mtime（心跳）：运行中在剧名目录同级，完成后在 mp4 旁。"""
     ts = 0.0
-    for p in (side, mp4_path + ".progress.json"):
+    for p in progress_paths(mp4_path):
         try:
             ts = max(ts, os.path.getmtime(p))
         except OSError:

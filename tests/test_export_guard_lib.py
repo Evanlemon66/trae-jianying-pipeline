@@ -9,6 +9,7 @@
   E watcher 路径（cw.apply_export_config）：cut_s 写 job、derive 覆盖生效，
     且 watcher.log 文案与抽离前一致
   F 崩溃回收：exporting 心跳超时 → retrying（eg.reap_stale）
+  G 进度侧写路径：运行中在剧名目录同级 / 完成后在 mp4 旁，心跳跟随最新位置
 
 运行：python tests\\test_export_guard_lib.py（纯临时目录；不碰真实剧/真实草稿）
 """
@@ -154,6 +155,22 @@ st["updated_at"] = es._iso(st["heartbeat_ts"])
 es._atomic_write(jd_f, st)
 check("F1 心跳超时回收为 retrying", eg.reap_stale(jd_f) is True)
 check("F2 磁盘状态已落盘", es._read_raw(jd_f)["status"] == "retrying")
+
+# ── G：进度侧写路径口径（batch_runner 等待循环与 watcher 共用）──────
+print("\n== G 进度侧写路径 ==")
+mp4_g = os.path.join(TMP, "out_g", "剧G", "剧G.mp4")
+os.makedirs(os.path.dirname(mp4_g), exist_ok=True)
+paths_g = eg.progress_paths(mp4_g)
+check("G1 运行中侧写在剧名目录同级",
+      paths_g[0] == os.path.join(TMP, "out_g", "剧G.progress.json"), paths_g)
+check("G2 完成后侧写在 mp4 旁", paths_g[1] == mp4_g + ".progress.json", paths_g)
+with open(paths_g[0], "w", encoding="utf-8") as f:
+    json.dump({"status": "running"}, f)
+check("G3 只有运行中侧写时也能读到心跳", eg.progress_mtime(mp4_g) > 0)
+with open(paths_g[1], "w", encoding="utf-8") as f:
+    json.dump({"done": True}, f)
+check("G4 搬到 mp4 旁后心跳跟随新位置",
+      abs(eg.progress_mtime(mp4_g) - os.path.getmtime(paths_g[1])) < 1e-6)
 
 print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项: {fails}"))
 sys.exit(1 if fails else 0)
