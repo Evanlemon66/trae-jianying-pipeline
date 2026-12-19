@@ -87,6 +87,10 @@ function Start-Console {
         Write-Host '[错误] 未找到 Python 3.12（项目依赖锁定 3.12；可用 TRAE_PYTHON 指定解释器路径）。' -ForegroundColor Red
         return $false
     }
+    # 服务日志重定向到文件时，Windows 下子进程 stdout 会落回 ANSI/GBK，
+    # 日志里的 ✅/⚠️ 等字符直接 print 会 UnicodeEncodeError（UI 准入页「加载失败」）。
+    # 显式给子进程 UTF-8 stdout，与 envinit/runner 对子进程的口径一致。
+    $env:PYTHONIOENCODING = 'utf-8'
     Start-Process -FilePath $py -ArgumentList 'pipeline_ui\console\app.py' -WorkingDirectory $Repo -WindowStyle Hidden `
         -RedirectStandardOutput (Join-Path $LogDir 'server.out.log') `
         -RedirectStandardError (Join-Path $LogDir 'server.err.log')

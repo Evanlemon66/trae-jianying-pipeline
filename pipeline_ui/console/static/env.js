@@ -195,6 +195,17 @@
 
   // ── 写操作确认（统一 Dialog） ───────────────────────────────────
   const ACTIONS = {
+    "deps.install.ui": {
+      title: "确认执行：安装 UI 依赖",
+      subtitle: "只装界面自动化基础包，使用当前 Python 3.12",
+      text: "将按 requirements.txt 安装 pyautogui、uiautomation、rapidocr_onnxruntime、opencv-python 等。\n不会安装 torch / demucs 等 AI 大包，也不会下载模型或 Chromium。",
+      details: [
+        "体积小、速度快，够跑 UI 自动剪辑",
+        "AI 依赖（字幕/人声分离）保持原样，缺失只影响命令行走字链路",
+        "安装期间不能提交剪辑任务"
+      ],
+      confirmText: "开始安装"
+    },
     "deps.install": {
       title: "确认执行：全量安装依赖",
       subtitle: "先普通权限探测；仅存在管理员项（长路径 / VC++ / 缺失 ffmpeg）时才弹一次 UAC",
@@ -277,9 +288,11 @@
     });
     if (!r.ok) return;
     try {
-      if (action === "deps.install") {
-        toast("安装已启动：正在普通权限探测，仅在需要时弹一次 UAC…", "info");
-        const job = await API.envAction({ action: "deps.install" });
+      if (action === "deps.install" || action === "deps.install.ui") {
+        toast(action === "deps.install.ui"
+          ? "UI 依赖安装已启动：只装界面自动化基础包…"
+          : "安装已启动：正在普通权限探测，仅在需要时弹一次 UAC…", "info");
+        const job = await API.envAction({ action });
         setJobDismissed("");
         state.jobLogOpen = true;
         state.job = job; renderJob(); pollJob();
@@ -327,7 +340,7 @@
       }
     } catch (err) {
       toast(err.message || String(err), "err");
-      if (action === "deps.install") {
+      if (action === "deps.install" || action === "deps.install.ui") {
         state.job = await API.envJob().catch(() => null);
         renderJob();
       }
@@ -636,12 +649,15 @@
     if (state.activeDepTab !== "depsDetail") { box.innerHTML = ""; return; }
     const installBtn = `<button type="button" class="btn btn-secondary btn-sm" data-action="deps.install"
       data-label="全量安装依赖">全量安装依赖</button>`;
+    // 快速上手只需要界面自动化基础包；与「全量安装依赖」并列，避免再去 UI 准入页找入口
+    const uiInstallBtn = `<button type="button" class="btn btn-secondary btn-sm" data-action="deps.install.ui"
+      data-label="安装 UI 依赖">安装 UI 依赖</button>`;
     if (!d) {
       const failed = state.full && state.full.status === "error";
       box.innerHTML = `<section class="card">
         <div class="card-head"><div><h2>依赖明细</h2>
           <span class="card-sub">torch CUDA / Chromium / ffmpeg / OCR / 模型实测</span></div>
-          ${installBtn}</div>
+          ${uiInstallBtn}${installBtn}</div>
         <div class="card-body">${failed
           ? `<div class="notice fail">上次完整检查失败（${esc(state.full.generated_at)}）：${esc(state.full.error || "未知错误")}</div>`
           : '<p class="hint">尚未完整检查。点上方「完整检查」执行；快速盘点不会生成依赖明细。</p>'}</div>
@@ -659,6 +675,7 @@
         <span class="card-sub">正常 ${s.ok} · 警告 ${s.warn} · 缺失/版本不符 ${s.fail} · ${esc(d.python)} · 上次完整检查 ${esc(d.generated_at)}</span></div>
         <div class="head-actions">
           <span class="tag ${s.fail ? "fail" : s.warn ? "warn" : "ok"}">共 ${d.rows.length} 项</span>
+          ${uiInstallBtn}
           ${installBtn}
         </div>
       </div>

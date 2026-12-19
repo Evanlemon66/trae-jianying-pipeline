@@ -415,11 +415,29 @@ setup_dpi()
 _DPRINT_T0 = None   # 设为 time.time() 时，dprint 每行加 [+耗时s] 前缀
 
 
+def _emit(line):
+    """编码安全的 stdout 输出。
+
+    中文 Windows 下 Console 服务被重定向到文件/管道时 stdout 编码是 GBK，
+    日志里的 ✅ / ⚠️ 等字符直接 print 会抛 UnicodeEncodeError，
+    把整条调用链（如准入页 collect）打断成「加载失败」。
+    这里对不可编码字符降级为 '?'，保证日志永不中断；stdout 为 None（pythonw）时静默跳过。
+    """
+    out = sys.stdout
+    if out is None:
+        return
+    try:
+        print(line, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(out, "encoding", None) or "utf-8"
+        print(line.encode(enc, "replace").decode(enc, "replace"), flush=True)
+
+
 def dprint(msg):
     if _DPRINT_T0 is not None:
-        print(f"[*] [+{time.time() - _DPRINT_T0:6.2f}s] {msg}", flush=True)
+        _emit(f"[*] [+{time.time() - _DPRINT_T0:6.2f}s] {msg}")
     else:
-        print(f"[*] {msg}", flush=True)
+        _emit(f"[*] {msg}")
 
 
 # 运行期可热设（准入/排障时 os.environ['DEBUG']='1'）
