@@ -191,9 +191,13 @@
       ${cta ? `<button type="button" class="btn btn-secondary btn-sm" data-goto-page="${esc(cta.page)}">${esc(cta.label)}</button>` : ""}</div>`;
   }
 
-  // 首次使用引导：环境未就绪时在任务页顶部给一条可跳转的提示
+  // 首次使用引导：环境未就绪时在任务页顶部给一条可跳转的提示。
+  // 2026-12-18：① UI 初始化已完成（guide.uiReady）时纯警告不再打扰；
+  //             ② watcher 相关警告由服务端从计数里剔除（guide.watcher_warn 只展示）。
+  //             有 fail 或缺预设时仍然提示（真实阻断必须让用户看到）。
   function guideBanner(guide) {
     if (!guide) return "";
+    if (guide.uiReady && !guide.fail && !guide.noPresets) return "";
     const bits = [];
     if (guide.noPresets) bits.push("presets.json 里还没有预设组（presets_a / presets_b）");
     if (guide.fail) bits.push(guide.fail + " 项环境检查未通过");

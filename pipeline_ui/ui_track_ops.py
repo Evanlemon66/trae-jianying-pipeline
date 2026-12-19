@@ -122,12 +122,22 @@ def get_window_rect(win):
 # 时间线 rect 缓存（2026-12-17 性能改造）：
 # 编辑页 UIA 全树 171 节点、遍历一次实测 4.3-4.9s，而 MainTimeLineRoot 的 rect
 # 在同一次编辑会话里只随窗口尺寸变化（面板是悬浮层，不改变 rect 左缘：
-# 全程实测 TR_L=13）。缓存键与 _HDR_KEY 同口径（窗口矩形），TTL 默认 8s
-# （ui_calibration scan.timeline_rect_ttl 可调）；取不到 rect 时只缓存 1s，
-# 免得"时间线稍后才渲染好"被 8s 的错误缓存挡住。
+# 全程实测 TR_L=13）。缓存键与 _HDR_KEY 同口径（窗口矩形）。
+#
+# 2026-12-18 修正（面板停靠维度）：上面「面板是悬浮层」只对**悬浮**面板成立。
+# 左侧素材面板**停靠展开**时时间线被右推约 541px，而停靠/收起**不改变窗口矩形**，
+# 缓存键 (hwnd, 窗口矩形) 完全看不出差别 → 命中旧 rect 后整轮扫描都打在面板上。
+# 这里选「廉价可用」的方案：拿不到像素/几何探针写进缓存键，就把 TTL 从 8s 降到
+# 1.5s（布局变化最多 1.5s 自愈，`ui_calibration scan.timeline_rect_ttl` 仍可调），
+# 并在真正消费 rect 的 _strip_scan 里做一次
+# **自证**：用缓存 rect 扫不到任何行 → 作废缓存重取，新 rect 变了就重扫一次。
+# 这样正常路径（扫得到行）零额外开销，异常路径（停靠切换）只付一次 UIA。
 _TR_CACHE = {}
-_TR_TTL_DEFAULT = 8.0
+_TR_TTL_DEFAULT = 1.5
 _TR_TTL_MISS = 1.0
+# rect 自证节流：同一窗口 2s 内最多重取一次，避免「时间线确实空」时每轮扫描都付 UIA
+_TR_REVALIDATE_GAP_S = 2.0
+_TR_REVALIDATE_TS = {}
 
 
 def _tr_key(win):
@@ -338,8 +348,18 @@ def invalidate_track_types():
 #        （两边都自洽或都不自洽 → 回退 UIA）。数组顺序约定靠证据投票，不靠假设。
 #   词表与改造前一致（text/audio/video/unknown）；sticker 等归入 video（同为预设轨，
 #   点击/隐藏语义一致）。
+# 2026-12-18 收紧（第 0 道门）：draft 是「DRAFT_ROOT 下最近修改的那个」，不一定等于
+#   界面上打开的那个（另一进程在建稿 / 恰有同轨道数的另一份草稿）。类型被采纳会直接
+#   决定 hide_text_tracks_only 隐藏谁（丢层）与 _cap_pixel_text 裁谁（硬字幕），
+#   所以在三道门之前先要一条**界面侧身份证据**，证据不成立一律回退 UIA。
 _TYPE_HINT_CACHE = {}
 _HINT_LOG_SIG = None
+_ID_LOG_SIG = None
+
+# 本会话基准（模块首次加载时刻）：草稿 mtime 晚于它才算「本次会话里被剪映写过」。
+_SESSION_T0 = time.time()
+_DRAFT_ID_CACHE = {}        # (hwnd, 窗口标题, draft 路径, mtime_ns, size) → (ok, 方式, 值)
+_DRAFT_ID_CACHE_MAX = 8
 
 
 def _draft_tracks_cached():
@@ -379,7 +399,106 @@ def _norm_track_type(t: str) -> str:
     return 'video'
 
 
-def _type_hint_topdown(n_rows: int, text_mask: List[bool]):
+def _win_hwnd(win) -> int:
+    """窗口句柄（UIA wrapper 的 NativeWindowHandle 是本地属性，不触发 UIA 查询）。"""
+    try:
+        return int(getattr(win, 'NativeWindowHandle', 0) or 0)
+    except Exception:
+        return 0
+
+
+def _win_title(hwnd) -> str:
+    """窗口标题（纯 Win32 GetWindowText，毫秒级；取不到返回 ''）。"""
+    try:
+        from ui_core import hwnd_identity_ok
+        ident = hwnd_identity_ok(hwnd)
+        return (ident[0] if ident else '') or ''
+    except Exception:
+        return ''
+
+
+def _title_has_draft(title: str, name: str) -> bool:
+    """标题里是否真的带了草稿名（先剥掉恒定不变的应用名，避免「剪映」误命中）。
+
+    剪映 5.9 首页/编辑页标题都叫「剪映专业版」（见 ui_core._detect_page 注释），
+    所以这条在 5.9 上实际不会成立；留着是为了「标题含草稿名」的版本/环境。
+    """
+    if not title or not name or len(name) < 2:
+        return False
+    rest = title
+    for tok in ('剪映专业版', 'JianyingPro', 'Jianying', '剪映'):
+        rest = rest.replace(tok, ' ')
+    return name in rest
+
+
+def _draft_identity_evidence(win, draft_path):
+    """界面侧草稿身份证据：证明 draft_path 就是界面上当前打开的那个草稿。
+
+    返回 (ok, 方式, 值)；ok=False 时调用方必须回退 UIA（数量/类型宁可慢也不猜）。
+    按可行性择优（都不成立就是不可证）：
+      title : 窗口标题里出现 draft 所在目录名 → 强证据（唯一确定性来源）；
+      mtime : 标题不含草稿名（剪映 5.9 恒为「剪映专业版」）→ 弱证据「这份 draft 是
+              本会话开始之后被写过的」：mtime >= 本会话基准 _SESSION_T0。
+              ⚠️ 不再要求「距今 < 30 分钟」：长任务（人声分离 2h+）期间草稿可能长时间
+              不被重写，加了年龄窗口会让 [extract] 阶段回退到 UIA 全树（50-110s/次），
+              把提速全部抵消。只要求「本会话内被写过」即可证明它不是别的会话的旧稿。
+      none  : 标题不可得且 mtime 早于本会话 → 身份不可证，回退。
+    结论按 (hwnd, 标题, draft 路径, mtime, size) 缓存，同一份草稿的重复扫码零额外开销。
+    """
+    if not draft_path:
+        return False, 'none', 'draft 路径不可得'
+    hwnd = _win_hwnd(win)
+    title = _win_title(hwnd)
+    try:
+        st = os.stat(draft_path)
+        mtime_ns = int(getattr(st, 'st_mtime_ns', int(st.st_mtime * 1e9)))
+        size = int(st.st_size)
+    except Exception as e:
+        return False, 'none', f'draft 不可读({type(e).__name__})'
+    key = (hwnd, title, draft_path, mtime_ns, size)
+    hit = _DRAFT_ID_CACHE.get(key)
+    if hit is not None:
+        return hit
+    name = os.path.basename(os.path.dirname(draft_path))
+    mtime = mtime_ns / 1e9
+    age = time.time() - mtime
+    if _title_has_draft(title, name):
+        res = (True, 'title', name)
+    elif mtime >= _SESSION_T0:
+        res = (True, 'mtime', f'{name}/draft_content.json 本会话内写入（{age:.0f}s 前）')
+    else:
+        why = (f'窗口标题不含草稿名({title or "-"})' if title and name else '窗口标题不可得')
+        res = (False, 'none', f'{why}，且 draft 早于本会话写入（{age / 60:.0f} 分钟前）')
+    if len(_DRAFT_ID_CACHE) > _DRAFT_ID_CACHE_MAX:
+        _DRAFT_ID_CACHE.clear()
+    _DRAFT_ID_CACHE[key] = res
+    return res
+
+
+def _log_draft_identity(ok, way, val):
+    """🧭 身份证据只在结论变化时打一次，避免每次扫码刷屏。"""
+    global _ID_LOG_SIG
+    sig = (ok, way, val)
+    if sig == _ID_LOG_SIG:
+        return
+    _ID_LOG_SIG = sig
+    if ok:
+        dprint(f"  🧭 草稿身份证据: {way}={val}")
+    else:
+        dprint(f"  ⚠️ 草稿身份证据不成立: {way}={val}")
+
+
+def _draft_identity_ok(win, draft_path):
+    """(ok, 原因)：ok=True 才能采用 draft 的轨道事实；任何异常一律回退。"""
+    try:
+        ok, way, val = _draft_identity_evidence(win, draft_path)
+    except Exception as e:
+        return False, f'身份证据判定异常({type(e).__name__})'
+    _log_draft_identity(ok, way, val)
+    return (True, '') if ok else (False, f'草稿身份不可证: {val}')
+
+
+def _type_hint_topdown(n_rows: int, text_mask: List[bool], win=None):
     """draft tracks → 屏幕自上而下的行类型列表；不可靠时返回 (None, 原因)。
 
     调用方必须把 None 当作"回退 UIA"，不得自己猜。
@@ -388,6 +507,11 @@ def _type_hint_topdown(n_rows: int, text_mask: List[bool]):
     trs, why = _draft_tracks_cached()
     if not trs:
         return None, why
+    # 第 0 道门：草稿身份证据（没有 win 也要回退——身份无法证明就不许用 draft 定类型）
+    from ui_extract_audio import _draft_path
+    ok, id_why = _draft_identity_ok(win, _draft_path())
+    if not ok:
+        return None, id_why
     if len(trs) != n_rows:
         return None, f'轨道数不等({len(trs)}≠{n_rows})'
     arr = [_norm_track_type(t) for t, _n in trs]
@@ -425,7 +549,7 @@ def _type_hint_topdown(n_rows: int, text_mask: List[bool]):
     return seq, ''
 
 
-def _cap_pixel_text(prelim):
+def _cap_pixel_text(prelim, win=None):
     """像素字幕行数 > draft 文本轨数时，只认最靠上的 N 行，其余降级为 video。
 
     2026-12-18 事故（五灵根废体）：draft 只有 4 轨 video/video/sticker/video（无 text 轨），
@@ -443,6 +567,11 @@ def _cap_pixel_text(prelim):
         return prelim
     trs, _why = _draft_tracks_cached()
     if not trs or len(trs) != len(prelim):
+        return prelim
+    # 第 0 道门（与 _type_hint_topdown 同一条证据）：裁剪同样按 draft 事实改判，
+    # 草稿身份不可证时不动 pixel 结论（反向风险：把真字幕轨降级 → 成品带硬字幕）。
+    from ui_extract_audio import _draft_path
+    if not _draft_identity_ok(win, _draft_path())[0]:
         return prelim
     n_text = sum(1 for t, _n in trs if _norm_track_type(t) == 'text')
     idx = [i for i, p in enumerate(prelim) if p['pix_text']]
@@ -545,7 +674,7 @@ def scan_tracks(win) -> Tuple[list, np.ndarray, int, int, int, int]:
     raw_rows = detect_track_rows(img, WL, WT, WW, TR_T, TR_B, tr[0], _HDR_SCALE)
 
     # 先出像素行（颜色只判字幕 + 眼睛状态），再尝试用 draft tracks 定类型；
-    # 提示不可靠 → 完整走改造前的 UIA 路径（三道门见 _type_hint_topdown）
+    # 提示不可靠 → 完整走改造前的 UIA 路径（第 0 道门 + 三道门见 _type_hint_topdown）
     prelim = []
     for a, b in raw_rows:
         ymid = (a + b) // 2
@@ -555,8 +684,8 @@ def scan_tracks(win) -> Tuple[list, np.ndarray, int, int, int, int]:
             'hidden': is_row_hidden(img, WL, WT, WW, ymid),
         })
     # 像素字幕误判裁剪（贴纸轨橙红与字幕条同色，见 _cap_pixel_text）
-    prelim = _cap_pixel_text(prelim)
-    hint, hint_why = _type_hint_topdown(len(prelim), [p['pix_text'] for p in prelim])
+    prelim = _cap_pixel_text(prelim, win)
+    hint, hint_why = _type_hint_topdown(len(prelim), [p['pix_text'] for p in prelim], win)
     if hint is not None:
         return ([{'type': hint[i], 'y_top': p['y_top'], 'y_bot': p['y_bot'],
                   'ymid': p['ymid'], 'hidden': p['hidden']}
@@ -943,21 +1072,44 @@ def _strip_scan(win, rows_hint=None, tr=None):
 
     与 _light_scan 的区别只有一个：不截全窗、不重新枚举 UIA（rect 走缓存）。
     rows_hint 只用于把"这一行是什么类型"接续下来，探测到的 y/隐藏态仍以本次实测为准。
+
+    缓存自证（2026-12-18，见 _TR_CACHE 注释）：左侧面板停靠展开会把时间线右推
+    约 541px，而缓存键看不出这个变化。这里用「本函数本来就要做的行扫描」当探针：
+    用缓存 rect 扫不到任何行 → 作废缓存并重取 rect；新 rect 不同说明布局真变了，
+    用新 rect 再扫一次（只重扫一次）。扫得到行就说明缓存仍有效，正常路径零额外开销。
     """
     WL, WT, WW, WH = get_window_rect(win)
+    tr_explicit = tr is not None
     tr = tr or get_timeline_rect(win)
     if not tr:
         invalidate_timeline_rect(win)
         tr = get_timeline_rect(win, ttl=0)
     if not tr:
         return [], None, None, WL, WT
-    try:
-        _set_header_geom(win, WL, tr[0], WW, WT, WH)
-        img = _icon_strip_img(win, WL, WT, WW, WH)
-        spans = detect_track_rows(img, WL, WT, WW, tr[1], tr[3], tr[0], _HDR_SCALE)
-    except Exception as e:
-        dprint(f"  ⚠️ 条带行检测失败: {e}")
-        return [], tr, None, WL, WT
+    spans = []
+    img = None
+    for _attempt in (0, 1):
+        try:
+            _set_header_geom(win, WL, tr[0], WW, WT, WH)
+            img = _icon_strip_img(win, WL, WT, WW, WH)
+            spans = detect_track_rows(img, WL, WT, WW, tr[1], tr[3], tr[0], _HDR_SCALE)
+        except Exception as e:
+            dprint(f"  ⚠️ 条带行检测失败: {e}")
+            return [], tr, None, WL, WT
+        if spans or tr_explicit:
+            break
+        key = _tr_key(win)
+        now = time.time()
+        if now - _TR_REVALIDATE_TS.get(key, 0.0) < _TR_REVALIDATE_GAP_S:
+            break          # 刚自证过（时间线确实是空的），别再付一次 UIA
+        _TR_REVALIDATE_TS[key] = now
+        invalidate_timeline_rect(win)
+        fresh = get_timeline_rect(win, ttl=0)
+        if not fresh or tuple(fresh) == tuple(tr):
+            break          # 重取无变化：rect 本身没问题，扫不到行是内容为空
+        dprint(f"  ↻ 时间线 rect 缓存失效（缓存 rect 扫不到行）→ 重取 "
+               f"{tuple(tr)} → {tuple(fresh)}，按新 rect 重扫一次")
+        tr = fresh
     rows = []
     for a, b in spans:
         ymid = (a + b) // 2

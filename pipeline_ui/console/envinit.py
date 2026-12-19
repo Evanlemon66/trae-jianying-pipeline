@@ -886,7 +886,48 @@ def inventory():
         for it in g["items"]:
             summary[it["status"] if it["status"] in summary else "warn"] += 1
     return {"generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "groups": groups, "summary": summary}
+            "groups": groups, "summary": summary, "guide": _guide_of(groups)}
+
+
+def _ui_initialized():
+    """UI 自动化是否已完成初始化（校准文件存在即视为完成）。
+
+    依据：ui_calibration.json 只在 UI 侧首次跑通并落盘校准后才会生成。
+    """
+    try:
+        calib = os.path.join(paths.REPO, "pipeline_ui", "ui_calibration.json")
+        return os.path.exists(calib)
+    except Exception:
+        return False
+
+
+def _guide_of(groups):
+    """「提交任务」页顶部提示的计数口径（与 summary 不同）。
+
+    用户要求（2026-12-18）：
+      ① watcher 相关的警告不弹（watcher 计划任务 / 运行时 / 锁 / 扫描根）；
+      ② UI 初始化已完成时，纯警告不再打扰（有 fail 或缺预设仍提示）。
+    因此这里单独算一份：fail/warn 已剔除 watcher 项，并带上 ui_ready 与
+    watcher_warn（仅供日志/环境页展示，不参与弹与不弹）。
+    """
+    gfail = gwarn = w_warn = 0
+    for grp in groups:
+        for it in grp["items"]:
+            st = it.get("status")
+            if st not in ("warn", "fail"):
+                continue
+            is_watcher = (grp.get("key") == "host"
+                          or it.get("id") == "watch_roots")
+            if is_watcher:
+                if st == "warn":
+                    w_warn += 1
+                continue
+            if st == "fail":
+                gfail += 1
+            else:
+                gwarn += 1
+    return {"fail": gfail, "warn": gwarn,
+            "ui_ready": _ui_initialized(), "watcher_warn": w_warn}
 
 
 # ── 全量依赖检查（按钮触发，含版本 pin / CUDA / 模型清单）─────────────

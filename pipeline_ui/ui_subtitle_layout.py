@@ -36,7 +36,8 @@ for _p in (_HERE, os.path.join(_REPO, "pipeline")):
         sys.path.insert(0, _p)
 
 from ui_calibration import get_param                      # noqa: E402
-from subtitle_layout import SUBTITLE_Y_EN, subtitle_y_en, is_english_text  # noqa: E402
+from subtitle_layout import (SUBTITLE_Y_EN, subtitle_y_en, subtitle_scale_en,
+                             is_english_text, english_font, apply_english_font)  # noqa: E402
 
 BAK_NAME = "draft_content.layout_bak.json"
 
@@ -125,14 +126,20 @@ def apply_stream_subtitle_layout(workdir: str | None = None,
         return {"ok": False, "changed": 0, "already": 0, "tracks": [],
                 "draft": path, "error": f"草稿 JSON 读取失败: {e}"}
 
-    # y_en 未显式传入时，按草稿画布方向选值：横屏 -0.4515 / 竖屏 -0.7524
+    # y_en 未显式传入时，按草稿画布方向选值：横屏 -0.9294 / 竖屏 -0.7524
+    orientation = _orientation_of(draft)
     if y_en is None:
-        y_en = subtitle_y_en(_orientation_of(draft))
+        y_en = subtitle_y_en(orientation)
+    # 横屏英文再缩 0.9（字号下限 5，等效视觉 4.5）；竖屏返回 1.0 表示不动缩放
+    en_scale = subtitle_scale_en(orientation)
 
     ratio = float(_cal("english_ratio", 0.5))
     mats = {m.get("id"): m for m in (draft.get("materials", {}).get("texts") or [])}
+    font_spec = english_font()      # 英文轨字体（Montserrat-Black）；没下载则为 None，不动字体
+    fonts_changed = 0
 
     changed = already = 0
+    scaled = 0
     tracks_info = []
     for track in draft.get("tracks") or []:
         if track.get("type") != "text":
@@ -162,10 +169,23 @@ def apply_stream_subtitle_layout(workdir: str | None = None,
             else:
                 tf["y"] = y_en
                 changed += 1
+            if en_scale != 1.0:
+                sc = clip.get("scale")
+                if not isinstance(sc, dict):
+                    sc = {"x": en_scale, "y": en_scale}
+                    clip["scale"] = sc
+                if (sc.get("x") != en_scale) or (sc.get("y") != en_scale):
+                    sc["x"] = sc["y"] = en_scale
+                    scaled += 1
+        if font_spec:
+            for mid in {s.get("material_id") for s in segs if s.get("material_id")}:
+                mat = mats.get(mid)
+                if isinstance(mat, dict) and apply_english_font(mat, font_spec):
+                    fonts_changed += 1
         tracks_info.append({"track": str(track.get("id"))[:8], "segs": len(segs),
                             "en": en, "y_before": sorted(v for v in y_before if v is not None)})
 
-    if changed:
+    if changed or scaled or fonts_changed:
         try:
             shutil.copy2(path, os.path.join(os.path.dirname(path), BAK_NAME))
         except Exception:
@@ -178,7 +198,8 @@ def apply_stream_subtitle_layout(workdir: str | None = None,
             json.dump(draft, f, ensure_ascii=False, separators=(",", ":"))
         os.replace(tmp, path)
 
-    return {"ok": True, "changed": changed, "already": already,
+    return {"ok": True, "changed": changed, "already": already, "scaled": scaled,
+            "fonts_changed": fonts_changed,
             "tracks": tracks_info, "draft": path, "draft_name": name, "error": None}
 
 

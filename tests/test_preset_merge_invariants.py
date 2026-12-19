@@ -190,8 +190,13 @@ def test_auto_anchor_detects_per_element_corner_without_config(tmp_path):
     assert pos["ct"]["y"] == pytest.approx(0.0)
 
 
-def test_auto_anchor_uses_portrait_standard_when_target_is_portrait(tmp_path):
-    """目标为竖屏时也套竖屏四角标准，同时保持元素缩放。"""
+def test_auto_anchor_keeps_portrait_coords_when_canvas_matches(tmp_path):
+    """目标与预设同画布（1080×1920）时坐标原样保留，不套四角常量。
+
+    四角常量是按校准稿里 325px 宽的 logo 反推的（琥珀短劇社 scale 0.7033）；
+    预设自身若用更宽的素材（实测 472px 的 logo_b），套常量会把元素推出画布右侧。
+    同画布下预设坐标本来就是按该画布摆的，无需"适配"。
+    """
     preset = _text_preset(1_000_000)
     preset["materials"]["drafts"][0]["draft"]["canvas_config"] = {"width": 1080, "height": 1920}
     clip = {"transform": {"x": 0.8, "y": 0.8}, "scale": {"x": 1.2, "y": 1.2}}
@@ -202,8 +207,7 @@ def test_auto_anchor_uses_portrait_standard_when_target_is_portrait(tmp_path):
              "canvas_config": {"width": 1080, "height": 1920}}
     pl.merge_preset_into_draft(draft, str(p))
     inner = draft["materials"]["drafts"][0]["draft"]["tracks"][0]["segments"][0]["clip"]
-    assert inner["transform"] == {"x": pytest.approx(0.8421978503465652),
-                                  "y": pytest.approx(0.9113471060991287)}
+    assert inner["transform"] == {"x": pytest.approx(0.8), "y": pytest.approx(0.8)}
     assert inner["scale"] == {"x": pytest.approx(1.2), "y": pytest.approx(1.2)}
 
 

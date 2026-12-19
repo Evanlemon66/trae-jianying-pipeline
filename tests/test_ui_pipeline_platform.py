@@ -220,12 +220,27 @@ def test_open_draft_updates_current_window_to_new_editor(monkeypatch):
     home_win, edit_win = object(), object()
     connections = iter([(home_win, 'home'), (edit_win, 'edit')])
     selected = []
+    clicked = []
     parent = types.SimpleNamespace(Click=lambda **_kwargs: None)
-    ctrl = types.SimpleNamespace(GetParentControl=lambda: parent)
+    ctrl = types.SimpleNamespace(
+        GetParentControl=lambda: parent,
+        # open_draft 走真实鼠标点击（_real_click_ctrl），控件必须能给出几何；
+        # 同时把真实点击打桩，避免单测把鼠标真的点出去。
+        BoundingRectangle=types.SimpleNamespace(left=10, top=10, right=110, bottom=60),
+        ScrollIntoView=lambda: None,
+    )
 
-    monkeypatch.setattr(ui_nav, 'connect_jianying',
-                        lambda *args, **kwargs: next(connections))
+    def _conn(*_args, **_kwargs):
+        # 进入编辑页之后仍会再连一次用于确认：耗尽后固定返回 edit，避免 StopIteration
+        try:
+            return next(connections)
+        except StopIteration:
+            return (edit_win, 'edit')
+
+    monkeypatch.setattr(ui_nav, 'connect_jianying', _conn)
     monkeypatch.setattr(ui_nav, '_find_draft_ctrl_any', lambda _name: ctrl)
+    monkeypatch.setattr(ui_nav, '_real_click_ctrl',
+                        lambda target: clicked.append(target) or True)
     # open_draft 现在会在剪映未运行时自动冷启动拉起；单测必须钉住“已在运行”避免真的启动客户端
     monkeypatch.setattr(ui_nav, '_jianying_running', lambda: True)
     monkeypatch.setattr(ui_nav, 'op_mark', lambda *args: None)

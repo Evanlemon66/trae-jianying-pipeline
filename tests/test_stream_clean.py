@@ -8,7 +8,8 @@
   ④ --dry-run：零删除，清单与合计正确
   ⑤ 保护区断言：源目录 / _broken / cover_job 路径被跳过并告警
   ⑥ --intermediates-only：只清中间产物，成品与草稿都不动（成品存在/不存在两态）
-  ⑦ 三件套不全：dry-run 降级告警不中止；有回执时按台账与磁盘不一致中止
+  ⑦ 封面缺件只作提示不阻断；缺 mp4 / progress 未完成才中止（dry-run 降级告警，
+     有回执时按台账与磁盘不一致中止）
 
 运行：python tests\\test_stream_clean.py
 """
@@ -391,21 +392,44 @@ check("outputs.a/b 均 cleaned",
 check("顶层 export_state=cleaned", job["video"].get("export_state") == "cleaned",
       job["video"].get("export_state"))
 
-print("\n== ⑰ 三件套不全时的 dry-run / 严格回执语义 ==")
-p = make_series("showJ")
+print("\n== ⑰ 封面缺件不再阻断；导出未完成（缺 mp4 / progress 未完成）必须中止 ==")
+# 语义（pipeline/manual_clean.py:513-519 注释 + lib/export_bundle.audit_bundle）：
+#   阻断项只有「导出没成功」＝mp4 非空 + progress.done；封面只作发布质量提示，
+#   不进 missing（cover_notes），所以缺封面既不中止也不进告警。
+p = make_series("showJ", with_receipt=True)
 os.remove(os.path.join(p["bundle"], "showJ-封面.jpg"))
 rc, out = run_clean("showJ", dry_run=True)
-check("dry-run 缺件不中止（rc=0）", rc == 0, rc)
-check("dry-run 校验降级为告警", "[告警] 成品产物校验未通过" in out, out)
-check("dry-run 计划照常输出", "[计划] export_bundle" in out, out)
-check("dry-run 成品仍在", os.path.exists(p["bundle"]))
+check("缺封面 dry-run 不中止（rc=0）", rc == 0, rc)
+check("缺封面 dry-run 不进成品告警", "[告警] 成品产物校验未通过" not in out, out)
+check("缺封面 dry-run 计划照常输出", "[计划] export_bundle" in out, out)
+check("缺封面 dry-run 成品仍在", os.path.exists(p["bundle"]))
+rc, out = run_clean("showJ", require_receipts=True)
+check("缺封面严格模式不中止（rc=0）", rc == 0, rc)
+check("缺封面严格模式回执照常通过", "[通过] 回执校验" in out, out)
+check("缺封面按当前策略清理（成品目录已删）", not os.path.exists(p["bundle"]), out)
 
 p = make_series("showK", with_receipt=True)
-os.remove(os.path.join(p["bundle"], "showK-封面.jpg"))
+os.remove(os.path.join(p["bundle"], "showK.mp4"))
+rc, out = run_clean("showK", dry_run=True)
+check("缺 mp4 dry-run 降级为告警（rc=0）", rc == 0, rc)
+check("dry-run 告警文案与实现一致",
+      "[告警] 成品产物校验未通过（dry-run 仅提示，计划照常输出）" in out, out)
+check("告警列出真实缺件（mp4 缺失）", "mp4 缺失" in out, out)
+check("缺 mp4 dry-run 未删成品", os.path.exists(p["bundle"]))
 rc, out = run_clean("showK", require_receipts=True)
-check("回执在但产物缺 → 中止（rc=1）", rc == 1, rc)
-check("失败分类为台账与磁盘不一致", "台账与磁盘不一致" in out, out)
-check("成品未删", os.path.exists(p["bundle"]))
+check("回执在但缺 mp4 → 中止（rc=1）", rc == 1, rc)
+check("失败分类为台账与磁盘不一致", "[冲突] 台账与磁盘不一致" in out, out)
+check("缺 mp4 成品目录保留", os.path.exists(p["bundle"]))
+
+p = make_series("showL")
+with open(os.path.join(p["bundle"], "showL.mp4.progress.json"), "w", encoding="utf-8") as f:
+    json.dump({"progress": 60, "done": False}, f)
+rc, out = run_clean("showL")
+check("progress 未完成 → 中止（rc=1）", rc == 1, rc)
+check("progress 未完成分类为成品产物校验未通过",
+      "[冲突] 成品产物校验未通过" in out, out)
+check("缺件说明含 progress.done", "progress.json done != true" in out, out)
+check("progress 未完成成品目录保留", os.path.exists(p["bundle"]))
 
 print("\n" + ("全部通过" if not fails else f"失败 {len(fails)} 项: {fails}"))
 sys.exit(1 if fails else 0)

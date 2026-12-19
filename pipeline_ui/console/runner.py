@@ -40,6 +40,10 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TERMINAL = ("succeeded", "failed", "stopped")
 _CURRENT_RETENTION_SEC = 30 * 60
 
+# 清扫残留子进程时认的脚本名（见 Runner._is_pipeline_script_proc）
+_PIPELINE_SCRIPT_FILES = ('ui_pipeline.py', 'batch_runner.py', 'robust_auto_export.py')
+_PIPELINE_SCRIPT_STEMS = ('ui_pipeline', 'batch_runner', 'robust_auto_export')
+
 
 def _parse_iso_ts(ts):
     """解析 ended_at（本地 ISO，无 tz）→ 时间戳；失败返回 None。"""
@@ -122,6 +126,21 @@ _SEQ_EXPORT_RE = re.compile(r"串行导出\s*(\d+)/(\d+):\s*(.+?)\s*→\s*(.+?)\
 _SEQ_FAIL_LIST_RE = re.compile(r"以下账号草稿导出失败:\s*(.+?)\s*$")
 _EXPORT_EXC_RE = re.compile(r"导出异常:\s*(.+?):\s*(.*)$")
 _MISSING_MP4_RE = re.compile(r"成品未落盘:\s*(.+?)\s*$")
+
+
+def _is_failure_semantic_line(line):
+    """该行是否属于「失败语义」（成功终态时应被清除的中间噪音）。
+
+    成功终态仍挂着 error_line 时，只有失败语义的行才是噪音（前端会当失败读）；
+    「导出超时（>120min），不阻塞继续」「封面回退」「降级」「warn」这类是降级/
+    回退证据，抹掉等于销毁现场 —— 这类行改存 notice_line（2026-12-18 修正）。
+    """
+    s = str(line or "")
+    if not s:
+        return False
+    low = s.lower()
+    return ("❌" in s or "失败" in s or "traceback" in low
+            or "error:" in low or "异常" in s)
 
 
 def _error_score(line):
@@ -1346,6 +1365,64 @@ class Runner:
             except OSError:
                 pass
 
+    @staticmethod
+    def _proc_owner_desc(p, repo):
+        """判定进程是否归属本仓库：返回 (owned, 说明)。
+
+        归属证据优先级：
+          1) 进程 cwd（psutil.Process.cwd()）是否在本仓库根之下；
+          2) cwd 取不到 → cmdline 里是否出现本仓库绝对路径；
+          3) 两者都取不到 → 归属未知，返回 (False, 原因) 交给调用方**不杀只 warn**。
+        """
+        try:
+            import psutil
+        except Exception:
+            return False, 'psutil 不可用'
+        cwd = None
+        try:
+            cwd = psutil.Process(p.pid).cwd()
+        except Exception:
+            cwd = None
+        if cwd:
+            try:
+                ncwd = os.path.normcase(os.path.normpath(os.path.abspath(cwd)))
+            except Exception:
+                ncwd = ''
+            if ncwd:
+                under = (ncwd == repo or ncwd.startswith(repo + os.sep))
+                return under, (f'cwd={ncwd}（{"在本仓库下" if under else "不在本仓库下"}）')
+        cmd = " ".join(p.info.get('cmdline') or [])
+        if repo and repo in os.path.normcase(cmd):
+            return True, 'cwd 取不到，cmdline 含本仓库绝对路径'
+        return False, 'cwd 取不到且 cmdline 无本仓库路径 → 归属未知，不杀'
+
+    @staticmethod
+    def _is_pipeline_script_proc(p):
+        """该进程是否是「直接跑 pipeline 脚本」的 Python 进程。
+
+        只认 argv 里的**独立参数**（basename 完全等于脚本名），不做子串匹配：
+        包装 shell 的 -c 命令文本里也常出现这些文件名（调试/回显命令），子串
+        匹配会把 toolhost/bash 这类包装进程当目标杀掉（实测踩过）。镜像名要求
+        以 python 开头；打包成 exe 的场景则认 argv[0] 的文件名主干。
+        """
+        name = (p.info.get('name') or '').lower()
+        argv = [str(x) for x in (p.info.get('cmdline') or [])]
+        if not argv:
+            return False
+        stem0 = os.path.splitext(os.path.basename(argv[0]))[0].lower()
+        if stem0 in _PIPELINE_SCRIPT_STEMS:
+            return True
+        if not name.startswith('python'):
+            return False
+        for tok in argv[1:]:
+            try:
+                base = os.path.basename(tok).lower()
+            except Exception:
+                continue
+            if base in _PIPELINE_SCRIPT_FILES:
+                return True
+        return False
+
     def _reap_leftover_children(self):
         """批次开跑前清理残留 pipeline 子进程，保证「严格串行、不抢剪映」。
 
@@ -1353,28 +1430,61 @@ class Runner:
         启动（已脱离父子关系），/T 杀不到，它会继续操作剪映窗口，与新任务互抢
         —— 现场表现就是 `point_not_on_jianying`、导出按钮/确认按钮 15s 定位失败。
         这里在 spawn 之前做一次兜底清扫（此刻本批次还没有子进程，不会误伤）。
+
+        2026-12-18 加归属校验：旧实现只按 cmdline 关键字 + 排除自身 pid，会把
+        同机跑另一个仓库/手工调试的 pipeline 一起杀掉。现在只杀「属于本仓库且
+        不在本进程族」的进程：
+          · 归属证据 = cwd 在本仓库根之下；cwd 取不到时看 cmdline 是否含本仓库
+            绝对路径（见 _proc_owner_desc）；
+          · 本进程族（自身/父/子）一律跳过（子进程本来由 stop 链管）；
+          · 归属信息取不到 → 不杀，只 warn（宁可少杀，不误杀）。
+        每条判定都记 pid/name/cmdline 前 80 字符/归属结果，便于事后核对。
         """
         try:
             import psutil
         except Exception:
             return
-        targets = []
-        for p in psutil.process_iter(['pid', 'cmdline']):
+        repo = os.path.normcase(os.path.normpath(os.path.abspath(paths.REPO)))
+        family = {os.getpid()}
+        try:
+            me = psutil.Process(os.getpid())
+        except Exception:
+            me = None
+        if me is not None:
             try:
-                cmd = " ".join(p.info.get('cmdline') or [])
-                if not cmd or p.pid == os.getpid():
-                    continue
-                if any(k in cmd for k in ('ui_pipeline.py', 'batch_runner.py',
-                                          'robust_auto_export.py')):
-                    targets.append((p.pid, cmd))
-            except Exception:
-                continue
-        for pid, cmd in targets:
-            try:
-                psutil.Process(pid).kill()
-                print(f"[runner] 清理残留子进程 pid={pid}: {cmd[:100]}", flush=True)
+                parent = me.parent()
+                if parent is not None:
+                    family.add(parent.pid)
             except Exception:
                 pass
+            try:
+                for c in me.children(recursive=True):
+                    family.add(c.pid)
+            except Exception:
+                pass
+        for p in psutil.process_iter(['pid', 'name', 'cmdline', 'create_time']):
+            try:
+                pid = int(p.info.get('pid') or 0)
+                if not pid or pid in family:
+                    continue
+                cmd = " ".join(p.info.get('cmdline') or [])
+                if not self._is_pipeline_script_proc(p):
+                    continue
+                owned, why = self._proc_owner_desc(p, repo)
+                name = p.info.get('name') or '?'
+                created = p.info.get('create_time')
+                if not owned:
+                    _warn = ('归属未知' in why)
+                    print(f"[runner] {'⚠️ ' if _warn else ''}跳过清扫 pid={pid} name={name} "
+                          f"cmdline={cmd[:80]!r} 归属={why}", flush=True)
+                    continue
+                psutil.Process(pid).kill()
+                print(f"[runner] 清理残留子进程 pid={pid} name={name} "
+                      f"cmdline={cmd[:80]!r} 归属={why} create_time={created}", flush=True)
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                continue
+            except Exception:
+                continue
 
     def _execute_batch(self, run):
         if run.get("status") in _TERMINAL:
@@ -1464,7 +1574,14 @@ class Runner:
                 # 成功终态不留中间失败噪音：tail 实时抓取的 ❌ 行（如
                 # "❌ 仍定位不到「人声分离」行 → enable 失败"）在后来自愈成功时
                 # 仍挂着，前端 failureReason 会误读成失败（2026-12-18 实测 j01）。
+                # 2026-12-18 修正：只清「失败语义」行；「导出超时（>120min），不阻塞
+                # 继续」「封面回退」「降级」「warn」这类是降级/回退证据，全清等于
+                # 销毁现场，改为移入 notice_line 保留（error_line 仍移除，前端不会
+                # 当失败读）。
                 if child.get("status") == "succeeded" and child.get("error_line"):
+                    _line = str(child.get("error_line") or "")
+                    if not _is_failure_semantic_line(_line):
+                        child["notice_line"] = _line[:300]
                     child.pop("error_line", None)
                     child.pop("error_class", None)
                     child.pop("failure_reason", None)

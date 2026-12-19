@@ -33,7 +33,7 @@ class _FakeClock:
 # 这是生产里 _judge_selection_by_color 把段边界误判成漏选的形态，select_main_track
 # 会把放行权交给几何证据（_grade_borders）。见 ui_core.select_main_track 的方案 B。
 _SEL_COLOR_NARROW_META = {'neutral_ratio': 0.85, 'worst_run_px': 70, 'width': 1800,
-                          'min_run_px': 44, 'sel_ref_lum': 248, 'theme_guess': 'light'}
+                          'min_run_px': 30, 'sel_ref_lum': 248, 'theme_guess': 'light'}
 
 
 def _patch_selection_color_narrow_noise(monkeypatch):
@@ -296,7 +296,8 @@ def test_judge_selection_by_color_flags_narrow_strip_at_dense_segments():
 
     assert ok is False
     assert '未选中素材色' in why
-    assert meta['min_run_px'] == 44            # max(30, 3×14.5) → 最小 run 随段宽放大
+    assert meta['min_run_px'] == 30            # 固定 30px（不再随段宽放大，见判据注释）
+    assert meta['seg_width_px'] == 14.5        # 段宽只作诊断上下文，不参与判定
     assert meta['worst_run_px'] == 70
     assert meta['neutral_ratio'] > 0.8         # 整条绝大部分仍是选中白
     assert meta['width'] == 400
@@ -337,7 +338,7 @@ def test_select_main_track_rejects_fully_colored_track_even_if_geometry_passes(m
         ui_core, '_main_track_selection_state',
         lambda *_a, **_k: (False, '主轨有 1 段未选中素材色（整条青绿）',
                            {'neutral_ratio': 0.0, 'worst_run_px': 1800,
-                            'width': 1800, 'min_run_px': 44, 'sel_ref_lum': 93}))
+                            'width': 1800, 'min_run_px': 30, 'sel_ref_lum': 93}))
 
     assert ui_core.select_main_track(
         settle=0, win=win, main_row={'ymid': 100}, expect_segments=1) is False
