@@ -21,6 +21,18 @@ import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, unquote, parse_qs
 
+# 服务进程输出统一锁 UTF-8：Windows 下 stdout/stderr 被重定向到文件或管道时会回落到
+# 系统 ANSI（GBK），日志里的 emoji 与含 emoji 的 traceback 会抛 UnicodeEncodeError，
+# 表现为前端「加载失败：'gbk' codec can't encode character ...」。
+# 必须放在项目模块 import 之前，保证 import 阶段的输出同样安全；
+# 不依赖启动方式（启动器会另行注入 PYTHONIOENCODING=utf-8 作双保险）。
+for _stream in (sys.stdout, sys.stderr):
+    if _stream is not None:
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
+
 import doctor
 import envinit
 import paths
