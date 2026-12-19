@@ -5,7 +5,7 @@ description: 中文短剧多赛道封面全链路——按简介判定家庭伦�
 
 # Drama Cover Builder（短剧封面流水线）
 
-阶段模块：Stage 0 建任务目录与 `job.json` → Stage 1 标题生成（核心）→ 用户门禁 → Stage 2 AI 封面生成（核心）→ Stage 2b Pillow 兜底。每阶段可独立调用：既能直接走 CLI，也能 import Python API；阶段之间只通过目录与 `job.json` 交接。剪映草稿封面写入已内置到本 skill（`scripts/drama_cover.py write-draft`：`draft_cover.jpg` + 原生 `composition`），不再依赖 `lib/jy_cover.py`。
+阶段模块：Stage 0 建任务目录与 `job.json` → Stage 1 标题生成（核心）→ 用户门禁 → Stage 2 AI 封面生成（核心）→ Stage 2b AI 直出金字 + 本地收口。每阶段可独立调用：既能直接走 CLI，也能 import Python API；阶段之间只通过目录与 `job.json` 交接。剪映草稿封面写入已内置到本 skill（`scripts/drama_cover.py write-draft`：`draft_cover.jpg` + 原生 `composition`），不再依赖 `lib/jy_cover.py`。
 
 ## 文件结构与读取路由
 
@@ -22,8 +22,10 @@ description: 中文短剧多赛道封面全链路——按简介判定家庭伦�
 | `references/scorecard.md` | 七维评分、硬门槛、矩阵推荐标注、落选稿去向 | 候选池出稿后、交付门禁前读取 |
 | `references/failure-cases.md` | 失败分类、选择／淘汰、封面错配、真实投放反馈、弱钩子降级与规范升级 | 每部剧收尾时写入；季度复盘时通读 |
 | `references/platform-rules.md` | 审核红线、平台标题规格、烧字字数档位、压缩规则 | 进入 Stage 2 前、涉及平台标题或烧字时必读 |
+| `references/cover-text-spec.md` | 封面短标题六赛道公式、AI 榜书金字双参考直出路线、排版安全区、CTR 情绪道具动作、压字质检门禁 | 烧字 / 复核封面文案时必读 |
+| `assets/style_ref/title_gold_sample.png` | 繁体榜书金字样张，AI 直出标题的双参考② | 烧字环节必挂，缺档不出成品 |
+| `scripts/badge_overlay.py` | Stage 2b 收口：LANCZOS 归一化 + 左上频道角标叠加（`BADGE_ZH/BADGE_EN`） | 成品收口时调用 |
 | `references/ab-testing.md` | 真实表现回收口径与发布侧单变量 A/B 设计 | 有真实曝光／点击／转化或用户要求对照实验时**必读**；普通比稿不读 |
-| `assets/compose_styles/pillow_styles.json` | Pillow 4 样式 × 2 尺寸族的视觉参数 | 只用 Stage 2b 兜底时读取/调参 |
 | `references/archive/v3-spec.md` | v3 历史规范，仅追溯用 | 不主动读取 |
 
 赛道判定与赛道钩子只在 `track-spec.md` 维护，标题格式与候选结构只在 `title-spec.md` 维护。本文件与两份 spec 冲突时，**以对应 spec 为准**；这里只保留不可破纪律摘要。
@@ -108,6 +110,7 @@ python -c "import sys; sys.path.insert(0,'lib'); import job_manifest as jm; jm.c
 **Stage 2（即梦出图）**
 
 5. 读 `references/visual-style-spec.md`、`cover-spec.md` 与 `prompt-spec.md`，按门禁结果为**每组各 4 张图**逐标题反推提示词。每条先写独立 `visual_thesis`、`title_elements` 和 12 轴 `style_card`；整组 4 张先过差异矩阵，再写六段全文。封面位只锁叙事功能，真实视角／景别／机位／几何／焦距／配色／光线／材质由风格卡决定。任意两张至少 4 轴不同且至少 2 个高影响轴不同；禁止共用段落或只换滤镜。同标题竖版／跨组 A/B 必须换视觉路线，不是只加光效或物件。提示词写入 `03_prompts/prompts.json` 与 `prompts.md` 全文输出给用户保存（`channel` 按 `references/channels.md` 填写，`group` 按 A/B/C… 标记）。**不需要输出 job.json**——`prompts` 登记由 Trae 侧 `ingest` 从 prompts.json 重建。
+5.5. **Stage 1.6 送审**：`prompts.json` 落盘后先交独立 skill `cover-prompt-review` 复核，按 `review-contract` 落 `03_prompts/review.json` + `review.md`；`gate=pass` 才进入第 6 步出图，`blocked` 按 `must_fix` 回改后重审（单剧上限 3 轮），不得自审自放。
 6. 调用即梦：每张上传 `01_input` 里的参考图作身份锚点 + 该标题自己的提示词，逐张生成；按 cover-spec §一 硬约束逐条自检（标题赛道匹配／无文字武器儿童血腥／动物完整／竖版元素完整），再把同组缩略图打乱盲检风格；标题错配或同质化都重做对应槽位。
 7. **每组 4 张图**按组存入 `04_covers/`：A 组在根目录，B 组在 `b_group/`，更多组按契约账号目录扩展。**文件名可任意**（`cover_01_hit` / `封面图1` / `T2 封面` / `竖版` 都行，png/jpg/jpeg/webp）——Trae 侧 `ingest` 会按组、竖版宽高比与编号自动识别并改名到契约名。**不需要输出 job.json**——`cover_map` 登记与 hash 由 `ingest` 重建。**版本判定 job 优先、prompts 兜底**：先读 `job.json` 的 `titles.selected_groups` / `prompts.items` / `workflow.preset_profile`，job 没有或不完整才回落 `03_prompts/prompts.json` 的标题组；job 声明了 B 就一定会出第二版本，`b_group/` 有图但 job/prompts 都没有第二组时才是单版本。**某组缺 `presets_<组>` 只把该组标 blocked（写进 `video.outputs.<组>`），A 照常生成导出**，不静默降级、也不伪装成功。
 7.5. 若用户在发起任务时指定了**裁剪秒数 / 派生平台 / 只剪辑不导出**，再输出 `dispatch.json` 全文让用户存入 `cover_job/`（无需指定则不输出，缺省=不裁剪、不派生、先剪辑再导出）：
@@ -203,7 +206,11 @@ python lib/job_manifest.py select --job "<cover_job>" --groups "t1 t2 n1，t5 t9
 
 **Stage 2 直调兜底**：若用户未完成门禁而 Stage 2 被直接调用，`resolve` 自动选 3 条：默认**推荐模式**（`titles.json` 的 `summary.recommended` 推荐池按总分取前 3，不足 3 条从全量补足，推荐池缺失退化为全量评分），`--mode score` 切**评分模式**（当前候选池按总分取前 3）；总分相同时推荐条目优先，再平按 内容兑现→信息缺口→情绪峰值。写回 `selected_by="auto"` + `auto_mode` 并追加 history——这是可审计的兜底而非静默代选，用户事后改选则旧封面标 `stale`。`resolve --no-auto` 可关掉该行为。自动兜底只生成单组，不从候选池条数、提示词或封面数量推导账号组。
 
+**默认不得主动走 auto 兜底**：标题门禁必须由用户手选，`recommended` 只是评分参考池；只有用户明确要求跳过门禁时才调用 `resolve`，并在交付说明里注明「已按 auto 兜底选稿，可随时改选」。
+
 ## 六、Stage 2：AI 封面生成
+
+> **Stage 1.6 独立审核门禁**：`prompts.json` 落盘后、进入 Stage 2 之前，先由独立 skill `cover-prompt-review` 做第二方复核（爆点/夸张度、跨槽位差异化矩阵、事实与红线、可生成性），审核结论落 `03_prompts/review.json` + `review.md`；`gate=pass` 才允许出图，`blocked` 退回创作侧回改。创作侧不兼任审核方，单部剧回改上限 3 轮，仍不达标升级人工裁决。
 
 读取 `references/visual-style-spec.md`（风格卡与去同质化）、`cover-spec.md`（硬约束与叙事功能）、`prompt-spec.md`（逐标题六段结构）与 `references/channels.md`（渠道矩阵），按选定标题生成提示词并交渠道出图。封面是**重新生成的图**，不是底图压字；底图只作身份锚点（人物、合适的发型服装、年代／世界质感），每条标题的动作、关系、构图、光影、物件与环境全部独立重做。
 
@@ -211,7 +218,7 @@ python lib/job_manifest.py select --job "<cover_job>" --groups "t1 t2 n1，t5 t9
 
 以下四槽对**每个发布账号组分别生成**。每组使用本组选中的 3 条标题，第二组不得复用第一组标题；跨组同标题按 `cover-spec.md` §二.5 改换视觉路线做 A/B，不沿用构图或只做光效加码。
 
-**逐标题独立风格与提示词（P0）**：`prompts.json` 每条必须带 `title_id/title/track/hook/source/visual_thesis/title_elements/style_card/style_signature/differentiation_note/composition/size/prompt`。至少 2 个可视线索只属于当前标题；`style_card` 写全视觉路线、视角、景别、机位、几何、焦距、三色、光源、材质、调度与理由。整组任意两张至少 4 轴不同，其中至少 2 个是视角／景别／机位／几何；`style_signature` 全批唯一。只换滤镜、姿势、背景或物件数量判同质化。竖版即使同标题也必须更换真实镜头路线并保留元素完整。
+**逐标题独立风格与提示词（P0）**：`prompts.json` 每条必须带 `title_id/title/track/hook/source/visual_thesis/title_elements/cover_short/style_card/style_signature/differentiation_note/composition/size/prompt`。`cover_short` 是本槽 Stage 2b 烧字用的短标题（按行拆分的字符串数组，规则见 `cover-text-spec.md`），在 Stage 1.5 随提示词一并定稿，竖版默认不烧字记 `[]`。至少 2 个可视线索只属于当前标题；`style_card` 写全视觉路线、视角、景别、机位、几何、焦距、三色、光源、材质、调度与理由。整组任意两张至少 4 轴不同，其中至少 2 个是视角／景别／机位／几何；`style_signature` 全批唯一。只换滤镜、姿势、背景或物件数量判同质化。竖版即使同标题也必须更换真实镜头路线并保留元素完整。
 
 | 产物 | 尺寸 | 构图来源 |
 | --- | --- | --- |
@@ -226,20 +233,22 @@ python lib/job_manifest.py select --job "<cover_job>" --groups "t1 t2 n1，t5 t9
 - 交付时给文件绝对路径，不只给图片说明；
 - 出图前先过 §七 的三步审核扫描；需烧字时按 `platform-rules.md` C 层档位检查行数与安全区。
 
-### 6.2 Stage 2b：Pillow 兜底
+### 6.2 Stage 2b：AI 直出金字 + 本地收口
 
-AI 出图不可用时走本地合成：
+简标题一律由 AI 图生图双参考直出榜书金字（规则见 `cover-text-spec.md` §4.1）：第一张为本剧定稿裸图，第二张为归档繁体榜书样张；本地 PIL 只做 `Image.LANCZOS` 归一化到契约尺寸与频道角标叠加，**不渲染标题字形，也不再保留本地 Pillow 叠标题路线**（`compose-pillow` 仅作历史命令保留，不作为交付路线）。
+
+**通道成本口径**：底图/生图统一走豆包自有 Seedream 图像工具（`image_edit` 为主、`image_gen` 无参考时），模型在 Seedream 5.0 Pro / 5.5 之间择优；生成的图统一过一次即梦 pro 基础智能超清 2K（不使用被 VIP 拦截的命名 paz 超清模型）。标题金字 i2i 仍走豆包自有 Seedream `image_edit` 双参考直出，**不在即梦 CLI 跑标题烧字**。
+
+**收口脚本（随 skill 交付）**：`scripts/badge_overlay.py` 一次完成契约尺寸 LANCZOS 归一化与左上角标叠加，幂等、可覆盖文案与字体：
 
 ```powershell
-python scripts/drama_cover.py compose-pillow --base base.jpg --style all --out ./cover_out
+python scripts/badge_overlay.py --input <原图> --output <输出.png> --orientation horizontal   # 2848×1600
+python scripts/badge_overlay.py --input <原图> --output <输出.png> --orientation vertical     # 1080×1920
 ```
 
-- `--size vertical | horizontal | all`
-- `--style classic_red_stroke | shadow_outline | neon_glow | bottom_tape | all`
-- `--title` 可选，不传即无标题封面
-- 视觉参数调 `assets/compose_styles/pillow_styles.json`
-
-Pillow 路线出的是文字压图封面，与 Stage 2 的 AI 重绘图是两条路，不混用在同一批交付里。
+- 双参考样张 `assets/style_ref/title_gold_sample.png` 已随 skill 交付，烧字必须挂它作参考②；缺档时不出成品，不单参考硬出。
+- `--no-normalize` 只叠标不缩放；`--width/--height` 覆盖目标尺寸；`--zh/--en` 改角标文案；`--font-black/--font-bold` 指定 Noto Sans CJK TC Black/Bold（缺字体脚本直接报错，不静默降级）。
+- 只归一化不叠标时直接调 PIL `Image.LANCZOS`；只叠标不缩放时给 `--no-normalize`。默认交付一律「归一化 + 角标」一次完成。
 
 ### 6.3 多版本（A/B/C…）交付约定
 
@@ -298,7 +307,7 @@ Stage 2 出图前执行三步扫描：字面（A 层）→ 语义（承诺/迷�
 | `ingest` | Stage 2 收口：从落盘产物（prompts.json+4 图+selection.json）重建 job.json，宽容规范化（selected/stage/文件名）、补 hash、推进 stage，幂等 |
 | `title` | 打印标题规范路径（Agent 读规范后在线生成，Ollama 兜底） |
 | `art-from-video` | ffmpeg select+thumbnail 抽最佳帧 |
-| `compose-pillow` | Pillow 合成，4 样式 × 2 尺寸族，标题可选 |
+| `compose-pillow` | Pillow 合成，4 样式 × 2 尺寸族，标题可选（已废弃，不作交付路线） |
 | `write-draft` | 写剪映草稿封面：`draft_cover.jpg` + 剪映原生 `composition`（只写 jpg 会被首帧覆盖） |
 | `full` | 一键链路：底图/抽帧 → 竖版合成 →（可选）`write-draft` |
 

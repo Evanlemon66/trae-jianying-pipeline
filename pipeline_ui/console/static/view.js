@@ -1766,6 +1766,8 @@
 
   function history(state) {
     const all = state.history || [];
+    // 接口失败时三张列表已被一起清空，这里给明确的失败态 + 重试，不能伪装成「暂无记录」
+    const loadErr = String(state.historyError || "");
     const q = String(state.historyQuery || "").trim().toLowerCase();
     const st = state.historyStatus || "all";
     const list = all.filter(function (r) {
@@ -1950,11 +1952,15 @@
           <thead><tr><th>运行 ID</th><th>开始时间</th><th>链路</th><th>类型</th><th>预设</th>
           <th>剧 / 草稿</th><th>状态</th><th>结论</th><th>阶段</th><th>操作</th></tr></thead>
           <tbody>${rows}</tbody></table></div>${pager(list.length, page, "hpage", size)}`
-        : (all.length
+        : (loadErr
+          ? `<div class="empty"><b>历史记录加载失败</b><span>${esc(loadErr)}</span>
+              <span class="hint">Console 后端可能未启动；启动后点「重试」即可恢复，记录本身不会丢。</span>
+              <button type="button" class="btn btn-secondary btn-sm" id="btn-retry-history">重试</button></div>`
+          : (all.length
           ? `<div class="empty"><b>没有符合条件的记录</b><span>换个关键词或把状态切回「全部状态」。</span></div>`
           : empty("clock", "暂无 Console 运行记录",
             "只有从 Console 提交的任务才写入 runs.jsonl；watcher 自动执行与手工命令行串流见「外部任务」页签。",
-            { label: "去提交任务", page: "run" }))}
+            { label: "去提交任务", page: "run" })))}
       </div>
     </section><div id="history-detail"></div>`;
 

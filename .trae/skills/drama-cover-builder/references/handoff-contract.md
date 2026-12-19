@@ -85,7 +85,7 @@
 | `prompts.file` | string | `03_prompts/prompts.json` |
 | `prompts.channel` | string \| null | `doubao-jimeng` / `volcano-ark` / `trae-host` |
 | `prompts.count` | number | `4 × 组数`：单账号 `4`，A+B 两账号 `8`；必须等于 `items` 实际条数 |
-| `prompts.items` | array | 每组 4 条（`group` 缺省 `A`），每条带 `slot` ∈ `1/2/3/vertical`；每组四槽必须齐全。`prompt-spec-v3` 每条另带完整标题、赛道、钩子、视觉主张、独有元素、12 轴风格卡、唯一风格签名与差异说明，见 §4.1；旧数据缺少新增字段不阻断 |
+| `prompts.items` | array | 每组 4 条（`group` 缺省 `A`），每条带 `slot` ∈ `1/2/3/vertical`；每组四槽必须齐全。`prompt-spec-v3` 每条另带完整标题、赛道、钩子、视觉主张、独有元素、烧字短标题 `cover_short`、12 轴风格卡、唯一风格签名与差异说明，见 §4.1；旧数据缺少新增字段不阻断 |
 | `video.path` | string \| null | 唯一 mp4 时写入（任务目录内相对路径） |
 | `video.source` | string \| null | 原文件名 |
 | `video.candidates_count` | number | 发现多个 mp4 时的数量 |
@@ -254,7 +254,7 @@
 - **组名与预设按序对应**：组按顺序自动命名 A/B/C…，组序即版本序（第一组 → `presets_a`，第二组 → `presets_b`）；版本判定 job 优先、prompts 兜底（job 的 `titles.selected_groups` / `prompts.items` / `workflow.preset_profile`，缺失才回落 prompts.json）。
 - **落盘字段**：`titles.selected` 保持第一组（A）的 3 项 `{slot,title_id,title}`（向后兼容，`cover_map` 同步回填）；多组结果写 **`titles.selected_groups`**：`[{group, picks:[{slot,title_id,title}×3]}, …]`，竖版每组独立绑定。`select --groups` 直接写入、`ingest` 从 `02_titles/selection.json`（`{"groups":[{"group":"A","picks":["T1","T2","N1"]}, …]}`）读入，`validate` 校验结构、每组 3 项、组内不重复、编号存在于候选池、首组与 `selected` 一致。
 - **封面与提示词按组展开**：每组独立出 4 条提示词（3 横 + 1 竖，`group` + `slot`），`prompts.count = 4 × 组数`、每组四槽齐全；**第二组封面必须使用第二组选中的标题**；同标题跨组走「同事实 + 不同视觉路线」A/B，不再同构图加码（`cover-spec.md` §二.5）。账号封面文件命名与门禁见 §4 末条。
-- **逐标题独立风格与提示词（prompt-spec-v3 新写必填）**：每条除 `group/slot/file/composition/size/prompt` 外，还必须写 `title_id/title/track/hook/source/visual_thesis/title_elements/style_card/style_signature/differentiation_note`。`style_card` 按 `visual-style-spec.md` 写全 12 项；任意两张至少 4 轴不同，其中至少 2 个是视角／景别／机位／几何，风格签名全批唯一。禁止共用元素或风格段，只换滤镜／姿势／物件数量不合格；同标题竖版与 A/B 也换真实镜头路线。`composition` 仅保留旧槽位标签，实际镜头以风格卡为准。旧 prompt-spec-v1/v2 仅读取兼容，不自动补齐。
+- **逐标题独立风格与提示词（prompt-spec-v3 新写必填）**：每条除 `group/slot/file/composition/size/prompt` 外，还必须写 `title_id/title/track/hook/source/visual_thesis/title_elements/cover_short/style_card/style_signature/differentiation_note`。`cover_short` 是 Stage 2b 烧字短标题（行数组，规则见 `cover-text-spec.md`），Stage 1.5 随提示词一并定稿；竖版默认不烧字记 `[]`。`style_card` 按 `visual-style-spec.md` 写全 12 项；任意两张至少 4 轴不同，其中至少 2 个是视角／景别／机位／几何，风格签名全批唯一。禁止共用元素或风格段，只换滤镜／姿势／物件数量不合格；同标题竖版与 A/B 也换真实镜头路线。`composition` 仅保留旧槽位标签，实际镜头以风格卡为准。旧 prompt-spec-v1/v2 仅读取兼容，不自动补齐。
 
 - **候选条目字段表（硬约束）**：每条候选是一个对象。本地解析的硬门槛只有 `id`、`text`，其余字段不参与旧数据校验；当前写入侧则必须按「必填」列交付现行版本字段，不能把解析兼容当成新写省略理由。
 
@@ -614,7 +614,8 @@ edit（剪辑）阶段的「失败几次 / 是否退避 / 是否暂停」只读�
 | Stage 0 | `01_input/`、`job.json` | `synopsis.txt`、`reference.png` | 输入固化进任务区，后续不依赖原始素材位置 |
 | Stage 1 | `02_titles/` | `prompt.txt`（含 sha256）、`titles.json`、`titles.md` | 提示词快照可复现审计；json 顶层保存 `track_decision`，v4.7 逐条保存 `track/hook/hook_role/beat_count/combo_type/opening_pattern/opening_15/scores`（有副钩子再加 `secondary_hook_role/combo_note`）；md 是先赛道卡后候选表的人读评审稿 |
 | 门禁 | 只写 `job.json` + 标注 `titles.json` | `titles.selected`、`selected_by`、`cover_map` 回填；`titles.json` 选中条加 `selected/slot`、顶层记 `gate/selected_at/selected_by` | 最终选定结果只此两处（job.json 为事实源，titles.json 原位标注不复制文本） |
-| Stage 1.5 | `03_prompts/` | `prompts.json` / `prompts.md` | 每组 4 条逐标题独立六段提示词；每条含 `title/track/hook/visual_thesis/title_elements/style_card/style_signature/differentiation_note`，豆包／火山／Trae 三渠道共用 |
+| Stage 1.5 | `03_prompts/` | `prompts.json` / `prompts.md` | 每组 4 条逐标题独立六段提示词；每条含 `title/track/hook/visual_thesis/title_elements/cover_short/style_card/style_signature/differentiation_note`，豆包／火山／Trae 三渠道共用 |
+| Stage 1.6 | `03_prompts/` | `review.json` / `review.md` | 独立 skill `cover-prompt-review` 的第二方审核结论（`gate=pass/blocked`、五维分、八轴矩阵、红线复核）；只作放行凭据，不回写 `job.json`，不改变 stage 枚举 |
 | Stage 2 | `04_covers/` | 3 横版 + 1 竖版 + `derived/`（多账号可加 `<账号>/` 或 `<契约名>_<账号>` 组） | 平台用图；derived 放 YouTube 16:9 等派生尺寸 |
 | pipeline | 只写 `job.json` | `video.export_dir/export_file/draft_name/companions/export_state`；`derived.subtitle_missing` | 只记录导出位置（允许绝对路径，但必须在统一配置的 `export_dir` 之下），不复制 mp4；`05_video/` 留作需要副本时的可选目录。`record_video` 置 `export_state=exported`；`stream_manifest.py clean` 真正删除成品后置 `cleaned`（history 记 `export_cleaned`）。pipeline 每集统计漏字幕，整轮结束经 `update_job(event="subtitle_missing")` 一次落盘；该清单非空时不导出 |
 | Stage 3 | `06_publish/` | `<platform>.json` + `receipts/` | 每平台状态与回执，驱动 `cleanup` 判定；`receipts/` 由 `create_job` 预建占位，内容（回执）只在 Stage 3 首次写入时落盘，缺失不阻断前序阶段 |

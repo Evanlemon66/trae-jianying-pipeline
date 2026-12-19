@@ -5,6 +5,8 @@ _*.py
 !.trae/skills/**/*.py
 # batch_runner 实际 import 的功能模块（帧对齐），非临时脚本，必须跟踪
 !pipeline/_framefix_draft.py
+# 清理 CLI 的入口模块：文件名叫 __main__.py 会被 _*.py 误伤，必须跟踪
+!pipeline/cleanup/__main__.py
 
 # 个人配置（含个人预设名/密钥/导出目录，不入库；参考 *.example.json）
 pipeline/presets.json

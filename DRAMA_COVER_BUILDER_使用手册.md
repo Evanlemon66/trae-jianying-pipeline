@@ -1,9 +1,9 @@
 # Drama Cover Builder 短剧封面生成 Skill 使用手册
 
-> 版本：v1.1 · 2026-11-14  
+> 版本：v1.2 · 2026-12-19（阶段 2b 改为 AI 直出金字 + `badge_overlay` 收口；Pillow 叠字转遗留）  
 > 路径：`<项目根>/.trae/skills/drama-cover-builder/`  
 > 适用：Trae CN / Trae International（项目内 Skill，可被 pipeline / batch_runner / 任意脚本独立消费）  
-> 口径：以 skill 包内实现为准（`SKILL.md`、`references/cover-spec.md`、`references/handoff-contract.md`、`scripts/drama_cover.py`）
+> 口径：以 skill 包内实现为准（`SKILL.md`、`references/cover-spec.md`、`references/cover-text-spec.md`、`references/handoff-contract.md`、`scripts/drama_cover.py`、`scripts/badge_overlay.py`）
 
 ---
 
@@ -15,7 +15,7 @@
 - [4. 快速上手](#4-快速上手)
 - [5. 子命令详解](#5-子命令详解)
 - [6. 阶段 1：标题生成](#6-阶段-1标题生成)
-- [7. 阶段 2：Pillow 封面合成](#7-阶段-2pillow-封面合成)
+- [7. 阶段 2：AI 出图 + AI 直出金字 + 本地收口](#7-阶段-2ai-出图--ai-直出金字--本地收口)
 - [8. 阶段 3：剪映草稿写入](#8-阶段-3剪映草稿写入)
 - [9. 与 pipeline 集成](#9-与-pipeline-集成)
 - [10. 常见问题](#10-常见问题)
@@ -73,15 +73,23 @@ Skill 是**三阶段独立模块**：
 .trae/skills/drama-cover-builder/
 ├── SKILL.md                              ← Skill 入口（能力边界 / 路由 / 契约 / 门禁）
 ├── scripts/
-│   └── drama_cover.py                    ← 主脚本（argparse CLI + Python API）
+│   ├── drama_cover.py                    ← 主脚本（argparse CLI + Python API）
+│   └── badge_overlay.py                  ← 阶段 2b 收口：LANCZOS 归一化 + 左上频道角标
 ├── assets/
+│   ├── style_ref/
+│   │   └── title_gold_sample.png         ← 繁体榜书金字样张（AI 直出标题的双参考②）
 │   └── compose_styles/
-│       └── pillow_styles.json            ← 阶段 2b：4 样式 + 画布参数
+│       └── pillow_styles.json            ← 遗留：旧 Pillow 叠字样式表（已停用）
 └── references/
     ├── title-spec.md                     ← 阶段 1：标题生成唯一执行标准（v4）
-    ├── cover-spec.md                     ← 阶段 2：出图硬约束与构图规范（含两条 P0）
+    ├── track-spec.md                     ← 六赛道判定与 72 钩子角色
+    ├── cover-text-spec.md                ← 阶段 2b：烧字短标题公式 / AI 直出金字 / 安全区 / 质检
+    ├── cover-spec.md                     ← 阶段 2：出图硬约束与构图规范（含 P0 否决）
+    ├── prompt-spec.md                    ← 阶段 2：逐标题六段提示词与 cover_short 字段
+    ├── visual-style-spec.md              ← 阶段 2：12 轴风格卡与去同质化门禁
+    ├── channels.md                       ← 出图渠道矩阵与当前默认口径
     ├── handoff-contract.md               ← job.json / covers_manifest / 版本封面绑定的唯一契约
-    ├── runbook-cover-8p.md               ← 8 步封面生产 runbook（含质检清单）
+    ├── runbook-cover-8p.md               ← 封面生产 runbook（含质检清单）
     ├── scorecard.md                      ← 七维评分与矩阵推荐规则
     ├── failure-cases.md                  ← 翻车案例库 + 已验证标题台账
     ├── platform-rules.md                 ← 审核红线 / 平台规格 / 烧字字数档位
@@ -106,6 +114,7 @@ import drama_cover as dc
 
 dc.compose_cover("base.jpg", "out.jpg", title="谁料野猪王竟被他一箭放倒",
                  style="classic_red_stroke", size_family="horizontal")
+# ↑ 遗留 API：本地字体叠字合成，已废弃、不作交付路线（当前交付走 AI 直出金字 + badge_overlay 收口）
 ```
 
 ---
@@ -127,10 +136,10 @@ dc.compose_cover("base.jpg", "out.jpg", title="谁料野猪王竟被他一箭放
 2. 以 T1—T12 平铺编号呈现，停下等用户选择 ← Agent 不代选、不自动往下走
 3. 用户每次回一个编号，依次为封面1/2/3 各选 1 条（也可一次给三个），或自主提供 3 条自定义标题
 4. 3 条标题按**封面位**映射到 3 张横版封面（与标题所属版本无关）：
-   封面1 → classic_red_stroke（爆点构图）
-   封面2 → shadow_outline（冷暖对比构图）
-   封面3 → neon_glow（守护挡身构图）
-5. 调 compose-pillow 合成 3 横 + 1 竖
+   封面1 → 爆点定格 / 封面2 → 双重对照 / 封面3 → 守护·对峙·真相
+5. 按 `references/prompt-spec.md` 写每组 4 条提示词（含 `cover_short`），先过 `cover-prompt-review` 门禁
+6. AI 出图后，横版简标题由 AI 图生图双参考直出榜书金字（`references/cover-text-spec.md`）
+7. `scripts/badge_overlay.py` 归一化到契约尺寸并叠左上角标
 ```
 
 ### 场景 B：用户自主给标题（跳过阶段 1）
@@ -149,18 +158,20 @@ Trae 跳过阶段 1，直接进阶段 2 合成。
 
 ```powershell
 $skill = ".trae\skills\drama-cover-builder\scripts\drama_cover.py"
+$badge = ".trae\skills\drama-cover-builder\scripts\badge_overlay.py"
 
-# Step 1: 从视频抽最佳帧
+# Step 1: 从视频抽最佳帧（作身份锚点/裸图底子）
 python $skill art-from-video --video "<剧集根>\第1集.mp4" --out "best_frame.jpg"
 
-# Step 2: 一键出 4 张封面（3 横 + 1 竖，都不带标题）
-python $skill compose-pillow --base "best_frame.jpg" --style all --out "./cover_out"
+# Step 2: 按 prompts.json 交 AI 出图（豆包 Seedream image_edit，每组 4 张：3 横 + 1 竖）
+#         横版再走一轮图生图直出榜书金字，双参考 = 本剧裸图 + assets\style_ref\title_gold_sample.png
 
-# Step 3: 给横版加标题（单独指定）
-python $skill compose-pillow --base "best_frame.jpg" --title "知青带粮肉闯山野！" --out "./cover_out/hit.jpg" --size horizontal --style classic_red_stroke
+# Step 3: 收口——归一化到契约尺寸并叠左上频道角标
+python $badge --input ".\cover_out\cover_01.png" --output ".\cover_out\cover_01.png" --orientation horizontal
+python $badge --input ".\cover_out\cover_04_vertical.png" --output ".\cover_out\cover_04_vertical.png" --orientation vertical
 
 # Step 4: 只把竖版写进剪映草稿（草稿根默认是 projects_root，见 presets.json）
-python $skill write-draft --cover "./cover_out/cover_vertical.jpg" --draft-dir "<剪映草稿根>\80ganshan_ep01"
+python $skill write-draft --cover ".\cover_out\cover_04_vertical.png" --draft-dir "<剪映草稿根>\80ganshan_ep01"
 ```
 
 ### 场景 C：pipeline 自动消费（阶段 3）
@@ -201,21 +212,25 @@ python drama_cover.py art-from-video --video <mp4> --out best_frame.jpg
 2. `thumbnail=n=500` 从剩余帧选颜色直方图最接近全片平均的
 3. 失败回退固定 3s 抽帧
 
-### 5.3 compose-pillow
+### 5.3 badge_overlay（阶段 2b 收口，**当前交付路线**）
 
 ```powershell
-python drama_cover.py compose-pillow --base <图片>
-  [--title "<标题>"]             # 不传则无标题模式
-  [--out cover.jpg]              # --style all 时为输出目录
-  [--size vertical|horizontal]   # 画布尺寸族，默认 vertical
-  [--style classic_red_stroke|shadow_outline|neon_glow|bottom_tape|all]
+python badge_overlay.py --input <原图> --output <输出.png> --orientation horizontal|vertical
+  [--width 2848 --height 1600]   # 覆盖归一化目标尺寸
+  [--zh "琥珀短劇社"] [--en "AmberTale Drama"]
+  [--font-black <Black.otf>] [--font-bold <Bold.otf>]
+  [--no-normalize]               # 只叠角标不缩放
 ```
 
-| --size | 画布 | 典型用途 |
-|--------|------|----------|
-| `vertical` | 1080×1920 | 剪映草稿封面（唯一写进 draft） |
-| `horizontal` | 2848×1600 | 平台发布缩略图 |
-| `all`（--style all） | 1 竖 + 3 横 | 批量出全套 |
+| --orientation | 归一化尺寸 | 角标位置 / 字号（中·英） |
+|--------|------|------|
+| `vertical` | 1080×1920 | (48,44) / 38·22 |
+| `horizontal` | 2848×1600 | (60,50) / 46·28 |
+
+- 只做两件事：`Image.LANCZOS` 归一化 + 左上角深色半透明胶囊角标（黄细描边）；**不渲染标题字形**。
+- 标题字形由 AI 双参考直出（裸图 + `assets/style_ref/title_gold_sample.png`），规则见 `references/cover-text-spec.md`。
+- 字体默认探测 `NotoSansCJKtc-Black/Bold`（本机用户字体目录与系统目录），缺字体直接报错，不静默降级。
+- 旧的 `compose-pillow`（本地字体叠字，4 样式）**已废弃**，仅保留命令与样式表作历史参考，不再作为交付路线。
 
 ### 5.4 write-draft
 
@@ -235,7 +250,9 @@ Step 2: 写原生 composition 结构（pipeline.py 已验证的正确做法）
 
 > **只写 draft_cover.jpg 不够**——剪映 5.9 打开草稿时若顶层 cover 字段为 None，会用第一帧覆盖它。
 
-### 5.5 full（一键全链路）
+### 5.5 full（一键全链路，**遗留**）
+
+> 该命令仍走本地 Pillow `bottom_tape` 合成竖版，属已废弃路线，仅作无渠道时的临时兜底；正常交付请按 §7 走 AI 出图 + AI 直出金字 + `badge_overlay` 收口。
 
 ```powershell
 python drama_cover.py full
@@ -250,21 +267,29 @@ python drama_cover.py full
 
 ## 6. 阶段 1：标题生成
 
-**核心规范文件**：`references/title-spec.md`（项目实战版 v4.1，Agent 读了之后自己在会话中调 LLM）
-**配套文件**：`references/scorecard.md`（七维评分）、`references/failure-cases.md`（翻车案例与台账）
+**核心规范文件**：`references/title-spec.md`（v4.7，Agent 读了之后自己在会话中调 LLM）
+**配套文件**：`references/track-spec.md`（六赛道与 72 钩子）、`references/scorecard.md`（七维评分）、`references/failure-cases.md`（翻车案例与台账）
 
-**产出结构**：3 方案（S1 taiyo / S2 coppie / S3 viral）× 4 版本 = **12 条标题**
+**产出结构**：一次出**候选池两层 24 条** —— T 策划层 `T1—T12`（3 方案 × 4 版本）+ N 投放层 `N1—N12`（四标准 × 3 条）；只出 T 层时 `titles.count=12`。
 
-### → 阶段 1 → 阶段 2 衔接（强制用户选择门禁）
+### 6.1 赛道判定（必须早于写标题）
 
-阶段 1 产出 12 条，阶段 2 只消费 3 条：
+1. 先输出**赛道判定卡**：主赛道 / 辅助赛道 / 置信度 / 简介原句证据 / 核心反转动力 / 禁用错位；未完成 `track_decision` 不得写标题。
+2. 六赛道：`family_ethics` 家庭伦理 / `beachcombing` 赶海 / `hunting_mountain` 狩猎赶山 / `apocalypse_storage` 末世囤货 / `fantasy_system` 高武玄幻·系统御兽 / `hidden_identity` 隐藏身份。
+3. 主钩子只从**本赛道 8 个 `opening`** 中选；全池至少覆盖 8 种主钩子、同一 ID 最多 3 次；`escalation/closing` 不硬做开场；素材不足减条不编造。
 
-1. 生成 12 条后以 T1—T12 平铺编号呈现，**停下等用户选择**
-2. 用户每次回一个编号，依次为封面1/2/3 各选 1 条；也可一次给三个编号，或自主提供 3 条自定义标题
-3. Agent **不得代选、不得自动进入阶段 2**
-4. 3 条标题按**封面位**映射 3 张横版封面（封面1 → 爆点构图 / 封面2 → 冷暖对比 / 封面3 → 守护挡身），与标题所属版本无关；版4 被选中时沿用对应封面位构图
+### 6.2 两层结构（T 策划层 + N 投放层）
 
-### 三方案差异化
+| 层 | 编号 | 字数 | 用途 |
+| --- | --- | --- | --- |
+| T 策划层 | `T1—T12`（3 方案 × 4 版本） | 60—80（版3 55—70） | 长线故事流主标题、矩阵比稿 |
+| N 投放层 | `N1—N12`（四标准 × 3 条） | 32—40 | 信息流投放短标题、A/B、第二账号差异化 |
+
+- N 层四标准依次锁**封面 1 / 2 / 3**；竖版取本组 3 条中总分最高者，不另出第 4 条。
+- 标准 2/3/4 即心理学三维度（认知失调 / 视角不对称 / 快速反差），不重复编号。
+- N 层就是原 B 账号差异层，已合并；**不因账号数再加 12 条**。
+
+### 6.3 T 层：三方案差异化（3 方案 × 4 版本 = 12 条）
 
 | 方案 | 策略 | 系列特征 |
 |------|------|---------|
@@ -272,7 +297,7 @@ python drama_cover.py full
 | **S2 coppie** | 情感驱动 · 冲突对比 | 重「恩怨情感对撞」 |
 | **S3 viral** | 好奇缺口 · 社会认同 | 重「群体反应与身份反转」 |
 
-### 四版本定义
+#### 四版本定义
 
 #### 版1｜爽文①·先抑後揚·抓馬現場打臉線
 開頭踩慘劇/絕境鉤 → 重生/覺醒當場反擊 → 暴富/異能誇張展現 → 現場打臉反派 → 誇張幸福/成就結尾。走即時狗血、當場羞辱路線。
@@ -287,25 +312,65 @@ python drama_cover.py full
 #### 版4｜機制版·不绑构图
 从八族技法池（数字资产反差 / 关键物件聚焦 / 结局倒叙 / 身份体面反差 / 价值情绪反转 / 群体社会反应 / 悬念信息缺口 / 处境痛点点名）中取 1 族 + 至多 1 个次机制，结尾仍走打脸四式。三格族不重复，字数同 60-80。
 
-### 硬规则（详见 references/title-spec.md）
+#### 硬规则（详见 references/title-spec.md）
+
 - **素材边界（最高纪律）**：只用简介原文元素；夸张只允许 5 个白名单维度（异能画面/财富堆砌/贵人态度/社会反应/地位碾压）；禁止编造剧情事件（背叛方式/牢狱/死因/反派下场）
 - 繁體字、第三人稱「他」；禁用主角本名，不擅自增改劇情
-- 每条 60-80 字（版3 反问句 55-70）；爆点 ≥5 个呈递进链
-- 开头用钩子手法（5 种之一），结尾用打脸四式（之一）
-- 每条出稿前过 12 项质检清单
+- 字数：T 层 60—80（版3 反问 55—70），N 层 32—40；字数未达标＝不完整，须重写
+- **有效爆点密度**：按版本控制 `beat_count`，伪爆点（震驚／後悔／很強／發財）不计；前 15 字做语义去重，同批不得撞开场
+- 开头必须撞上本赛道矛盾/悬念/反差，前 25 字至少一个 `！`/`？`/`——`；结尾走本赛道收束或打脸四式
+- 每条出稿前过 title-spec §6（T 层质检清单）/ §9.8（N 层八条硬指标）
+
+### 6.4 七维评分与呈现
+
+- 七维各 0—5 分（第一眼 / 与我有关 / 信息缺口 / 情绪峰值 / 具体画面 / 新鲜程度 / 内容兑现），合计 0—35，均值保留两位。
+- **硬门槛**：内容兑现 < 4 → 直接重写；具体画面 < 3 → 重写；伪爆点不得抬高任何评分。结构错误（主钩子非 opening、密度不合版本区间、组合不属四类因果、前 15 字重复）属评分前重写项。
+- 推荐标注：T 层每个版本 3 条中最高分标 `推荐`（共 4 个），N 层每个标准 3 条中最高分标 `推荐`（共 4 个）；只推荐、不排序、不删条。
+- **上屏格式（硬约束）**：编号 / 组 / 赛道钩子 / 标题全文 / 字数 / 七维分项 / 合计 / 均值 / 推荐，缺分项即不合格（title-spec §10）。
+
+### 6.5 门禁：分组选择表达式（强制人工）
+
+交付后**停下**，用户按组手选，一段 = 一组 = 一个发布账号：
+
+```
+t1 t2 n1，t5 t9 n12
+```
+
+- 组内 3 个编号，顺序即封面 1 / 2 / 3；组内不可重复，跨组允许重复（同 3 条 = 视觉 A/B）。
+- 组间用中文逗号 `，` 或分号 `；`；T/N 可混选，大小写不敏感；组数即版本数（A/B → `presets_a`/`presets_b`）。
+- 候选编号超过选择题上限，**不用 AskUserQuestion**，直接让用户回编号；Agent 不代选、不预设默认项。
+- 门禁未过不得进阶段 2；**默认不得主动走 `resolve` 的 auto/recommended 兜底**，只有用户明确要求跳过门禁时才用，并注明「已按 auto 兜底选稿」。
+- 落盘：`python lib/job_manifest.py select --job "<cover_job>" --groups "t1 t2 n1，t5 t9 n12"`（或交 `02_titles/selection.json`，由 `ingest` 读入）。
+
+### 6.6 阶段 1 → 阶段 2 衔接
+
+- 每组 3 条标题 → 该组 4 张封面（3 横 + 1 竖）；第二组必须用第二组标题出图，不得复用第一组。
+- 跨组同标题只能做「同事实 + 不同视觉路线」A/B，至少 4 轴不同。
+- 阶段 2 提示词与 `cover_short` 由 Stage 1.5 一并定稿，先过 `cover-prompt-review`（Stage 1.6）再出图。
+
+> 完整规则：`references/title-spec.md` §9.6（门禁语法）、§10（呈现格式）、§9.1—9.9（N 层四标准）。
 
 ---
 
-## 7. 阶段 2：Pillow 封面合成
+## 7. 阶段 2：AI 出图 + AI 直出金字 + 本地收口
 
-### 4 样式（改 `assets/compose_styles/pillow_styles.json` 调参数）
+> 旧「Pillow 叠字 4 样式」路线已废弃（`compose-pillow` 仅留命令与样式表作历史参考）。当前交付路线三段：**AI 重绘出图 → AI 图生图直出榜书金字 → 本地归一化 + 左上角标**。
 
-| 样式 | 视觉 | 适用 |
-|------|------|------|
-| **classic_red_stroke** | 8px 红描边 + 白字 + 底部渐变黑蒙版 | 版 1 爽文①·抓马现场打脸 |
-| **shadow_outline** | 多层偏移阴影 + 暖白大字 + 深蒙版 | 版 2 爽文②·前世回溯雪耻 |
-| **neon_glow** | 粉色光晕描边 + 白字 + 浅蒙版 | 都市/甜宠（横版可选） |
-| **bottom_tape** | 底部红布条 + 黑描边白字 | 版 3 传奇版·狠反问 / 竖版默认 |
+### 出图（Stage 2）
+
+- 渠道：豆包自有 Seedream，`image_edit` 为主、`image_gen` 用于无参考图；模型 5.0 Pro / 5.5 择优，生成图过一次即梦 pro 基础智能超清 2K（不用被 VIP 拦截的 paz 模型）。
+- 每组 4 张（3 横 + 1 竖），逐标题独立风格卡与六段提示词，任意两张 ≥4 轴不同；规则见 `prompt-spec.md` / `visual-style-spec.md` / `cover-spec.md`。
+- 出图前先过独立审核门禁 `cover-prompt-review`（`03_prompts/review.json`，`gate=pass` 才出图）。
+
+### 烧字（Stage 2b）
+
+- 横版简标题由 AI 双参考直出毛笔榜书金字：① 本剧定稿裸图；② `assets/style_ref/title_gold_sample.png`（只借字形与金字字效，不带样张场景）。
+- 文案取 Stage 1.5 定稿的 `cover_short`，逐字一致、繁体不回落；竖版默认不烧字（`cover_short=[]`）。
+- 规则与质检门禁见 `references/cover-text-spec.md`。
+
+### 收口（本地）
+
+`scripts/badge_overlay.py` 一次完成 LANCZOS 归一化与左上角标（见 §5.3），成品即交付图。
 
 ### 画布参数
 
@@ -316,13 +381,9 @@ python drama_cover.py full
 }
 ```
 
-### 自动换行
+### 旧路线参数（已停用）
 
-标题自动换行不超过 3 行，字号按画布宽度比例估算（竖版 W/14、横版 W/10）。
-
-### 无标题模式
-
-`--title` 不传时，底图直接覆盖裁切，不画蒙版也不画标题——适合后期叠字或纯视觉封面。
+`assets/compose_styles/pillow_styles.json` 保留 4 样式（`classic_red_stroke` / `shadow_outline` / `neon_glow` / `bottom_tape`）与自动换行、无标题模式等旧口径，仅作追溯；新剧集不再使用。
 
 ### 竖版元素完整性（P0，整张作废）
 
@@ -410,7 +471,7 @@ found = _dc.detect_cover_from_dir(series_dir)
 ### 三种封面来源（pipeline 内部解耦）
 
 ```
-1) skill 生成  →  用户手动调 compose-pillow → 产物路径传给 pipeline
+1) skill 生成  →  AI 出图 + 直出金字 + badge_overlay 收口 → 产物路径传给 pipeline
 2) 本地图片   →  --cover-image 参数
 3) ffmpeg 抽帧 →  skill 的 set_draft_cover(extract_from_video=...)
 ```
