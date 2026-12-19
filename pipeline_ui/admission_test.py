@@ -1113,7 +1113,9 @@ def calibrate(stop_after='export', vocal_mode='vocal', target_screen=None):
         win = ensure_fullscreen(win)
         from ui_pipeline import step_export
         # 准入草稿无 cover_job：显式声明不校验封面（三件套只验 mp4 + progress）
-        r = step_export(OUT_DIR, require_cover=False)
+        # 准入前 7 阶段已在当前编辑页操作完毕，直接复用编辑页导出，跳过「软关回首页→重开草稿」
+        # （剪映 5.9 上软关后立即重开同一草稿，is_edit_page 易 80s 超时反复失败）
+        r = step_export(OUT_DIR, require_cover=False, reuse_edit=True)
         dprint(f"  export 结果: ok={r.get('ok')} error={r.get('error')}")
         if not r.get('ok'):
             raise RuntimeError(f"export 失败: {r.get('error')}")

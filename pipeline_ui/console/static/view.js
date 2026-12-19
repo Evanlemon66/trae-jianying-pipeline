@@ -2160,7 +2160,8 @@
       <div class="card-body">
         <p>${head} <span class="hint">检测时间 ${esc(d.generated_at || "")}</span></p>
         <p class="hint">${esc(d.summary || "")}</p>
-        ${run ? `<p class="hint">准入校准执行中（${esc(run.started_at)}），期间请勿操作鼠标键盘。<br>日志：${esc(run.log_path)}</p>` : ""}
+        ${run ? `<p class="hint">准入校准执行中（${esc(run.started_at)}），期间请勿操作鼠标键盘。<br>日志：${esc(run.log_path)} · 每 4 秒自动刷新</p>
+          <pre class="hint log-scroll" id="ui-run-log">${esc((run.log_tail || []).join("\n")) || "（等待日志输出…）"}</pre>` : ""}
       </div>
     </section>
     <section class="card">

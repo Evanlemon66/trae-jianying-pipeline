@@ -123,20 +123,41 @@ def collect():
 
 def _collect():
     """采集 UI 准入状态；只读文件与进程，不连剪映窗口，保证页面秒开。"""
-    import ui_calibration as uc
+    # ui_calibration → ui_core 顶层 import uiautomation/PIL，缺包会直接抛。
+    # 准入页的职责就是检测依赖：缺依赖时必须降级返回检测结果（标红 + 引导安装），
+    # 绝不能让整页加载失败——否则用户连「安装 UI 依赖」按钮都看不到，陷入死锁。
+    try:
+        import ui_calibration as uc
+        uc_error = None
+    except Exception as e:
+        uc = None
+        uc_error = f"{type(e).__name__}: {e}"
 
     checks = []
-    calib, info = uc.pick_calibration(None)
+    if uc is not None:
+        calib, info = uc.pick_calibration(None)
+    else:
+        calib, info = None, None
     calib_file = info if calib is not None else None
 
     # ① 核心：校准 json 是否生成且命中当前环境
     if calib is None:
-        no_file = str(info).startswith("no_calibration")
-        checks.append(_item(
-            "calibration_json", "校准 json 已生成并命中当前环境", "fail",
-            ("尚未生成任何校准文件：准入脚本没有成功产出 json"
-             if no_file else f"已有校准文件，但当前环境不命中（{info}）"),
-            "点「运行准入校准」；若已换屏/DPI/剪映版本，必须重新校准"))
+        if uc is None:
+            # 依赖缺失：不依赖 uc，只读文件系统也能告诉用户有没有校准文件
+            avail = _list_calibrations()
+            detail = (f"UI 依赖缺失（{uc_error}），无法判定校准是否命中当前环境；"
+                      + (f"calibrations/ 下已有 {len(avail)} 份文件，装好依赖后将自动检测命中"
+                         if avail else "calibrations/ 下尚无校准文件"))
+            checks.append(_item(
+                "calibration_json", "校准 json 已生成并命中当前环境", "fail", detail,
+                "先点「安装 UI 依赖」，再点「运行准入校准」"))
+        else:
+            no_file = str(info).startswith("no_calibration")
+            checks.append(_item(
+                "calibration_json", "校准 json 已生成并命中当前环境", "fail",
+                ("尚未生成任何校准文件：准入脚本没有成功产出 json"
+                 if no_file else f"已有校准文件，但当前环境不命中（{info}）"),
+                "点「运行准入校准」；若已换屏/DPI/剪映版本，必须重新校准"))
     else:
         checks.append(_item(
             "calibration_json", "校准 json 已生成并命中当前环境", "ok",
@@ -226,13 +247,19 @@ def _collect():
     ok = not failed
     summary = ("可以执行 UI 自动剪辑" if ok
                else "暂不能执行 UI 自动剪辑：" + "；".join(c["name"] for c in failed))
+    # 执行中：把日志末尾一并带回，让界面能实时看到进展（否则用户只看到路径，
+    # 以为卡住/失败）。取 60 行足够覆盖最近阶段的操作与报错。
+    run = None
+    if _running:
+        run = dict(_running)
+        run["log_tail"] = _log_tail(_running.get("log_path"), 60)
     return {
         "ok": ok, "summary": summary, "checks": checks,
         "generated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "calibration_file": calib_file,
         "available": _list_calibrations(),
         "last_run": last,
-        "running": _running,
+        "running": run,
         "admission_cmd": "python pipeline_ui/admission_test.py --stop-after export --vocal-mode vocal",
     }
 

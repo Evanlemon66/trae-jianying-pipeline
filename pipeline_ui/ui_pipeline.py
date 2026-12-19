@@ -887,7 +887,7 @@ def _export_progress_text(rec, elapsed_s):
 
 def step_export(workdir, draft_name=None, resolution=None, require_cover=None, cover_image=None,
                 export_dir=None, export_timeout_min=None, export_retries=None, write_cover=None,
-                preset_profile=None, cover_any_image=False):
+                preset_profile=None, cover_any_image=False, reuse_edit=False):
     """导出 MP4。调用 .trae/skills/jianying-editor/examples/robust_auto_export.py。
     其 CLI: robust_auto_export.py <draft_name> <output_path> [--move] [--retries N] [--resolution X]
 
@@ -1003,6 +1003,8 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
             dprint(f"  [warn] 读草稿时长失败，导出不做时长校验: {e}")
 
         cmd = [sys.executable, export_script, draft_name, output_path, '--move']
+        if reuse_edit:
+            cmd += ['--reuse-edit']
         if export_dir:
             cmd += ['--fallback-dir', export_dir]
         if export_retries is not None:
