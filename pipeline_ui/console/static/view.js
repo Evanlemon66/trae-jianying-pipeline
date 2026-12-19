@@ -2134,6 +2134,10 @@
       ? '<span class="tag ok">可以执行 UI 自动剪辑</span>'
       : '<span class="tag fail">暂不能执行 UI 自动剪辑</span>';
     const run = d.running;
+    const stopping = !!(run && run.status === "stopping");
+    const stopBtn = run
+      ? `<button type="button" class="btn btn-danger" data-ui-stop ${stopping ? "disabled" : ""}>${stopping ? "停止中…" : "停止"}</button>`
+      : "";
     const rows = (d.checks || []).map((c) => {
       const tag = c.status === "ok" ? '<span class="tag ok">通过</span>'
         : c.status === "fail" ? '<span class="tag fail">未通过</span>'
@@ -2157,6 +2161,7 @@
           <button type="button" class="btn btn-secondary" data-ui-deps>安装 UI 依赖</button>
           <button type="button" class="btn btn-secondary" data-ui-refresh>重新检测</button>
           <button type="button" class="btn btn-primary" data-ui-run ${run ? "disabled" : ""}>运行准入校准</button>
+          ${stopBtn}
         </div></div>
       <div class="card-body">
         <p>${head} <span class="hint">检测时间 ${esc(d.generated_at || "")}</span></p>

@@ -56,6 +56,7 @@
     runs: () => get("/api/runs"),
     uiAdmission: () => get("/api/ui/admission"),
     runUiAdmission: () => post("/api/ui/admission/run", {}),
+    stopUiAdmission: () => post("/api/ui/admission/stop", {}),
     runDetail: (id, childId) => get("/api/runs/" + encodeURIComponent(id)
       + (childId ? "?child=" + encodeURIComponent(childId) : "")),
     rerun: (id, scope, jobId) => post("/api/runs/" + encodeURIComponent(id) + "/rerun",
@@ -83,8 +84,6 @@
     envJob: () => get("/api/env/job"),
     envPresets: () => get("/api/env/presets"),
     envDetectPresets: (root) => get("/api/env/presets/detect"
-      + (root ? "?root=" + encodeURIComponent(root) : "")),
-    envPresetCanvases: (root) => get("/api/env/presets/canvas"
       + (root ? "?root=" + encodeURIComponent(root) : "")),
     envPickDir: (initial) => post("/api/env/pick-dir", { initial: initial || "" }),
     envMkdirDeps: () => post("/api/env/mkdir-deps", {}),

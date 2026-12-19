@@ -341,12 +341,8 @@ def init_draft(draft_name: str = None,
     episodes_info = inject_videos_into_draft(draft, episodes, normalize=normalize)
     _phase(f'注入视频（ffprobe {len(episodes)} 集）')
     if presets_from_config:
-        # 注入后画布已取首集真实分辨率，此时再决定 presets_<组>_landscape 是否生效。
-        canvas = draft.get('canvas_config') or {}
-        orientation = ('landscape' if float(canvas.get('width') or 0) >
-                       float(canvas.get('height') or 0) else 'portrait')
         try:
-            presets, _src = resolve_presets(preset_profile, orientation=orientation)
+            presets, _src = resolve_presets(preset_profile)
         except RuntimeError as e:
             print(f"❌ {e}")
             return {'ok': False, 'episodes': 0, 'duration_s': 0, 'error': str(e)}

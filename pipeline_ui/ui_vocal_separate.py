@@ -186,6 +186,12 @@ def _is_jianying_hung_any():
         u.GetWindowThreadProcessId.argtypes = [ctypes.c_void_p, ctypes.POINTER(wt.DWORD)]
         hits = []
         CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+        # windll.user32 是进程内共享缓存：jpd/jianying_launch 先前调用会把
+        # EnumWindows.argtypes 设成它们自己的 _Proc 类型，这里必须重置为本模块的
+        # CB，否则 isinstance 校验抛 "expected WinFunctionType instance instead of
+        # WinFunctionType"，导致枚举为空、退化全屏截取。
+        u.EnumWindows.argtypes = [CB, wt.LPARAM]
+        u.EnumWindows.restype = ctypes.c_bool
 
         def _cb(h, _l):
             try:
@@ -265,6 +271,9 @@ def _jianying_window_diag():
             u.IsWindowVisible.argtypes = [ctypes.c_void_p]
             rows = []
             CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+            # 重置共享缓存的 EnumWindows.argtypes 为本模块 CB（详见 _is_jianying_hung_any）
+            u.EnumWindows.argtypes = [CB, wt.LPARAM]
+            u.EnumWindows.restype = ctypes.c_bool
 
             def _cb(h, _l):
                 try:
@@ -415,6 +424,9 @@ def _win32_jianying_hwnd():
         u.IsWindowVisible.argtypes = [ctypes.c_void_p]
         best = [0, 0]   # area, hwnd
         CB = ctypes.WINFUNCTYPE(ctypes.c_bool, wt.HWND, wt.LPARAM)
+        # 重置共享缓存的 EnumWindows.argtypes 为本模块 CB（详见 _is_jianying_hung_any）
+        u.EnumWindows.argtypes = [CB, wt.LPARAM]
+        u.EnumWindows.restype = ctypes.c_bool
 
         def _cb(h, _l):
             try:

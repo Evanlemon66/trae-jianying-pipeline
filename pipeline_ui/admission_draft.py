@@ -15,6 +15,7 @@ from __future__ import annotations
 import glob
 import json
 import os
+import shutil
 import time
 
 # 打开等待默认值（只用于 admission 路径；ui_nav.open_draft 自身默认仍是 30/90/2）
@@ -254,6 +255,47 @@ def active_draft_name(draft_root):
         return best[1] if best else None
     except Exception:
         return None
+
+
+def delete_draft_completely(draft_dir, draft_name):
+    """删除磁盘上的草稿目录，并从 root_meta_info.json 移除其索引条目。
+
+    准入重建前调用：避免 publish_staged_draft 走「rename 旧目录 → move 新目录」的
+    替换路径——该路径会让剪映在冷启动扫描时判定草稿被外部篡改而清理掉（003439 失败：
+    发布成功后目录在找卡片期间消失，root_meta 也不含该草稿）。先删干净，publish 就走
+    「目标不存在 → 直接 move」的干净创建路径，剪映冷启动只会看到一个全新草稿。
+
+    与 register_draft_in_root_meta 对称：目录删了，索引也要同步删，否则剪映首页可能
+    渲染一张指向不存在目录的幽灵卡片。
+
+    返回 {'deleted_dir': bool, 'removed_meta': bool, 'detail': str}
+    """
+    result = {'deleted_dir': False, 'removed_meta': False, 'detail': ''}
+    if os.path.isdir(draft_dir):
+        try:
+            shutil.rmtree(draft_dir)
+            result['deleted_dir'] = True
+        except OSError as e:
+            result['detail'] = f'删除目录失败: {e}'
+            return result
+    # 清 root_meta_info.json 里的同名条目（剪映全局索引）
+    meta_path = os.path.join(os.path.dirname(draft_dir), 'root_meta_info.json')
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path, 'r', encoding='utf-8') as f:
+                root_meta = json.load(f)
+            store = root_meta.get('all_draft_store') or []
+            new_store = [e for e in store if e.get('draft_name') != draft_name]
+            if len(new_store) != len(store):
+                root_meta['all_draft_store'] = new_store
+                root_meta['draft_ids'] = len(new_store)
+                with open(meta_path, 'w', encoding='utf-8') as f:
+                    json.dump(root_meta, f, ensure_ascii=False)
+                result['removed_meta'] = True
+        except Exception as e:
+            prefix = result['detail'] + '; ' if result['detail'] else ''
+            result['detail'] = f'{prefix}清理 root_meta 失败: {e}'
+    return result
 
 
 def compute_baseline(draft):

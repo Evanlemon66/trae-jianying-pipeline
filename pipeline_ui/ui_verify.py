@@ -504,17 +504,28 @@ def check_layout(workdir: str = '.', win=None, page=None) -> dict:
         if len(row_reports) != len(live_types):
             fails.append(f"行数 {len(live_types)}→{len(row_reports)}"
                          f"（草稿轨道 {len(live_types)} 条）")
-        # 快照行数与实测一致时才做 Y 对账：先估全局纵向偏移（窗口位移），再比残差
+        # Y 对账前提：快照与实测**行数相同且组成（类型序列）一致**——组成不同时
+        # （如草稿含 sticker/字幕轨而基线是全 video）行几何已不适用，硬对账会误报：
+        # 中位数 dy_shift 在「首尾对齐、中间错位」时取 0，补偿失效，残差恒超差。
+        # 此时降级为类型+行数校验，不阻断（见函数注释「组成一致时用于 Y 对账」）。
         y_ref = []
-        if len(snap_expected) == len(row_reports) and all(
-                e.get('ymid') is not None for e in snap_expected):
+        snap_types = [e.get('type') for e in snap_expected]
+        comp_match = (snap_types == list(live_types))
+        if (len(snap_expected) == len(row_reports) and comp_match and all(
+                e.get('ymid') is not None for e in snap_expected)):
             y_ref = snap_expected
             raw = sorted(rr['ymid'] - e['ymid'] for rr, e in zip(row_reports, y_ref))
             dy_shift = int(raw[len(raw) // 2])
             if dy_shift:
                 notes.append(f'窗口纵向偏移 {dy_shift:+d}px（已按全局偏移对账）')
         else:
-            notes.append(f'轨道组成与快照不同（快照 {len(snap_expected)} 行），跳过 Y 对账')
+            _why = []
+            if len(snap_expected) != len(row_reports):
+                _why.append(f'行数 {len(snap_expected)} vs {len(row_reports)}')
+            if not comp_match:
+                _why.append(f'组成 快照{snap_types} vs 草稿{list(live_types)}')
+            notes.append('轨道与快照不一致（' + ('；'.join(_why) or '未知')
+                         + '），跳过 Y 对账')
 
         for i, exp_t in enumerate(live_types):
             exp = expected[i]

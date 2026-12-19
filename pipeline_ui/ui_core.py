@@ -1096,7 +1096,13 @@ def _enum_monitors():
         return True
 
     cb = MONITORENUMPROC(_cb)
-    user32.EnumDisplayMonitors(0, 0, cb, 0)
+    # 防御：windll.user32 是进程内共享缓存，先重置 EnumDisplayMonitors.argtypes
+    # 为本模块回调类型，避免被其他模块先前设置污染后抛
+    # "expected WinFunctionType instance instead of WinFunctionType"。
+    user32.EnumDisplayMonitors.argtypes = [wintypes.HDC, ctypes.POINTER(_RECT),
+                                           MONITORENUMPROC, wintypes.LPARAM]
+    user32.EnumDisplayMonitors.restype = wintypes.BOOL
+    user32.EnumDisplayMonitors(None, None, cb, 0)
     out.sort(key=lambda m: (not m['primary'], m['rect'][0]))
     return out
 

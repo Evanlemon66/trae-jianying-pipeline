@@ -5,7 +5,7 @@
 
   const state = {
     inv: null, deps: null, full: null, job: null,
-    presets: null, form: null, form0: "", canvasSizes: null,
+    presets: null, form: null, form0: "",
     checking: false,
     activeTab: "presets",
     activeDepTab: "deps",
@@ -198,7 +198,7 @@
     "deps.install.ui": {
       title: "确认执行：安装 UI 依赖",
       subtitle: "只装界面自动化基础包，使用当前 Python 3.12",
-      text: "将按 requirements.txt 安装 pyautogui、uiautomation、rapidocr_onnxruntime、opencv-python 等。\n不会安装 torch / demucs 等 AI 大包，也不会下载模型或 Chromium。",
+      text: "将按 requirements.txt 安装 pyautogui、uiautomation、pywin32、rapidocr_onnxruntime、opencv-python 等。\n不会安装 torch / demucs 等 AI 大包，也不会下载模型或 Chromium。",
       details: [
         "体积小、速度快，够跑 UI 自动剪辑",
         "AI 依赖（字幕/人声分离）保持原样，缺失只影响命令行走字链路",
@@ -214,7 +214,7 @@
         "① 普通权限 -DetectOnly 探测（普通项 / 管理员项）",
         "② 仅缺失长路径、VC++ Redistributable、ffmpeg 时提权补齐",
         "③ 普通权限安装 Python / pip / torch / requirements",
-        "UI OCR（rapidocr_onnxruntime）、Playwright Chromium、Ollama 与模型"
+        "UI 自动化（pywin32 / uiautomation / pyautogui）、UI OCR（rapidocr_onnxruntime）、Playwright Chromium、Ollama 与模型"
       ],
       confirmText: "开始安装"
     },
@@ -777,47 +777,11 @@
       state.presets = await API.envPresets();
       state.form = JSON.parse(JSON.stringify(state.presets.config || {}));
       state.form0 = JSON.stringify(state.form);
-      await refreshPresetCanvases();
       renderEditor();
       syncDirty();
       const el = $("#env-editor");
       if (el && scroll !== false) el.scrollIntoView({ behavior: "smooth", block: "start" });
     } catch (err) { toast(err.message || String(err), "err"); }
-  }
-
-  // 探测预设库真实画布，仅用于「参考宽/高留空时」的占位提示；失败不打扰主流程
-  async function refreshPresetCanvases() {
-    try {
-      const root = String((state.form || {}).jy_presets_root || "").trim();
-      const r = await API.envPresetCanvases(root);
-      state.canvasSizes = (r && r.sizes) || {};
-    } catch (err) { state.canvasSizes = null; }
-  }
-
-  function presetCanvas(name) {
-    const key = String(name || "").trim();
-    if (!key || !state.canvasSizes) return null;
-    return state.canvasSizes[key] || null;
-  }
-
-  // 画布文案：探测失败（canvasSizes 为 null）时显示「—」，与「探测了但读不到」区分开
-  const canvasLabel = (cv) => (cv ? `${cv.width}×${cv.height}`
-    : (state.canvasSizes ? "未探测到画布" : "—"));
-
-  // 把探测到的画布写进该行的只读标签与高级输入框占位（留空＝用这个值，不写盘）
-  function applyCanvasHint(entry, name) {
-    const cv = presetCanvas(name);
-    const tag = entry.querySelector(".pg-canvas");
-    if (tag) {
-      tag.textContent = canvasLabel(cv);
-      tag.title = cv
-        ? `该预设自带画布 ${cv.width}×${cv.height}：合并时按它换算四角坐标，无需手填`
-        : "读不到该预设的画布信息；只有同时写了 anchor 时才需要手填参考宽/高";
-    }
-    const w = entry.querySelector('[data-k="reference_width"]');
-    const h = entry.querySelector('[data-k="reference_height"]');
-    if (w) w.placeholder = cv ? String(cv.width) : "留空";
-    if (h) h.placeholder = cv ? String(cv.height) : "留空";
   }
 
   function groupKeys() {
@@ -857,48 +821,16 @@
     const baseFields = FIELDS_MAIN.map(fieldHtml).join("");
     const moreFields = FIELDS_MORE.map(fieldHtml).join("");
 
-    // anchor 留空 = 不写该键，合并时按每个元素原坐标逐元素自动探测角位
-    const ANCHOR_OPTIONS = [
-      ["", "anchor：自动探测"],
-      ["top-left", "左上"],
-      ["top-right", "右上"],
-      ["bottom-left", "左下"],
-      ["bottom-right", "右下"]
-    ];
-    const normAnchor = (v) => String(v || "").trim().toLowerCase().replace(/_/g, "-");
-    const anchorOptions = (cur) => ANCHOR_OPTIONS.map(([v, label]) =>
-      `<option value="${v}"${normAnchor(cur) === v ? " selected" : ""}>${esc(label)}</option>`).join("");
-
     const groups = groupKeys().map((g) => {
       const rows = (f[g] || []).map((entry, i) => {
-        const cv = presetCanvas(entry.name);
-        const refTip = cv
-          ? `留空＝该预设自带画布 ${cv.width}×${cv.height}；填了则覆盖它`
-          : "未探测到该预设的画布信息；留空时构建按预设自带 canvas_config 读取";
         return `
         <div class="pg-entry" data-group="${esc(g)}" data-idx="${i}">
           <div class="pg-row">
             <input type="text" class="pg-name" data-k="name" placeholder="预设名（与剪映组合预设逐字一致）"
                    value="${esc(entry.name || "")}">
-            <select class="pg-anchor" data-k="anchor"
-                    title="四角锚点：整组元素强制到该角；留空＝按元素原坐标逐元素自动探测">${anchorOptions(entry.anchor)}</select>
-            <span class="pg-canvas" title="${esc(refTip)}">${esc(canvasLabel(cv))}</span>
             <input type="number" class="pg-alpha" data-k="alpha" placeholder="alpha" min="0" max="1" step="0.01"
                    value="${entry.alpha == null ? "" : esc(entry.alpha)}" title="滤镜透明度 0~1，可留空">
-            <button type="button" class="btn btn-secondary btn-sm" data-toggle-adv
-                    title="展开参考宽/高（仅覆盖用，通常留空）">高级</button>
             <button type="button" class="btn btn-secondary btn-sm" data-del-entry>删除</button>
-          </div>
-          <div class="pg-adv" hidden>
-            <label class="pg-adv-label">参考宽
-              <input type="number" data-k="reference_width" min="1" step="1"
-                     placeholder="${cv ? cv.width : "留空"}"
-                     value="${entry.reference_width == null ? "" : esc(entry.reference_width)}"></label>
-            <label class="pg-adv-label">参考高
-              <input type="number" data-k="reference_height" min="1" step="1"
-                     placeholder="${cv ? cv.height : "留空"}"
-                     value="${entry.reference_height == null ? "" : esc(entry.reference_height)}"></label>
-            <span class="hint">留空＝用左侧自带画布；只有「未探测到画布 + 写了 anchor」才必须填。</span>
           </div>
         </div>`;
       }).join("");
@@ -940,9 +872,7 @@
           <button type="button" class="btn btn-secondary btn-sm" id="env-add-group">+ 新增预设组</button>
         </div>
         <div id="env-preset-groups">${groups}</div>
-        <p class="hint">anchor 留空＝按元素原坐标逐元素自动探测（居中/边中点元素不移动）；选了四角则整组元素强制到该角。
-          画布一列是只读的「该预设自带画布」，合并时按它换算四角坐标，无需手填；
-          「高级」里的参考宽/高只用于覆盖，只有显示「未探测到画布」且写了 anchor 时才必须填。</p>
+        <p class="hint">预设坐标原样合并，不做角位适配；横屏/竖屏请各自建独立预设组，用 default_preset_profile 或 --profile 指定。</p>
         <div id="env-validate-result"></div>
         <div class="action-dock">
           <span class="dirty-chip" id="env-dirty" hidden>未保存</span>
@@ -970,34 +900,22 @@
       if (!z) { z = { name: "zhipu" }; providers.push(z); }
       z.api_key = e.target.value;
     });
-    // 预设条目绑定：select 用 change，数字/文本用 input
+    // 预设条目绑定：数字/文本用 input
     box.querySelectorAll(".pg-entry").forEach((row) => {
       const g = row.dataset.group, i = Number(row.dataset.idx);
       row.querySelectorAll("[data-k]").forEach((el) => {
         const k = el.dataset.k;
         const commit = () => {
           const entry = state.form[g][i];
-          if (k === "alpha" || k === "reference_width" || k === "reference_height") {
+          if (k === "alpha") {
             if (el.value === "") delete entry[k];
             else entry[k] = Number(el.value);
-          } else if (k === "anchor") {
-            if (el.value === "") delete entry.anchor;
-            else entry.anchor = el.value;
           } else {
             entry[k] = el.value;
-            if (k === "name") applyCanvasHint(row, el.value);
           }
         };
-        el.addEventListener(el.tagName === "SELECT" ? "change" : "input", commit);
+        el.addEventListener("input", commit);
       });
-      const advBtn = row.querySelector("[data-toggle-adv]");
-      const adv = row.querySelector(".pg-adv");
-      if (advBtn && adv) {
-        advBtn.addEventListener("click", () => {
-          adv.hidden = !adv.hidden;
-          advBtn.classList.toggle("on", !adv.hidden);
-        });
-      }
     });
 
     box.querySelector("#env-editor-reload").addEventListener("click", async () => {
@@ -1128,7 +1046,6 @@
       }
       const key = nextGroupKey();
       state.form[key] = r.names.map((name) => ({ name }));
-      await refreshPresetCanvases();
       renderEditor();
       syncDirty();
       toast(`已新建预设组 ${key}，收录 ${r.names.length} 个预设`, "ok");
@@ -1184,13 +1101,13 @@
       if (!r.ok) return;
       try {
         const res = await API.envSave({ config: state.form });
-        toast("已保存 presets.json" + (res.backup ? "，备份: " + res.backup : ""), "ok");
-        state.presets = await API.envPresets();
-        state.form = JSON.parse(JSON.stringify(state.presets.config || {}));
+        toast("已保存 presets.json" + (res.backup ? "，备份: " + res.backup : "")
+              + "，即将刷新页面…", "ok");
+        // 保存成功后清掉未保存标记，避免 beforeunload 拦截刷新弹出浏览器确认框
         state.form0 = JSON.stringify(state.form);
-        renderEditor();
         syncDirty();
-        runFullCheck();
+        // 整页刷新：确保所有视图（任务页预设选择器等）从磁盘重新获取最新预设
+        setTimeout(() => location.reload(), 500);
       } catch (err) {
         box.innerHTML = `<div class="notice fail">${esc(err.message || err)}</div>`;
       }

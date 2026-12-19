@@ -2,6 +2,7 @@ uiautomation==2.0.20
 playwright==1.52.0
 pynput>=1.7.7
 pyautogui>=0.9.54      # pipeline_ui / admission_test 的鼠标键盘自动化（9 个模块直接 import）
+pywin32>=306           # Win32 API 封装（win32gui 枚举/截图/前台窗口）；主路径，缺失时回退 ctypes（有兼容风险）
 plyer>=2.1.0           # 桌面通知：Windows 现代 Toast；缺失时 notifier 自动降级，不阻断主流程
 edge-tts==7.2.3
 pymediainfo>=7.0.1

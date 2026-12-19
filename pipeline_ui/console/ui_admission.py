@@ -288,6 +288,31 @@ def start():
         return True, "准入校准已启动（会操作剪映界面，期间请勿动鼠标键盘）"
 
 
+def stop():
+    """停止进行中的准入执行：杀掉 admission_test.py 进程树（含其拉起的剪映）。
+
+    卡死时（如冷启动等卡片、回顶振荡）p.wait() 一直阻塞，前端只能等到超时。
+    这里直接 taskkill /T /F 砍进程树，让 _run 的 p.wait() 返回、finally 落记录，
+    前端轮询即可看到 running 消失，从而能重新点「运行准入校准」。
+    """
+    global _running
+    with _lock:
+        if not _running or _running.get("status") != "running":
+            return False, "当前没有正在执行的准入校准"
+        pid = _running.get("pid")
+        if not pid:
+            return False, "执行进程尚未就绪，请稍后再试"
+        # 标记 stopping：前端据此禁用运行/停止按钮，finally 据此记为「用户停止」
+        _running["status"] = "stopping"
+        _running["stop_requested"] = True
+    try:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                       capture_output=True, timeout=20, creationflags=_NO_WINDOW)
+    except Exception as e:
+        return False, f"停止失败: {e}"
+    return True, "已停止准入校准（剪映也一并关闭），可重新运行"
+
+
 def _run(log_path, started):
     global _running
     t0 = time.time()
@@ -310,17 +335,24 @@ def _run(log_path, started):
         with open(log_path, "w", encoding="utf-8") as lf:
             p = subprocess.Popen(cmd, cwd=_UI_DIR, stdout=lf, stderr=subprocess.STDOUT,
                                  env=env, creationflags=_NO_WINDOW)
+            with _lock:
+                if _running:
+                    _running["pid"] = p.pid
             rc = p.wait()
     except Exception as e:
         with open(log_path, "a", encoding="utf-8") as lf:
             lf.write(f"\n[console] 启动准入脚本失败: {e}\n")
     finally:
+        with _lock:
+            stopped = bool(_running and _running.get("stop_requested"))
+            _running = None
         dur = round(time.time() - t0, 1)
         rec = _load_record()
         hist = rec.get("history") or []
         entry = {"started_at": started, "exit_code": rc, "duration_s": dur,
                  "log_path": log_path}
+        if stopped:
+            entry["stopped"] = True
+            entry["exit_code"] = -9  # 约定：用户主动停止（区别于脚本自身失败）
         hist.insert(0, entry)
         _save_record({"last_run": entry, "history": hist[:20]})
-        with _lock:
-            _running = None

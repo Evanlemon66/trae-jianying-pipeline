@@ -39,30 +39,28 @@ def test_profile_selects_group(cfg_file):
     assert pl.resolve_presets()[0] == [("默认", None)]
 
 
-def test_landscape_profile_override_and_fallback(cfg_file):
+def test_no_auto_landscape_override(cfg_file):
+    """取消按画布方向自动匹配 presets_<组>_landscape：用哪组只看 profile 名。"""
     cfg_file({"presets_a": [{"name": "竖屏A"}],
               "presets_a_landscape": [{"name": "横屏A"}],
               "presets_b": [{"name": "竖屏B"}]})
-    presets, src = pl.resolve_presets("a", orientation="landscape")
-    assert presets == [("横屏A", None)]
-    assert "横屏覆盖" in src
-    assert pl.resolve_presets("a", orientation="portrait")[0] == [("竖屏A", None)]
-    # 没有横屏覆盖键时回落原组；旧调用不传方向也完全不变。
-    assert pl.resolve_presets("b", orientation="landscape")[0] == [("竖屏B", None)]
-    assert pl.resolve_presets("a")[0] == [("竖屏A", None)]
+    # 即使存在 presets_a_landscape，profile=a 也只返回 presets_a，不自动切换
+    presets, src = pl.resolve_presets("a")
+    assert presets == [("竖屏A", None)]
+    assert "横屏覆盖" not in src
+    # 要用横屏组必须显式指定 profile
+    assert pl.resolve_presets("a_landscape")[0] == [("横屏A", None)]
+    assert pl.resolve_presets("b")[0] == [("竖屏B", None)]
 
 
-def test_preset_anchor_layout_is_optional_and_recorded(cfg_file):
+def test_preset_anchor_fields_are_ignored(cfg_file):
     cfg_file({"presets_a": [
         {"name": "旧预设"},
         {"name": "Logo", "anchor": "top-right",
          "reference_width": 1080, "reference_height": 1920},
     ]})
-    assert pl.resolve_presets("a")[0] == [
-        ("旧预设", None),
-        ("Logo", None, {"anchor": "top-right",
-                       "reference_width": 1080, "reference_height": 1920}),
-    ]
+    # anchor / reference_width / reference_height 已废弃，解析时忽略，只取 name/alpha
+    assert pl.resolve_presets("a")[0] == [("旧预设", None), ("Logo", None)]
 
 
 def test_default_profile_wins_without_explicit_profile(cfg_file):
