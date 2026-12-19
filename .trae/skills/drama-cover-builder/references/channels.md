@@ -8,7 +8,7 @@
 | --- | --- | --- | --- | --- | --- |
 | `doubao-jimeng` | ✅ 当前默认 | 豆包对话 + 即梦插件，人工/半自动 | 用户手动上传 `01_input/reference.*` | 出图后需校验并重缩到精确像素 | 无 API 凭证；人工挑选质量 |
 | `volcano-ark` | 🔲 预留接口 | 火山方舟图像 API，程序化 | API 参考图参数（i2i） | API 指定尺寸 + 本地 LANCZOS 校准 | 批量、无人值守 |
-| `trae-host` | ✅ 可用 | Trae 本地执行：宿主图像能力或 Stage 2b Pillow 兜底 | 直接读文件 | 代码强制精确像素 | 豆包不可用时的本地兜底 |
+| `trae-host` | ✅ 可用 | Trae 本地执行：宿主图像能力 + 本地收口（归一化/角标） | 直接读文件 | 代码强制精确像素 | 豆包不可用时的本地兜底 |
 
 ## 2. 统一输入
 
@@ -43,8 +43,15 @@ def generate(prompt_pack: dict, reference_image: str, out_dir: str) -> list[str]
 ```
 
 - `volcano-ark` 接入时新建 `lib/cover_channel_volcano.py` 实现该签名，不动上层；
-- `doubao-jimeng` 无代码（人工交接），`trae-host` 由 Stage 2b Pillow 路径承担，不需要该接口。
+- `doubao-jimeng` 无代码（人工交接），`trae-host` 承担本地收口（归一化/角标），不需要该接口。
 
 ## 5. 渠道选择规则
 
 `job.json.prompts.channel` 记录实际使用渠道；缺省 `doubao-jimeng`。同一任务允许分渠道混出（如横版 API、竖版人工），但每张图的 `channel` 必须如实记录，便于复盘按渠道统计失败模式（写入 `failure-cases.md`）。
+
+## 6. 当前默认执行口径（2026-12-11 更新）
+
+- **生图**：统一豆包自有 Seedream 图像工具——`image_edit` 为主、`image_gen` 用于无参考图时；模型在 Seedream 5.0 Pro 与 5.5 之间择优，哪个好用哪个。
+- **精修 / 超清**：生成的图统一过一次即梦 **pro 基础智能超清 2K**；不使用命名超清模型 `image_upscale_paz`（非会员被 VIP 拦截 5006，不重试）。精修轮必须保留底图强化后的姿态、表情、双方距离与道具位置，只补材质与光影层次。
+- **标题金字**：走豆包自有 Seedream `image_edit` 双参考直出（本剧裸图 + 归档繁体榜书样张），不在即梦 CLI 跑标题烧字 i2i；本地 PIL 只做尺寸归一化与频道角标叠加。规则见 `cover-text-spec.md` §4.1。
+- 除上述渠道/档位外，其余流程（提示词、风格卡、门禁、裁切归一化、质检登记）保持不变。

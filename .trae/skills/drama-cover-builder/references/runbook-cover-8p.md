@@ -9,7 +9,7 @@
 
 - 一部剧从「剧集目录 + 简介 + 参考封面」到「各组成品 + 画布写入 + 交付」的全过程。
 - 每部剧**每组固定 4 张**（3 横 + 1 竖），组数由门禁分组选择表达式决定（`title-spec.md` §9.6）：单组 4 张、双组 8 张，更多组按每组 4 张递增。
-- 出图通道默认 `doubao-jimeng`（豆包 + 即梦），精修默认走即梦 `normal` 超清，无积分才跳过。
+- **出图与精修口径（2026-12-11 起）**：底图/生图统一走豆包自有 Seedream 图像工具（`image_edit` 为主、`image_gen` 无参考时），模型在 Seedream 5.0 Pro 与 5.5 之间择优；生成的图统一过一次即梦 **pro 基础智能超清 2K**（不带命名超清模型 `image_upscale_paz`，该模型非会员被 VIP 拦截 5006，不重试）。封面标题金字 i2i 走豆包自有 Seedream（`image_edit`）双参考直出，**不在即梦 CLI 跑标题烧字**，本地不叠字形（`cover-text-spec.md` §4）。
 
 ---
 
@@ -18,8 +18,10 @@
 | 环节 | 用什么 | 边界 |
 | --- | --- | --- |
 | 流程与规范 | 本 skill（Stage 0 / 1 / 1.5 / 2） | 只管内容与契约，不管画质 |
-| 出图 | `image_edit`（主）、`image_gen`（无参考图时） | 管构图、光影、爆点元素；固定出方图 |
-| 画质精修 | 即梦 CLI `node upscale image --mode normal` | 只提清晰度、保构图；`pro` 会重绘 |
+| 出图 | 豆包自有 Seedream：`image_edit`（主）、`image_gen`（无参考图时）；模型 5.0 Pro / 5.5 择优 | 管构图、光影、爆点元素；固定出方图 |
+| 画质精修 | 即梦 CLI pro 基础智能超清 2K（不带命名 paz 模型） | 提清晰度；超清后核对构图未被重绘；即梦不承担标题烧字 i2i |
+| 标题金字 | 豆包 Seedream `image_edit` 双参考直出（裸图 + 归档榜书样张） | 只出字，不改人物；逐字比对后本地归一化 |
+| 收口 | `scripts/badge_overlay.py`（LANCZOS 归一化 + 左上角标） | 横 2848×1600 / 竖 1080×1920；角标文案与字体可 CLI 覆盖 |
 | 尺寸与裁切 | 本地 PIL（`Image.LANCZOS`） | 唯一能把图变成精确像素的手段 |
 | 画布写入 | `design-workspace +create` / `+get` | 产物必须用生成工具返回的原始短链 |
 | 交付 | `FileBatchUpload` → `RichMediaCard` | 图片一律走 RichMediaCard，不走 present_files |
@@ -35,11 +37,11 @@
 | 3 | Stage 1 标题 | 主钩子只从本赛道 8 个 `opening` 选；T 层副钩子只走四种因果组合；按版本控制有效爆点，剔除伪爆点并做前 15 字语义去重；24 条至少覆盖 8 种主钩子、同 ID ≤3 次；素材不足减条不编造 | `02_titles/titles.json`、`titles.md`、`prompt.txt` |
 | 4 | 七维评分 | 每条算 7 项 0—5，合计 0—35，出均值；标推荐（每版本最高、全表 4 个；投放层同规则） | 写进 `titles.json` 的 `scores`（7 元素数组）/ `total` |
 | 5 | 门禁 | **分组选择表达式**（`title-spec.md` §9.6）：`t1 t2 n1，t5 t9 n12` = 2 组；写 `selected_groups`（首组同步 `selected`）、`gate=done`、回填 `cover_map`、竖版绑最高分 | `job.json` rev+1 |
-| 6 | Stage 1.5 风格与提示词 | 每组 4 条先各写视觉拆解与 12 轴 `style_card`，并排过差异矩阵，再写六段；落 `style_signature/differentiation_note`，任意两张 ≥4 轴不同，至少 2 个高影响轴；同标题竖版／A/B 换真实镜头路线 | `03_prompts/prompts.json`、`prompts.md` |
+| 6 | Stage 1.5 风格与提示词 | 每组 4 条先各写视觉拆解与 12 轴 `style_card`，并排过差异矩阵，再写六段；`cover_short` 在选定钩子上化用剧名关键词（`job.json.series`）并结合本槽画面润色，不照搬剧名整句；落 `style_signature/differentiation_note`，任意两张 ≥4 轴不同，至少 2 个高影响轴；同标题竖版／A/B 换真实镜头路线 | `03_prompts/prompts.json`、`prompts.md` |
 | 7 | A 组出图 | `image_edit` 每批 **2 个请求**；出方图 | 源图落 `_dl/src/a1..a4.png` |
 | 8 | 其余组出图 | 从第二组起使用本组标题；同标题 A/B 改变视觉路线或叙事视角，并至少改 4 轴，禁止同构图只加光效／数量 | `_dl/src/<组>1..4.png` |
-| 9 | 即梦精修 | `canvas create` → 逐组 `resource upload` 与 `node create image` → 批量 `node upscale image --mode normal --credit-ceiling 0 --wait` → 逐张 `resource download` | `_dl/up/<组>1..4.png`、`_dl/im_res.json`、`_dl/im_up.json` |
-| 10 | 裁切与精确尺寸 | 横版裁 `(0,744,3072,2472)`、竖版裁 `(672,0,2400,3072)`；LANCZOS → 2848×1600 / 1080×1920 | `04_covers/` 每组 4 张（B 组在 `b_group/`） |
+| 9 | 即梦 pro 基础 2K 超清 | `canvas create` → 逐组 `resource upload` 与 `node create image` → 批量 pro 基础智能超清 2K（不带命名 paz 模型）→ 逐张 `resource download` | `_dl/up/<组>1..4.png`、`_dl/im_res.json`、`_dl/im_up.json` |
+| 10 | 裁切与精确尺寸 | pro 2K 比例图直接 LANCZOS 归一化到 2848×1600 / 1080×1920；仅需去边时按比例重算裁切框（旧方图坐标见 §4 兜底）；归一化后由 `badge_overlay.py` 叠左上角标（`--orientation horizontal/vertical`） | `04_covers/` 每组 4 张（B 组在 `b_group/`） |
 | 11 | 质检与登记 | 分组接触表打乱做风格盲检 + 右下角 700×260 放大 2 倍水印图；只换姿势／滤镜／物件数量要重出；生成 `covers_manifest.json`；job 推 `covers_ready`。各组竖版图即该版本草稿封面（A=`cover_04_vertical`，B=`b_group/cover_04_vertical_B`） | `_dl/final_report.json`、`covers_manifest.json`、`job.json` |
 | 12 | 画布 + 交付 | `FileBatchUpload` 取全部成品短链 → `+create` 每组 4 item → `+get` 回读 → RichMediaCard 分组交付 | 画布 item、按组卡片 |
 
@@ -84,13 +86,14 @@
 - [ ] 同组缩略图已打乱盲检：不是同一张换角度／滤镜／背景／姿势／物件数量，且每张仍兑现本槽标题
 - [ ] 眼瞳颜色正常（发光金瞳、异色瞳需重出）
 
-### 3.5 即梦精修
-- [ ] `authorizedCredits=0`、`generationState=succeeded`、3072×3072
+### 3.5 即梦 pro 基础 2K 超清
+- [ ] `generationState=succeeded`、pro 基础 2K 产物；报价与扣费以 `quote` 为准
 - [ ] 每组 4/4 全部成功；任一失败先补跑该张，不静默少一张
-- [ ] 超清后构图与源图一致（被重绘说明用了 `pro`）
+- [ ] 超清后构图与源图一致（人物/站位/道具未被重绘）；未使用被 VIP 拦截的命名 paz 模型
 
 ### 3.6 裁切 / 交付
 - [ ] 成品尺寸精确 2848×1600 / 1080×1920，无近似
+- [ ] 左上角标已叠：位置横 (60,50) / 竖 (48,44)，中文「琥珀短劇社」+ 英文「AmberTale Drama」，四张一致且不压主标题
 - [ ] 全部成品右下角放大复核无「即梦AI」水印
 - [ ] `covers_manifest.json` 每条有 `group`；B 组有 `variant_of`
 - [ ] 画布每组 4 个 item `+get` 回读全部命中
@@ -104,9 +107,9 @@
 | --- | --- |
 | 横版成品 | 2848 × 1600 |
 | 竖版成品 | 1080 × 1920 |
-| 即梦超清产物 | 3072 × 3072 |
-| 横版裁切框 | `(0, 744, 3072, 2472)` → 高 1728 → 缩 2848×1600 |
-| 竖版裁切框 | `(672, 0, 2400, 3072)` → 宽 1728 → 缩 1080×1920 |
+| 即梦 pro 基础 2K 超清产物 | 横版实测 3824×2160（16:9）；竖版按源图比例（旧 normal 方图 3072×3072 链路已停用） |
+| 横版裁切框（旧方图兜底） | `(0, 744, 3072, 2472)` → 高 1728 → 缩 2848×1600 |
+| 竖版裁切框（旧方图兜底） | `(672, 0, 2400, 3072)` → 宽 1728 → 缩 1080×1920 |
 | 即梦水印实测区 | y≈2820—2960、x≈2400—2900（右下），裁切框必须完全避开 |
 | A 组命名 | `cover_01_hit.png` / `cover_02_contrast.png` / `cover_03_guard.png` / `cover_04_vertical.png` |
 | B 组命名 | `04_covers/b_group/` 下同名 + `_B` |
