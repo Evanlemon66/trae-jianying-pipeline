@@ -20,7 +20,8 @@ from jy_cover import set_draft_cover, set_cover_composition
 from export_config import (get_deps_root, get_font_path, get_presets_root,
                            get_projects_root, preset_profile_name)
 from subtitle_layout import (SUBTITLE_Y_CN, SUBTITLE_Y_EN, subtitle_y_en,
-                             subtitle_y_cn, subtitle_font_size)
+                             subtitle_y_cn, subtitle_font_size, subtitle_scale_en,
+                             apply_english_font)
 import job_manifest as jm
 import step_cache as sc  # noqa: E402  产物级内容缓存（断点续跑）
 from no_window import NO_WINDOW, install_default_hidden, hidden_child_env
@@ -979,6 +980,12 @@ def _anchor_layout(draft, preset, layout):
             raise ValueError("anchor 适配需要目标草稿 canvas_config，以及预设制作时的 "
                              "reference_width/reference_height（或预设自带 canvas_config）")
         return None  # 自动模式下画布尺寸未知，跳过适配（保持坐标原样）
+    # 自动模式 + 源画布与目标画布一致：预设坐标本来就是按该画布做的，无需"适配"。
+    # 旧行为会无条件把中心点换成四角常量，而该常量是按校准稿里 325px 宽的 logo 反推的
+    # （琥珀短劇社 scale 0.7033），套到 472px 宽的 logo_b 上直接把元素推出画布右侧 58px
+    # （实测 draft_cover.jpg 右侧被裁）。显式 anchor 仍会适配，能力不受影响。
+    if anchor is None and source == target:
+        return None
     if source != target:
         mode = f"显式 {anchor}" if anchor else "逐元素自动探测"
         print(f"  📐 四角标准适配[{mode}]: 参考画布 {int(source[0])}x{int(source[1])} → "
@@ -1775,6 +1782,8 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
     orientation = canvas_orientation(draft)
     transform_y = subtitle_y_cn(orientation) if is_cn else subtitle_y_en(orientation)
     sub_size = subtitle_font_size(orientation)
+    # 横屏英文再缩 0.9（剪映字号下限 5，用户定稿的观感等效 4.5）；中文轨和竖屏保持 1.0
+    sub_scale = 1.0 if is_cn else subtitle_scale_en(orientation)
 
     MIN_DUR_US = 1_500_000
 
@@ -1903,7 +1912,7 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
                 "alpha": 1.0,
                 "flip": {"horizontal": False, "vertical": False},
                 "rotation": 0.0,
-                "scale": {"x": 1.0, "y": 1.0},
+                "scale": {"x": sub_scale, "y": sub_scale},
                 "transform": {"x": 0.0, "y": transform_y},
             },
             "common_keyframes": [],
@@ -1948,6 +1957,10 @@ def add_text_segments(draft, sub_segments, offset_us=0, font="HarmonyOS Sans SC"
             "multi_language_current": "none",
             "type": "sticker_animation",
         })
+        if not is_cn:
+            # 英文字幕字体统一成剪映字体库的 Montserrat-Black（用户定稿）；
+            # 字体没下载时 apply_english_font 返回 False，保持系统字体不阻断。
+            apply_english_font(text_mat)
         text_mats.append(text_mat)
         segs.append(seg)
 

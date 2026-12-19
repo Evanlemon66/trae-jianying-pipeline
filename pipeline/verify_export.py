@@ -214,9 +214,12 @@ def main():
         if not got:
             print(f"  [{label}] 候选全部匹配失败")
 
-    # ---- 头裁感知：开头裁剪只偏移首集，首锚点 δ_v 会系统性偏离中/末 ----
-    # 显式 --cut-s>0，或首锚点偏离中末中位数 > 0.5s（疑似头裁）时，
-    # 从漂移极差判定中剔除首锚点，避免把合法头裁误判为累计漂移。
+    # ---- 头裁感知（2026-12-18 收紧：不再剔除任何测点）----
+    # 旧做法：--cut-s>0，或首锚点 δ_v 偏离中/末中位数 > 0.5s（疑似头裁）时，把首锚点
+    # 从漂移极差判定里剔除。问题是所有调用方都不传 --cut-s，这条启发式实际退化成
+    # 「首锚点一异常就扔掉」—— 恰好让「只有第 1 集错位」被剔除后判通过。
+    # 现在：所有锚点一律计入极差与 |δ_v| ≤ 0.5s 绝对闸门，首锚点偏离只打 warn；
+    # --cut-s 仍按传入值解析（保持命令行兼容），但只用于日志说明，不放宽任何闸门。
     cut_s = None
     for _a in sys.argv[4:]:
         if _a.startswith('--cut-s='):
@@ -226,16 +229,14 @@ def main():
                 pass
     first_dvs = [dv for lab, _ep, dv in drift_results if lab == '首']
     rest_dvs = [dv for lab, _ep, dv in drift_results if lab != '首']
-    drop_first = False
-    if cut_s and cut_s > 0 and first_dvs:
-        drop_first = True
-        print(f"  ℹ️ cut_s={cut_s:g} → 漂移判定排除首锚点（头裁只影响首集）")
-    elif first_dvs and rest_dvs:
+    if first_dvs and rest_dvs:
         med = float(np.median(rest_dvs))
         if abs(first_dvs[0] - med) > 0.5:
-            drop_first = True
-            print(f"  ℹ️ 首锚点 δ_v={first_dvs[0]:+.3f}s 偏离中末中位数 {med:+.3f}s"
-                  f" > 0.5s（疑似头裁），漂移判定剔除首锚点")
+            print(f"  ⚠️ 首锚点 δ_v={first_dvs[0]:+.3f}s 偏离中末中位数 {med:+.3f}s > 0.5s"
+                  f"（疑似头裁）—— 仍计入极差与 |δ_v| 闸门，不剔除"
+                  f"（剔除会漏掉「只有第 1 集错位」）")
+    if cut_s is not None:
+        print(f"  ℹ️ 调用方传入 cut_s={cut_s:g}：仅作日志说明，测点不剔除、闸门不放宽")
 
     # 漂移判定（方案A，2026-12-17）：各测点 δ_v 极差 < 0.2s + 2 帧 即恒定。
     # 为什么留 2 帧：δ_v 由帧级匹配得出，每个测点的量化误差最多 ±1 帧（1/FPS=33ms），
@@ -243,22 +244,15 @@ def main():
     # 实测五行 105 集极差 0.233s（超 0.2s 仅一帧）、单点 |δ_v| 最大 0.3s、
     # 字幕帧位差 0.000s，若只留 1 帧余量会在 0.2333 边界上擦边，不稳。
     # 绝对值闸门（≤0.5s）+ 字幕帧位闸门仍保留：任一不满足照旧判失败，不掩盖真漂移。
-    valid = [dv for lab, _ep, dv in drift_results
-             if not (drop_first and lab == '首')]
+    valid = [dv for lab, _ep, dv in drift_results]
     frame_s = 1.0 / float(FPS or 30)
     spread = (max(valid) - min(valid)) if len(valid) >= 2 else 0.0
     abs_ok = (max(abs(v) for v in valid) <= 0.5) if valid else False
     spread_gate = 0.2 + 2 * frame_s
     drift_ok = spread < spread_gate
     if len(valid) < 2:
-        print(f"  ⚠️ 有效测点不足（{len(valid)} 个"
-              f"{'，已剔除首锚点' if drop_first else ''}），漂移判定存疑")
+        print(f"  ⚠️ 有效测点不足（{len(valid)} 个），漂移判定存疑")
     print(f"  ℹ️ 极差={spread:.3f}s（门槛 {spread_gate:.3f}s = 0.2s+2帧量化余量）"
-          f" 各点最大 |δ_v|={max((abs(v) for v in valid), default=0):.3f}s（上限 0.5s）")
-    if len(valid) < 2:
-        print(f"  ⚠️ 有效测点不足（{len(valid)} 个"
-              f"{'，已剔除首锚点' if drop_first else ''}），漂移判定存疑")
-    print(f"  ℹ️ 极差={spread:.3f}s（门槛 {0.2 + frame_s:.3f}s = 0.2s+1帧）"
           f" 各点最大 |δ_v|={max((abs(v) for v in valid), default=0):.3f}s（上限 0.5s）")
 
     # ---- 字幕帧位抽检（ep末集内 50%）----

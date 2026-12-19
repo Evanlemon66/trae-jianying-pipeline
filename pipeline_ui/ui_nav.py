@@ -206,20 +206,48 @@ def _launch_until_card(name, cold_wait=90, max_launch=2, ready_timeout=120.0):
 
 
 def _real_click_ctrl(ctrl):
-    """用真实鼠标事件点击控件中心。
+    """用真实鼠标事件点击控件中心。返回 True/False（拿不到几何返回 False，不抛异常）。
 
     剪映首页是 Qt Quick（卡片类名 QQuickText），UIA 的 Click(simulateMove=False)
     只投递消息、不产生真实鼠标输入，实测点击后仍停留首页 → open_draft 60s 超时。
     SetCursorPos + mouse_event 的真实单击实测 2s 内即进入编辑页。
+
+    2026-12-18：卡片可能因滚动/窗口未就绪拿不到 BoundingRectangle，旧实现直接
+    `r = ctrl.BoundingRectangle` 会抛 AttributeError 打断整条 open_draft。现在先
+    尝试 ScrollIntoView 后重读几何，仍不可用就返回 False，交给上层"重定位再点"
+    的重试逻辑（不吞异常，也不假装点过）。
     """
     import ctypes
-    r = ctrl.BoundingRectangle
+    r = None
+    for attempt in range(2):
+        try:
+            r = ctrl.BoundingRectangle
+        except Exception:
+            r = None
+        try:
+            w = int(r.right) - int(r.left) if r is not None else 0
+            h = int(r.bottom) - int(r.top) if r is not None else 0
+        except Exception:
+            w = h = 0
+        if w > 0 and h > 0:
+            break
+        if attempt == 0:
+            try:
+                ctrl.ScrollIntoView()
+            except Exception:
+                pass
+            time.sleep(0.3)
+    if r is None or w <= 0 or h <= 0:
+        dprint('  ⚠️ 草稿卡片没有可点击几何（BoundingRectangle 不可用）'
+               '→ 本次点击跳过，交给上层重试')
+        return False
     cx, cy = int((r.left + r.right) / 2), int((r.top + r.bottom) / 2)
     u32 = ctypes.windll.user32
     u32.SetCursorPos(cx, cy)
     time.sleep(0.3)
     u32.mouse_event(0x0002, 0, 0, 0, 0)   # LEFTDOWN
     u32.mouse_event(0x0004, 0, 0, 0, 0)   # LEFTUP
+    return True
 
 
 def _window_rect_now():
@@ -272,15 +300,16 @@ def _set_topmost(hwnd, on):
 
 
 def _click_card(target):
-    """置顶→点击→恢复，避免副屏桌面围栏/云电脑窗口抢走点击。"""
+    """置顶→点击→恢复，避免副屏桌面围栏/云电脑窗口抢走点击。返回是否真的点出去。"""
     hwnd = _window_hwnd_now()
     _set_topmost(hwnd, True)
     try:
         time.sleep(0.15)
-        _real_click_ctrl(target)
+        sent = _real_click_ctrl(target)
     finally:
         time.sleep(0.2)
         _set_topmost(hwnd, False)
+    return sent
 
 
 def _click_card_and_confirm(name, ctrl, confirm_s=6.0, attempts=3):
@@ -292,7 +321,9 @@ def _click_card_and_confirm(name, ctrl, confirm_s=6.0, attempts=3):
                 ctrl = fresh
             time.sleep(0.5)
         target = _wait_card_clickable(ctrl, name)
-        _click_card(target)
+        if not _click_card(target):
+            # 卡片暂无几何/点击没送出去：不要当成"点过但没进去"，直接下一轮重定位
+            continue
         t_end = time.time() + confirm_s
         while time.time() < t_end:
             time.sleep(0.8)

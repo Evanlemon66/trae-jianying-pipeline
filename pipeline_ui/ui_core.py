@@ -2010,6 +2010,7 @@ def _judge_selection_by_color(band, header_skip=0, seg_width=None):
 
     band: np.ndarray (h, w, 3+) —— 主轨行条带
     header_skip: 左侧要跳过的像素列数（调用方已用 x0=tr0+0.075*ww 排除轨道头时为 0）
+    seg_width: 仅作日志/诊断上下文保留，**不再参与 min_run 判定**（见下方 2026-12-18 回退说明）。
     返回 (ok, detail, meta)，meta 供日志与调参用；不依赖任何 UI 句柄，可离线单测。
     """
     import numpy as np
@@ -2024,11 +2025,16 @@ def _judge_selection_by_color(band, header_skip=0, seg_width=None):
     neutral = chroma <= _SEL_NEUTRAL_CHROMA
     colored = ~neutral
 
-    # 2026-12-18 段密度联动：剪映选中态是「白描边 + 缩略图仍可见」，每段只有 ~14px 时
-    # 边框与缩略图混叠，会出现 40~80px 的窄彩色条（五灵根废体 121 段实测 70px，
-    # 中性占比 61% 被判"1 段未选中"，而几何证据是 122 条白描边 = 121 段、右端对齐）。
-    # 故最小彩色 run 宽度随段宽放大：min_run = max(40, 3×段宽)。
-    _min_px = max(int(_SEL_MIN_RUN_PX), int(round(3.0 * float(seg_width or 0))))
+    # 2026-12-18 回退「段宽联动 min_run」（原式 max(30, 3×段宽)）：
+    # 实测证明这条联动既无效又有害 ——
+    #   ① 无效：段宽 14.5px 时门槛只有 44px，现场 70px 的窄彩色条（白描边与缩略图
+    #      混叠）照样超门槛，误判一条都没救回来；
+    #   ② 有害：段宽 85px 时门槛被抬到 255px，而「漏选一段 85px」产生的彩色条只有
+    #      85px，颜色判据直接判"已全选"，几何兜底（narrow_only）也就不会触发，
+    #      真正的漏选被静默放过 —— 这是安全判据被放宽，必须收回。
+    # 结论：min_run 固定为 _SEL_MIN_RUN_PX（30px），段宽只进日志不进判定；
+    # 段边界窄条噪声继续由 select_main_track 的 narrow_only + 几何兜底救援。
+    _min_px = int(_SEL_MIN_RUN_PX)
 
     def _runs(mask, min_px=_min_px):
         out, i, n = [], 0, len(mask)
@@ -2061,6 +2067,7 @@ def _judge_selection_by_color(band, header_skip=0, seg_width=None):
             'colored_runs': runs[:5],
             'dim_neutral_runs': dim_runs[:5],
             'min_run_px': int(_min_px),
+            'seg_width_px': (round(float(seg_width), 1) if seg_width else None),
             'worst_run_px': int(max([w for _s, _e, w in runs], default=0)),
             'width': int(len(col))}
     if runs:
@@ -2080,8 +2087,9 @@ def _judge_selection_by_color(band, header_skip=0, seg_width=None):
 def _main_track_selection_state(win, ymid, half_h=18, seg_width=None):
     """截主轨行条带 → 颜色判定。返回 (ok, detail, meta)。
 
-    seg_width：主轨平均段宽（内容宽/段数），用于把"最小彩色 run 宽度"与段密度
-    联动（见 _judge_selection_by_color）；None 时退回固定 40px（旧行为）。
+    seg_width：主轨平均段宽（内容宽/段数），只作诊断上下文（写进 meta）——
+    2026-12-18 起不再参与 min_run 判定，min_run 固定为 _SEL_MIN_RUN_PX（30px），
+    否则段宽大时「漏选单段」永远达不到门槛（见 _judge_selection_by_color 注释）。
     """
     import numpy as np
     tr = _find_timeline_rect(win)
@@ -2199,7 +2207,7 @@ def select_main_track(settle=0.5, win=None, main_row=None, expect_segments=None)
         seg_ok, seg_why = _grade_borders(segs, line_xs, exp, bounds, draft_n, win)
 
     # ===== 放行判据：时间码 + 主轨整条是否为「选中色」（+ 窄条噪声时几何兜底）=====
-    # 段宽 = 内容宽 / 期望段数；喂给颜色判据把"最小彩色 run"与段密度联动
+    # 段宽 = 内容宽 / 期望段数；只进日志/诊断，不参与颜色判据（min_run 固定 30px）
     seg_w = None
     try:
         if exp > 0 and bounds and bounds[0] is not None and bounds[1] is not None:

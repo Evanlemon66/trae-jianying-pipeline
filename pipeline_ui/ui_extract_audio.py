@@ -3,13 +3,14 @@
 分离音频（Ctrl+Shift+S）+ 字幕轨收尾
 ======================================
 用户确认的流程（7 步）：
-  1. 隐藏并锁定识别字幕产生的两条字幕轨（顶部成簇 text 轨）
+  1. 隐藏并锁定识别字幕产生的字幕轨（顶部成簇 text 轨；正常 2 条，剪映拆出碎轨时 4 条）
   2. Home + Ctrl+A 选中主轨道（ui_core.select_main_track，高频操作统一封装）
   3. Ctrl+Shift+S 分离音频
   4. 对账 draft_content.json 判分离是否真的成功（先持续采样到稳定态，再三项硬校验，
      见 _wait_separation_applied / _check_separation）
   5. 解除所有轨道的锁定和隐藏（restore_all_tracks）
-  6. 先把时间线滚回顶层，再只隐藏中文字幕轨（顶层两条 text 轨中从上到下第二条，用户确认）
+  6. 先把时间线滚回顶层，再隐藏中文字幕轨（簇的下半：2 行取从上到下第 2 条；
+     剪映拆出碎轨时 4 行，取第 3、4 条。中文轨数组在前、显示在下，用户确认）
   7. 把最终所有轨道元素和坐标写入 ui_calibration.json（final_layout）供后续步骤使用
 
 快捷键结论（2026-11 核对 + 用户实测）：
@@ -146,23 +147,28 @@ def _scroll_to_top(win, max_steps=8, source=''):
 
 
 def _top_text_cluster_checked(win):
-    """回顶后复扫校验：最上面那簇 text 必须是 2 行（中文+英文字幕轨）。
+    """回顶后复扫校验：最上面那簇 text 必须是 2 行，或碎轨场景下的 4 行。
 
     "顶层"指 text 轨里的最上一簇，不是"整条时间线最顶行"——实测预设组里可能有
     video 行排在 text 簇上方（例如 ymid 971 的 video 在 1042/1084 的 text 之上），
     按"最顶行必须是 text"判会无条件误报。
+
+    为什么允许 4 行：剪映把字幕塌陷批次拆成「每条一段」的碎轨时，会多出中/英各
+    一条只含孤立正常段的轨（实测 一剑霸天 ep133：7486.833s 的 0.8s "what"）。
+    这种轨不能删（内容正常），只能让它跟着主轨一起被隐藏。
+
+    行号口径（用户确认）：簇按 ymid 升序即从上到下；剪映的渲染顺序与 tracks 数组
+    相反，中文轨（attribute=2）数组在前、显示在下——所以**簇的下半就是中文轨**：
+    2 行→第 2 条；4 行→第 3、4 条。隐藏时按这个口径整段隐藏。
     返回 (cluster, eye_x, win, why)；why 为空串表示校验通过。
     """
     rows, _, _, _, _, eye_x, win = _safe_scan(win)
     cluster = _cluster_text_rows(rows)
     if not cluster:
         return cluster, eye_x, win, '扫描未采到任何 text 行'
-    if len(cluster) < 2:
-        return cluster, eye_x, win, (f'最上层 text 簇只有 {len(cluster)} 行（预期 2 行，'
-                                     f'ymid={[r["ymid"] for r in cluster]}）')
-    if len(cluster) > 2:
+    if len(cluster) not in (2, 4):
         return cluster, eye_x, win, (f'最上层 text 簇有 {len(cluster)} 行（预期 2 行，'
-                                     f'ymid={[r["ymid"] for r in cluster]}）')
+                                     f'碎轨场景 4 行，ymid={[r["ymid"] for r in cluster]}）')
     return cluster, eye_x, win, ''
 
 
@@ -182,7 +188,8 @@ def _verify_zh_hidden(win, ymid):
 def _pre_separation_recheck(win, subs):
     """分离前复检：两条新字幕轨确实锁定+隐藏，且 Ctrl+A 之后只选中主轨。
 
-    口径（用户确认）：复检对象是刚生成的两条字幕轨与选中范围，不是预设轨。
+    口径（用户确认）：复检对象是刚生成的字幕轨（正常 2 条；剪映拆碎轨场景 4 条）
+    与选中范围，不是预设轨。
     判据全部走现有 UI 识别，不猜：
       1) [1/6] 拿到的字幕轨（ymid）逐条复核 hidden=True 且锁图标为锁定态；
       2) 除主轨外不得存在「可见且未锁定」的行（否则 Ctrl+A 会把它一起选上）；
@@ -199,8 +206,8 @@ def _pre_separation_recheck(win, subs):
     if img is None:
         return '分离前复检失败：复扫取不到截图，无法确认隐藏/锁定与选中范围'
     bad = []
-    if len(subs) != 2:
-        bad.append(f'[1/6] 只拿到 {len(subs)} 条字幕轨（应为识别出的 2 条），'
+    if len(subs) not in (2, 4):
+        bad.append(f'[1/6] 只拿到 {len(subs)} 条字幕轨（应为 2 条，碎轨场景 4 条），'
                    f'ymid={[r["ymid"] for r in subs]}')
     for r in subs:
         ymid = int(r['ymid'])
@@ -667,8 +674,8 @@ def run_extract_audio(workdir: str = ".", timeout_sec: float = TERMINAL_TIMEOUT_
             pass
         return {'ok': False, 'duration_s': round(time.time() - t0, 1), 'error': msg}
 
-    # --- Step 1: 隐藏并锁定两条字幕轨 ---
-    dprint("\n[1/6] 隐藏并锁定两条字幕轨")
+    # --- Step 1: 隐藏并锁定字幕轨（正常 2 条，碎轨场景 4 条）---
+    dprint("\n[1/6] 隐藏并锁定字幕轨（2 条 / 碎轨 4 条）")
     # 用户口径：隐藏中文字幕轨前默认先把滑轮滑到最上面。必须放在扫描之前——
     # _top_text_cluster 取的是"当前可视区最上面的 text 簇"，视口不在顶时会取错行。
     # 到顶失败就中止，不拿看不见的行去点。
@@ -676,8 +683,10 @@ def run_extract_audio(workdir: str = ".", timeout_sec: float = TERMINAL_TIMEOUT_
     if not top_ok:
         return _fail(f'隐藏字幕轨失败：top_not_reached —— {top_why}；一次都不点')
     subs, eye_x, win = _top_text_cluster(win)
-    if len(subs) < 2:
-        return _fail(f'顶部字幕轨簇只有 {len(subs)} 条（预期 2 条）：视口不完整，'
+    # 2 条 = 正常中英字幕轨；4 条 = 剪映把塌陷批拆出的碎轨（中英各多一条只含
+    # 孤立正常段的轨），后续按"下半是中文"的口径把中文轨整段隐藏。
+    if len(subs) not in (2, 4):
+        return _fail(f'顶部字幕轨簇只有 {len(subs)} 条（预期 2 条，碎轨场景 4 条）：视口不完整，'
                      '拒绝继续锁定/隐藏（先确认到顶与行检测是否正常）')
     for r in subs:  # 先全部锁定（锁定不引起行位移）
         lock_track(win, r['ymid'], want_locked=True)
@@ -826,8 +835,8 @@ def run_extract_audio(workdir: str = ".", timeout_sec: float = TERMINAL_TIMEOUT_
         return {'ok': False, 'duration_s': round(time.time() - t0, 1),
                 'error': err, 'restore': restore_result}
 
-    # --- Step 6: 先回顶层，再只隐藏中文字幕轨（顶层两条 text 轨中从上到下第二条）---
-    dprint("\n[6/6] 回顶层 → 隐藏中文字幕轨（从上到下第二条）")
+    # --- Step 6: 先回顶层，再隐藏中文字幕轨（簇的下半＝中文轨）---
+    dprint("\n[6/6] 回顶层 → 隐藏中文字幕轨（簇下半：2 行取第 2 条，4 行取第 3、4 条）")
     # 为什么必须先回顶：分离音频后时间线可能停在下方轨道，复用分离前的旧 ymid 会点到
     # 别的行（上一轮点到了 sticker 轨）。这里先滚到顶，再以**当前扫描**的坐标点，一次都不猜。
     top_ok, top_why = _scroll_to_top(win, source='[6/6]')
@@ -837,15 +846,19 @@ def run_extract_audio(workdir: str = ".", timeout_sec: float = TERMINAL_TIMEOUT_
     if cluster_why:
         return _fail(f'隐藏字幕轨失败：top_cluster_mismatch —— {cluster_why}；'
                      f'一次都不点')
-    zh = subs2[1]
-    type_overrides = {zh['ymid']: 'text'}   # 隐藏后采不到像素，落盘时补正类型
+    # 中文轨在簇的下半：剪映渲染顺序与 tracks 数组相反，中文轨（attribute=2）数组在前
+    # → 显示在下。4 行时下半两行都是中文轨（主轨 + 碎轨里那条孤立正常段），都要藏。
+    zh_rows = subs2[len(subs2) // 2:]
+    type_overrides = {r['ymid']: 'text' for r in zh_rows}   # 隐藏后采不到像素，落盘时补正类型
     dprint(f"  中文字幕轨候选: 顶层 text 簇 ymid={[r['ymid'] for r in subs2]} "
-           f"→ 取第 2 行 ymid={zh['ymid']}")
-    _set_row_hidden(win, eye_x, zh['ymid'], True, f"中文字幕轨 ymid={zh['ymid']}")
-    hid_ok, hid_why, win = _verify_zh_hidden(win, zh['ymid'])
-    if not hid_ok:
-        return _fail(f'隐藏字幕轨失败：终态质检未通过 —— {hid_why}')
-    dprint(f"  ✅ 中文字幕轨已隐藏（命中 ymid={zh['ymid']}，{hid_why}）")
+           f"→ 取下半 {[r['ymid'] for r in zh_rows]}")
+    for r in sorted(zh_rows, key=lambda x: -x['ymid']):      # 从下往上隐藏（防行位移错位）
+        _set_row_hidden(win, eye_x, r['ymid'], True, f"中文字幕轨 ymid={r['ymid']}")
+    for r in zh_rows:
+        hid_ok, hid_why, win = _verify_zh_hidden(win, r['ymid'])
+        if not hid_ok:
+            return _fail(f'隐藏字幕轨失败：终态质检未通过 —— {hid_why}')
+        dprint(f"  ✅ 中文字幕轨已隐藏（命中 ymid={r['ymid']}，{hid_why}）")
 
     # --- Step 7: 最终布局落盘（全程唯一一次完整 scan_tracks）---
     dprint("\n[7/7] 最终轨道布局写入 ui_calibration.json")

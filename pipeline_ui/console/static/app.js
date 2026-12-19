@@ -2270,10 +2270,15 @@
     restoreForm();   // 刷新 / 重开页面后恢复上次选剧与参数，避免「完成后无法直接再跑」
     renderRun();
     // 首屏快速盘点：有失败/警告时在任务页给一条引导，而不是让用户自己找
+    // 计数口径取服务端 guide（已剔除 watcher 警告；uiReady=UI 初始化已完成）
     API.envInventory().then((inv) => {
       const s = inv.summary || {};
+      const g = inv.guide || null;
       state.guide = {
-        fail: s.fail || 0, warn: s.warn || 0,
+        fail: g ? (g.fail || 0) : (s.fail || 0),
+        warn: g ? (g.warn || 0) : (s.warn || 0),
+        uiReady: !!(g && g.ui_ready),
+        watcherWarn: g ? (g.watcher_warn || 0) : 0,
         noPresets: !!(state.guide && state.guide.noPresets)
       };
       renderGuide();

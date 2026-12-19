@@ -20,7 +20,7 @@ CLI 调用：
   [4] 识别+翻译字幕       ui_recognize_translate.run_recognize_translate()
                           前置防御：无字幕轨时确保预设已 锁定+隐藏
   [5] 分离音频+收尾+终检  ui_extract_audio.run_extract_audio()
-                          锁定+隐藏两条字幕轨 → Ctrl+Shift+S → 验证新音频轨
+                          锁定+隐藏字幕轨（2 条 / 碎轨 4 条） → Ctrl+Shift+S → 验证新音频轨
                           → restore_all_tracks 解除全部锁定/隐藏（唯一恢复点）
                           → 只隐藏中文字幕轨 → 最终布局落盘 → ui_verify.run_verify()
   [6] 导出 MP4           robust_auto_export.py
@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 import traceback
@@ -475,11 +476,186 @@ def step_vocal_separate(workdir, vocal_mode='none', draft_name=None):
     return r
 
 
-def step_recognize_translate(workdir):
-    from ui_recognize_translate import run_recognize_translate
+# ================= [4] 字幕塌陷自愈 =================
+# 触发面只限「成轨结构异常（零时长塌陷/同刻堆叠碎轨）」这一种失败（[4] 用
+# ui_recognize_translate.TEXT_PACK_ERROR_CODE 标注）；识别超时、英文字幕残缺等
+# 一律不做自愈，保持原失败行为。判据不放宽：修完数据后仍跑同一 verify_draft.text_pack_issues。
+def _heal_draft_target(workdir, draft_name=None):
+    """定位要修的草稿 → (draft_content.json 路径, 草稿名)。
+
+    来源优先级与管线其它步骤保持一致：显式 draft_name → _state.json 记录的草稿名
+    （[5]/[6] 用的 ui_subtitle_layout._draft_path）→ 当前活动草稿（[4] 的
+    _draft_text_pack 用的 _active_draft_name）。
+    """
+    path = name = None
+    try:
+        from ui_subtitle_layout import _draft_path
+        path, name = _draft_path(workdir, None)
+    except Exception as e:
+        dprint(f"  🩹 [warn] 从 state.json 取草稿路径失败: {str(e)[:100]}")
+    if not path and draft_name:
+        from ui_recognize_translate import DRAFT_ROOT
+        name = draft_name
+        path = os.path.join(DRAFT_ROOT, draft_name, 'draft_content.json')
+    if not path or not os.path.exists(path):
+        from ui_recognize_translate import _draft_path_now, _active_draft_name
+        _p2 = _draft_path_now()
+        if _p2 and os.path.exists(_p2):
+            path, name = _p2, _active_draft_name()
+    if not path or not os.path.exists(path):
+        return None, name
+    return path, name
+
+
+def _text_pack_at(path):
+    """对指定草稿跑 [4] 同一判据 verify_draft.text_pack_issues（读半截 JSON 短暂重试）。"""
+    from verify_draft import text_pack_issues
+    err = None
+    for _ in range(3):
+        try:
+            with open(path, 'r', encoding='utf-8') as f:
+                return text_pack_issues(json.load(f))
+        except Exception as e:
+            err = f'{type(e).__name__}: {e}'
+            time.sleep(0.6)
+    return {'error': err}
+
+
+def _heal_text_pack(workdir, draft_name=None):
+    """[4] 字幕塌陷自愈：回首页关草稿 → 修盘上文件 → 重开草稿 → 布局自检 → 复验。
+
+    返回 {'healed','ok','moves','drops','tracks','reason','pack','draft'}。
+    ok=True 才允许继续 [5]；任何一步失败都返回 ok=False 且 reason 写明原因，
+    由调用方按原失败语义报错（不吞）。
+    """
+    from fix_text_collapse import plan, apply_plan
+
+    res = {'healed': False, 'ok': False, 'moves': 0, 'drops': 0, 'tracks': 0,
+           'reason': '', 'pack': None, 'draft': None}
+    path, name = _heal_draft_target(workdir, draft_name)
+    res['draft'] = name
+    if not path:
+        res['reason'] = f'找不到草稿文件（draft_name={name!r}）'
+        dprint(f"  🩹 自愈放弃：{res['reason']}")
+        return res
+
+    # 1) 回首页关闭草稿：剪映对"打开中"的草稿有 autosave 异步写回，会覆盖磁盘改动
+    _close_edit_page()
+    try:
+        from init_draft import _wait_target_quiesce
+        _wait_target_quiesce(path)
+    except Exception as e:
+        dprint(f"  🩹 [warn] 等待草稿写回静默失败（继续）: {str(e)[:100]}")
+
+    # 2) 修盘上草稿（与 fix_text_collapse CLI 同形：plan → .bak-时间戳 备份 → apply → 写回）
+    try:
+        with open(path, 'r', encoding='utf-8') as f:
+            draft = json.load(f)
+        moves, drops, empty_tracks = plan(draft)
+    except Exception as e:
+        res['reason'] = f'读草稿失败: {type(e).__name__}: {e}'
+        dprint(f"  🩹 自愈放弃：{res['reason']}")
+        return res
+    res.update(moves=len(moves), drops=len(drops), tracks=len(empty_tracks))
+    dprint(f"  🩹 自愈计划：重排 {len(moves)} 段 / 删除 {len(drops)} 段 / "
+           f"移除空轨 {len(empty_tracks)} 条（草稿「{name}」）")
+    if not (moves or drops or empty_tracks):
+        res['reason'] = '草稿里没有可自动修复的塌陷段（自愈计划为空）'
+        dprint(f"  🩹 {res['reason']} → 不做改动，按原失败处理")
+        return res
+    bak = path + '.bak-' + time.strftime('%Y%m%d-%H%M%S')
+    try:
+        shutil.copy2(path, bak)
+        apply_plan(draft, moves, drops, empty_tracks)
+        with open(path, 'w', encoding='utf-8') as f:
+            json.dump(draft, f, ensure_ascii=False)
+    except Exception as e:
+        res['reason'] = f'写回草稿失败: {type(e).__name__}: {e}'
+        dprint(f"  🩹 自愈写盘失败：{res['reason']}")
+        return res
+    res['healed'] = True
+    dprint(f"  🩹 已写回草稿（备份 {os.path.basename(bak)}）")
+
+    # 3) 重开草稿：自愈改的是磁盘文件，剪映内存里还是旧结构，必须回首页后再进入
+    try:
+        from ui_nav import open_draft
+        open_draft(name)
+        dprint(f"  🩹 已重新进入草稿「{name}」")
+    except Exception as e:
+        res['reason'] = f'重新打开草稿失败: {type(e).__name__}: {str(e)[:160]}'
+        dprint(f"  🩹 {res['reason']}")
+        return res
+
+    # 4) 布局自检（与 [3] 入口一致：等时间线渲染 → 实测 vs calibration，非基准态直接判不符）
+    try:
+        from ui_core import connect_jianying as _connect
+        from ui_vocal_separate import wait_timeline_ready
+        _w, _ = _connect(retry=False)
+        _w, _ready = wait_timeline_ready(_w, timeout=90) if _w else (None, False)
+        if not _ready:
+            dprint("  🩹 [warn] 重开后时间线未渲染，布局自检只能按跳过处理")
+        _w2, _page = _connect(retry=False)
+        from ui_verify import check_layout
+        check_layout(workdir, win=_w2, page=_page)
+        dprint("  🩹 重开草稿后布局自检通过")
+    except Exception as e:
+        res['reason'] = f'重开草稿后布局自检未通过: {str(e)[:200]}'
+        dprint(f"  🩹 {res['reason']}")
+        return res
+
+    # 5) 复验：重新读盘跑同一判据（判据不放宽，只是"修数据后重验"）
+    pack = _text_pack_at(path)
+    res['pack'] = pack
+    if pack.get('error'):
+        block = f"成轨结构检查失败（{pack['error']}）"
+    else:
+        from verify_draft import pack_brief
+        block = pack_brief(pack)
+    if block:
+        res['reason'] = block
+        dprint(f"  🩹 自愈后仍未通过：{block}")
+        return res
+    res['ok'] = True
+    dprint("  🩹 自愈后复验通过（成轨结构无阻断）")
+    return res
+
+
+def step_recognize_translate(workdir, draft_name=None):
+    from ui_recognize_translate import run_recognize_translate, TEXT_PACK_ERROR_CODE
     timeout = _step_timeout('recognize_translate', _draft_duration_s())
     dprint(f"  识别等待超时（按草稿时长×基线×130%）：{timeout}s")
-    return run_recognize_translate(workdir=workdir, timeout_sec=timeout)
+    r = run_recognize_translate(workdir=workdir, timeout_sec=timeout)
+
+    # 只有"字幕成轨结构异常"这一种失败才自愈；其它失败（识别超时/英文字幕残缺等）原样返回
+    if r.get('ok') or r.get('error_code') != TEXT_PACK_ERROR_CODE:
+        return r
+
+    dprint(f"\n  🩹 成轨结构异常（{r.get('error')}）→ 先尝试自愈，再决定是否失败")
+    heal = _heal_text_pack(workdir, draft_name)
+    dprint(f"  🩹 字幕塌陷自愈: 删除 {heal['drops']} 段 / 移除 {heal['tracks']} 条空轨 / "
+           f"复验 {'通过' if heal['ok'] else '未通过'}")
+    try:
+        from ui_core import op_event
+        op_event('heal', '字幕塌陷自愈',
+                 status='ok' if heal['ok'] else 'fail',
+                 code=TEXT_PACK_ERROR_CODE, draft=heal.get('draft'),
+                 moves=heal['moves'], drops=heal['drops'], tracks=heal['tracks'],
+                 recheck='pass' if heal['ok'] else 'fail',
+                 error=None if heal['ok'] else str(heal['reason'])[:300])
+    except Exception as e:
+        dprint(f"  [warn] 自愈事件记录失败: {str(e)[:80]}")
+
+    if heal['ok']:
+        out = dict(r)
+        out.update(ok=True, error=None, error_code=None,
+                   healed=heal, text_pack=heal.get('pack'))
+        return out
+
+    # 自愈后仍未通过 → 保留原失败语义（不改判、不吞），补上阻断摘要
+    r = dict(r)
+    r['error'] = f"{r.get('error')}；自愈后仍未通过：{heal['reason']}"
+    r['heal'] = heal
+    return r
 
 
 def step_finalize(workdir, subtitle_align=True):
@@ -1093,6 +1269,9 @@ def step_kwargs(step_key, workdir, vocal_mode, draft_name, video_dir, cut_s=None
                 'write_cover': write_cover}
     if step_key == 'vocal_separate':
         return {'workdir': workdir, 'vocal_mode': vocal_mode, 'draft_name': draft_name}
+    if step_key == 'recognize_translate':
+        # draft_name 供"成轨结构异常自愈"定位草稿（找不到时回落 state.json / 活动草稿）
+        return {'workdir': workdir, 'draft_name': draft_name}
     if step_key == 'cut_timeline':
         return {'workdir': workdir, 'cut_s': cut_s}
     if step_key == 'export':

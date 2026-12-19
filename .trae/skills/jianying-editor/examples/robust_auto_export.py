@@ -88,6 +88,69 @@ def dprint(msg):
     print(f"[*] {msg}")
 
 
+# ========== 2b. 前台归属断言（键盘兜底的前置条件）==========
+# Ctrl+E / Enter 都是**全局前台**按键：剪映不在前台时，按键会落到别人窗口
+# （编辑器/浏览器/资源管理器），既唤不起导出弹窗也可能造成误操作。所以发键前
+# 必须先断言「前台窗口属于剪映进程」，不满足就不发、直接失败交上层重试。
+_JIANYING_IMAGE = 'jianyingpro.exe'
+
+
+def _fg_hwnd():
+    """当前前台窗口句柄（取不到返回 0）。"""
+    try:
+        return int(ctypes.windll.user32.GetForegroundWindow() or 0)
+    except Exception:
+        return 0
+
+
+def _pid_of_hwnd(hwnd):
+    """窗口所属进程 pid（取不到返回 0）。"""
+    try:
+        pid = ctypes.c_ulong(0)
+        ctypes.windll.user32.GetWindowThreadProcessId(int(hwnd), ctypes.byref(pid))
+        return int(pid.value)
+    except Exception:
+        return 0
+
+
+def _fg_title(hwnd=0):
+    """窗口标题前 30 字符（只用于日志）。"""
+    try:
+        h = int(hwnd or _fg_hwnd())
+        n = int(ctypes.windll.user32.GetWindowTextLengthW(h) or 0)
+        if n <= 0:
+            return 'unknown'
+        buf = ctypes.create_unicode_buffer(n + 1)
+        ctypes.windll.user32.GetWindowTextW(h, buf, n + 1)
+        return (buf.value or 'unknown')[:30]
+    except Exception:
+        return '?'
+
+
+def _feng_ok(hwnd=0):
+    """归属断言：前台是否真的是剪映窗口。返回 (ok, 说明)。
+
+    判据用「前台窗口所属进程镜像名」，不用句柄相等 —— 导出弹窗是剪映自己的
+    顶层窗口，句柄与主窗口不同，但同属 JianyingPro.exe；用句柄比较会把
+    「弹窗在前台」误判成「剪映不在前台」。
+    """
+    fg = _fg_hwnd()
+    if not fg:
+        return False, '取不到前台窗口句柄'
+    if hwnd and fg == int(hwnd):
+        return True, f'前台=剪映主窗口 hwnd={fg}'
+    pid = _pid_of_hwnd(fg)
+    name = ''
+    try:
+        name = (psutil.Process(pid).name() or '').lower() if pid else ''
+    except Exception:
+        name = ''
+    if name == _JIANYING_IMAGE:
+        return True, f'前台=剪映窗口 hwnd={fg} pid={pid}'
+    return False, (f'前台不是剪映: hwnd={fg} pid={pid} 进程={name or "?"} '
+                   f'标题={_fg_title(fg)}')
+
+
 def _get_manager(exporter):
     """每个 Exporter 绑定一个实例管理器（懒加载）。find_exe 复用 Exporter 的路径定位。"""
     mgr = getattr(exporter, "_manager", None)
@@ -1140,18 +1203,47 @@ class Exporter:
         return None
 
     def _hotkey_export(self):
-        """Ctrl+E 唤起导出弹窗（剪映原生快捷键，实测可用）。"""
+        """Ctrl+E 唤起导出弹窗（剪映原生快捷键，实测可用）。
+
+        返回 True=已发出；False=归属断言未通过、**没有发键**。
+        Ctrl+E 走全局前台，剪映不在前台时按键会落到别的窗口，所以发键前先断言
+        前台属于剪映进程（_feng_ok）；不满足就返回 False，由调用方快速失败重试，
+        绝不静默继续。
+        """
         try:
             self.window.SetFocus()
         except Exception:
             pass
+        hwnd = int(getattr(self.window, 'NativeWindowHandle', 0) or 0)
+        fg_ok, fg_why = _feng_ok(hwnd)
+        if not fg_ok:
+            dprint(f"  ⛔ 未发送 Ctrl+E（{fg_why}）")
+            return False
         try:
             import pyautogui
             pyautogui.hotkey('ctrl', 'e')
-            dprint("  ⌨️ 已发送 Ctrl+E")
+            dprint(f"  ⌨️ 已发送 Ctrl+E（{fg_why}）")
+            return True
         except Exception as e:
             self._snap_fail("_hotkey")
             raise Exception(f"Ctrl+E 唤起导出失败: {type(e).__name__}: {e}")
+
+    def _export_dialog_present(self):
+        """导出弹窗是否在屏上：返回 (ok, 说明)。
+
+        Enter 兜底的准入前提（2026-12-18）。此刻确认按钮恰好定位不到（所以才要走
+        Enter），不能再拿它当弹窗证据；改用本弹窗独有的 desc 控件：
+        ExportPath / ExportSharpnessInput / FrameRateInput —— 编辑页主界面没有这些
+        控件，命中任一即证明导出弹窗真的开着（UIA 枚举成功一次）。
+        """
+        for desc in ("ExportPath", "ExportSharpnessInput", "FrameRateInput"):
+            try:
+                if self.window.TextControl(
+                        searchDepth=8, Compare=ControlFinder.desc_matcher(desc)).Exists(0.3):
+                    return True, f'导出弹窗在屏（命中控件 {desc}）'
+            except Exception:
+                continue
+        return False, '未见导出弹窗独有控件（ExportPath/ExportSharpnessInput/FrameRateInput 均未命中）'
 
     def export(self, output_path, draft_name, resolution="1080P", framerate=None,
                expected_duration=None, move_output=False):
@@ -1180,7 +1272,9 @@ class Exporter:
         else:
             dprint("  ⌨️ UIA 未取到导出按钮 → 改用 Ctrl+E 快捷键兜底")
             self._snap_fail("_before_hotkey")
-            self._hotkey_export()
+            if not self._hotkey_export():
+                # 没发键就不能假装"已唤起导出"继续往下走：直接失败，交上层重试
+                raise Exception("导出唤起失败：Ctrl+E 兜底未执行（剪映不在前台，见上一条日志）")
         time.sleep(2)
 
         # 3. 定位导出弹窗并抓取导出路径
@@ -1254,16 +1348,9 @@ class Exporter:
         #    无法区分"弹窗没开"和"控件没匹配"。改为：
         #      ① 四种匹配（Text/Button × desc≈ExportOk / Name≈导出 / Name≈开始导出）
         #      ② 循环内每 3s 打一条（剩余时间 + 前台窗口标题）
-        #      ③ 等不到 → Enter 兜底（导出弹窗默认焦点就在确认按钮）
+        #      ③ 等不到 → Enter 兜底（前提：导出弹窗在屏 + 剪映在前台，缺一不按，
+        #         见 _export_dialog_present / _feng_ok）
         #      ④ 抛异常前落截图
-        def _fg_title():
-            try:
-                import win32gui
-                h = win32gui.GetForegroundWindow()
-                return (win32gui.GetWindowText(h) or '')[:30] or 'unknown'
-            except Exception:
-                return '?'
-
         def _pick_confirm():
             makers = (
                 lambda: self.window.TextControl(
@@ -1300,15 +1387,31 @@ class Exporter:
             dprint("确认导出...")
             confirm_btn.Click(simulateMove=False)
         else:
-            dprint("  ⌨️ 未能取到确认按钮 → 发送 Enter 兜底")
+            # Enter 兜底的准入前提（2026-12-18 收紧）：Enter 是全局前台按键，
+            # 必须同时满足 ① 导出弹窗真的开着（_export_dialog_present）② 剪映在
+            # 前台（_feng_ok）。任一不满足就**不按 Enter**，直接失败交上层快速
+            # 重试 —— 否则一次 Enter 会落到别的窗口（如正在编辑的文档），且旧日志
+            # 还会把没按下的键写成"视为已确认导出"，把假成功写进现场。
+            dialog_ok, dialog_why = self._export_dialog_present()
+            fg_ok, fg_why = _feng_ok(int(getattr(self.window, 'NativeWindowHandle', 0) or 0))
+            if not (dialog_ok and fg_ok):
+                _why = '；'.join(x for x in (
+                    '' if dialog_ok else f'导出弹窗不存在（{dialog_why}）',
+                    '' if fg_ok else f'剪映不在前台（{fg_why}）') if x)
+                dprint(f"  ⛔ 跳过 Enter（{_why}）→ 确认按钮未定位且不能安全兜底，"
+                       f"快速失败交上层重试")
+                _snap_fail("_confirm_no_enter")
+                raise Exception(f"导出确认失败：确认按钮未定位且不允许 Enter 兜底（{_why}）")
+            dprint(f"  ⌨️ 未能取到确认按钮 → 发送 Enter 兜底（{dialog_why}；{fg_why}）")
             try:
                 import pyautogui
                 pyautogui.press('enter')
                 time.sleep(3)
             except Exception as e:
                 dprint(f"  ⚠️ Enter 兜底失败: {type(e).__name__}: {e}")
-            # Enter 若生效，弹窗会关闭（视为已确认）；若 6s 后弹窗仍在则再点一次。
-            # 两种情况都不抛异常 —— 后续导出进度有停滞看门狗兜底，误杀代价更大。
+            # Enter 若生效，弹窗会关闭；若 6s 后弹窗仍在则再点一次确认按钮。
+            # 两种情况都不抛异常 —— 归属/弹窗前提已在上面校验过，后续导出进度还有
+            # 停滞看门狗兜底，误杀代价更大。
             still = None
             t_end = time.time() + 6
             while time.time() < t_end:
@@ -1325,7 +1428,7 @@ class Exporter:
                     dprint(f"  ⚠️ 二次点击确认失败: {type(e).__name__}: {e}")
                     _snap_fail("_confirm")
             else:
-                dprint("  ✅ Enter 后弹窗已关闭（视为已确认导出）")
+                dprint("  ✅ Enter 已发出（弹窗存在 + 剪映在前台已校验）且确认控件已消失")
                 _snap_fail("_confirm_ok")
         _TASK["stage"] = "导出中"
         _flow(f"确认导出，开始编码（分辨率 {resolution or '沿用当前设置'}）")

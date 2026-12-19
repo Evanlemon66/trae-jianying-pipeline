@@ -140,35 +140,42 @@ for name, tree in TREES.items():
 print("\n== 闸3 变更面：watcher 侧零改动，默认路径保持基线 ==")
 
 
-# 本批改动的基线 = 这批提交之前的 HEAD（2026-11-17 路径三根统一 / 环境预设 /
-# watcher 暂停 / 运行记录 / Console 进度那批的开始点）。
-# 固定到基线而不是 HEAD：提交后工作区变干净，用 HEAD 做基线会让闸3/闸4a
-# 退化成「自己比自己」的空断言。下一批改动需要把这里换成新的起点。
-BASE = "608a227"
+# 本批改动的基线 = 这批提交之前的 HEAD（2026-12-18 轨道扫描提速 + 字幕样式
+# 对齐 UI 模式那批的落点）。固定到基线而不是 HEAD 之后的提交：本批工作区 diff
+# 直接对基线出，闸3 才有内容可判；历史批次的改动已提交固化，不再计入变更面。
+# 下一批改动需要把这里换成新的起点。
+BASE = "fbec9d6e279f45afba635339972220ba974c3be1"
 
-# 本批确认的改动面（相对 BASE）。下一批换起点时整体替换。
+# 本批确认的改动面（相对 BASE，以 `git status --porcelain` 核实）。
 # 上一批的清单已随提交清空：新改动必须显式登记，否则闸3.4 直接报错。
-# 本轮登记：Console 生命周期/历史字段/停止进程树、环境配置键迁移（jy_presets_root）、
-# UI 准入与校准，以及对应测试；watcher 侧仍由闸3.1–3.2 硬拦。
+# 本轮登记：行类型来源的草稿身份证据（第 0 道门）、导出校验、Console 生命周期/
+# 静态页，以及追平新语义的两个测试。watcher 侧仍由闸3.1–3.2 硬拦（本批未改
+# watcher 文件，故一条都不登记）。
 BATCH_CHANGED = {
-    "pipeline/batch_runner.py",
-    "pipeline/doctor_core.py",
-    "pipeline/export_config.py",
-    "pipeline_ui/console/app.py",
+    "pipeline_ui/ui_track_ops.py",
+    "pipeline_ui/ui_core.py",
+    "pipeline_ui/ui_nav.py",
+    "pipeline/verify_export.py",
+    ".trae/skills/jianying-editor/examples/robust_auto_export.py",
     "pipeline_ui/console/envinit.py",
     "pipeline_ui/console/runner.py",
-    "pipeline_ui/console/status.py",
-    "pipeline_ui/console/static/api.js",
     "pipeline_ui/console/static/app.js",
-    "pipeline_ui/console/static/env.js",
-    "pipeline_ui/console/static/style.css",
     "pipeline_ui/console/static/view.js",
-    "pipeline_ui/init_draft.py",
+    "pipeline_ui/console/static/index.html",
+    "tests/test_ui_pipeline_gates.py",
+    "tests/test_ui_pipeline_platform.py",
+    "tests/test_manual_clean_gates.py",
+    # stream_manifest 守卫文件：本批只改 ⑰ 段用例文案，不改实现
+    "tests/test_stream_clean.py",
+    # 下一批（默认字幕布局下移 + logo 同画布不套四角常量 + 字幕塌陷自愈）：
+    # pipeline.py 属 RESTORED_FILES，改动必须显式登记（闸3.3）。
+    "pipeline/pipeline.py",
+    "pipeline/subtitle_layout.py",
+    "pipeline/fix_text_collapse.py",
     "pipeline_ui/ui_pipeline.py",
-    "pipeline_ui/ui_verify.py",
-    "tests/test_env_presets_save.py",
-    "tests/test_path_config.py",
-    "tests/test_ui_pipeline_failures.py",
+    "pipeline_ui/ui_recognize_translate.py",
+    "pipeline_ui/ui_subtitle_layout.py",
+    "tests/test_preset_merge_invariants.py",
 }
 
 

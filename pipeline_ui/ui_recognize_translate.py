@@ -586,6 +586,11 @@ def _draft_english_text_count():
     return _draft_counts()[1]
 
 
+# 失败归类码：只有这个码允许上层（ui_pipeline.step_recognize_translate）尝试自愈。
+# "成轨结构异常（零时长塌陷/碎轨）" = 数据可修；识别超时/英文字幕残缺等 = 不可修，保持原失败。
+TEXT_PACK_ERROR_CODE = 'text_pack'
+
+
 def _draft_text_pack():
     """读当前草稿，按字幕终检同一判据（verify_draft.text_pack_issues）查成轨结构异常。
 
@@ -1408,6 +1413,7 @@ def run_recognize_translate(target_lang: str = "英语",
     pack_fail = None
     pack = None
     fail_reason = None
+    error_code = None       # 只有"成轨结构异常"才置 TEXT_PACK_ERROR_CODE（允许上层自愈）
     if success:
         pack = _draft_text_pack()
         if pack.get('error'):
@@ -1417,6 +1423,7 @@ def run_recognize_translate(target_lang: str = "英语",
             summary = pack_brief(pack)
             if summary:
                 pack_fail = f"字幕成轨结构异常：{summary}"
+                error_code = TEXT_PACK_ERROR_CODE
             else:
                 warn = pack_warn_brief(pack)
                 if warn:
@@ -1471,6 +1478,8 @@ def run_recognize_translate(target_lang: str = "英语",
         'ok': success,
         'duration_s': round(elapsed, 1),
         'error': None if success else (fail_reason or 'timeout'),
+        # 失败归类：text_pack = 成轨结构异常（上层可自愈）；其它失败一律 None（不自愈）
+        'error_code': None if success else error_code,
         'translate_lang_ok': lang_ok,
         'text_tracks_delta': curr_text - pre_text,
         'english_texts_added': eng_added,
