@@ -71,6 +71,8 @@
         <p>环境预设、依赖与运行状态集中管理；完整检查只读，写操作都要二次确认</p>
       </div>
       <div class="head-actions">
+        <button type="button" class="btn btn-secondary" data-env-update-restart
+                title="先尝试 git pull --ff-only（仅 main 分支且工作区干净时），再重启 Console；拉不到也照常重启">更新并重启</button>
         <button type="button" class="btn btn-primary" data-env-restart
                 title="重启 Console 服务：由 supervisor 结束当前进程并按当前环境重新拉起，页面恢复后自动刷新">重启 Console</button>
         <button type="button" class="btn btn-primary" data-env-check
@@ -119,8 +121,10 @@
       if (!btn) return;
       if (btn.dataset.envCheck !== undefined) {
         runFullCheck();
+      } else if (btn.dataset.envUpdateRestart !== undefined) {
+        restartConsole(btn, true);
       } else if (btn.dataset.envRestart !== undefined) {
-        restartConsole(btn);
+        restartConsole(btn, false);
       } else if (btn.dataset.treeTab) {
         gotoGroup(btn.dataset.treeTab);
       } else if (btn.dataset.envTab) {
@@ -378,21 +382,35 @@
   // ── 重启 Console 服务 ────────────────────────────────────────────
   // 服务端只写 restart.flag，由 supervisor 结束当前进程重新拉起；
   // 这里按 /api/health 的 boot 判断是否已是新进程，恢复后自动刷新页面。
-  async function restartConsole(btn) {
+  // withUpdate=true：先让服务端 git pull --ff-only（仅 main + 工作区干净），
+  // 拉不到也照常重启，拉取结果用 toast 如实说明。
+  async function restartConsole(btn, withUpdate) {
     const r = await window.Dialog.confirm({
-      title: "重启 Console 服务",
-      subtitle: "由 supervisor 结束当前进程，并用当前 Python 环境重新拉起",
-      text: "重启期间页面会短暂断连，服务恢复后自动刷新。有剪辑任务在跑时会被拒绝，请先停止任务。",
-      details: ["不修改配置、草稿与运行记录", "通常几秒内恢复，最长等待 90 秒"],
-      confirmText: "立即重启"
+      title: withUpdate ? "更新并重启 Console" : "重启 Console 服务",
+      subtitle: withUpdate
+        ? "先尝试 git pull --ff-only，再由 supervisor 重新拉起"
+        : "由 supervisor 结束当前进程，并用当前 Python 环境重新拉起",
+      text: withUpdate
+        ? "仅在 main 分支、工作区干净、能连远程时拉取；拉不到会说明原因并照常重启。重启期间页面短暂断连，恢复后自动刷新。"
+        : "重启期间页面会短暂断连，服务恢复后自动刷新。有剪辑任务在跑时会被拒绝，请先停止任务。",
+      details: withUpdate
+        ? ["不改分支、不做合并提交；只允许快进", "有未提交改动时不会拉取，避免覆盖本地修改", "通常几秒内恢复，最长等待 90 秒"]
+        : ["不修改配置、草稿与运行记录", "通常几秒内恢复，最长等待 90 秒"],
+      confirmText: withUpdate ? "更新并重启" : "立即重启"
     });
     if (!r.ok) return;
     const oldBoot = await API.health().then((h) => h.boot).catch(() => null);
     const label = btn.textContent;
     btn.disabled = true;
-    btn.textContent = "重启中…";
+    btn.textContent = withUpdate ? "更新中…" : "重启中…";
+    let notice = "";
     try {
-      await API.envAction({ action: "console.restart" });
+      const res = await API.envAction({ action: withUpdate ? "console.update_restart" : "console.restart" });
+      const up = res && res.update;
+      if (up && up.detail) {
+        notice = up.detail;
+        toast(up.detail, up.updated ? "ok" : "warn", 6000);
+      }
     } catch (err) {
       // 带 status 的是服务端明确拒绝（409/500）；没有 status 说明请求途中
       // 被重启打断，服务其实已经在重启，继续轮询等它回来即可。
@@ -403,7 +421,7 @@
         return;
       }
     }
-    toast("已请求重启，等待服务恢复…", "info");
+    if (!notice) toast("已请求重启，等待服务恢复…", "info");
     const startedAt = Date.now();
     const poll = async () => {
       if (Date.now() - startedAt > 90000) {
