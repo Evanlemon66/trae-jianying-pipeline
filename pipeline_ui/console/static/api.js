@@ -44,6 +44,7 @@
   }
 
   window.API = {
+    health: () => get("/api/health"),
     config: () => get("/api/config"),
     series: () => get("/api/series"),
     drafts: () => get("/api/drafts"),

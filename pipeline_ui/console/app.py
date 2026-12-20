@@ -42,6 +42,7 @@ import status
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 RUNNER = runner_mod.Runner()
 PLANS = {}
+_BOOT_TS = round(time.time(), 3)   # 本进程启动时刻，/api/health 用它区分重启前后
 
 _UPLOAD_MAX = 20 * 1024 * 1024
 _IMG_EXT = {".png", ".jpg", ".jpeg", ".webp"}
@@ -406,7 +407,10 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
                 return
             if path == "/api/health":
-                return self._json({"ok": True, "time": time.strftime("%Y-%m-%d %H:%M:%S")})
+                # boot：进程启动时刻。前端重启 Console 后靠它判断「已经是新进程」，
+                # 不必等抓到断连那一瞬间（supervisor 重启往往 1 秒内完成）。
+                return self._json({"ok": True, "boot": _BOOT_TS,
+                                   "time": time.strftime("%Y-%m-%d %H:%M:%S")})
             if path == "/api/config":
                 roots = paths.known_roots()
                 return self._json({
@@ -850,6 +854,24 @@ class Handler(BaseHTTPRequestHandler):
             res["changes"] = [f"{k} = {v}" for k, v in changes.items()]
             res["detail"] = "迁移完成" if res["changes"] else "无需迁移"
             return self._json(res)
+        if action == "console.restart":
+            # 重启由 supervisor 执行：这里只落 restart.flag，守护进程发现标记后
+            # 结束当前进程并按当前环境重新拉起。没有 supervisor 时标记无人消费，
+            # 直接拒绝而不是给一个「点了没反应」的假成功。
+            run = RUNNER.snapshot().get("run")
+            if run and run.get("status") in ("running", "queued"):
+                return self._err("有剪辑任务在跑，重启会中断任务；请先停止或等它结束", 409)
+            if not os.path.exists(os.path.join(paths.CONSOLE_ROOT, "supervisor.json")):
+                return self._err("当前 Console 不是由 supervisor 守护启动，无法自动重启；"
+                                 "请关闭后重新运行启动器", 409)
+            flag = os.path.join(paths.CONSOLE_ROOT, "restart.flag")
+            try:
+                with open(flag, "w", encoding="utf-8") as fh:
+                    fh.write("%.0f\n" % time.time())
+            except OSError as exc:
+                return self._err(f"写入重启标记失败：{exc}", 500)
+            return self._json({"ok": True, "requested": True,
+                               "detail": "已请求重启，服务将在数秒内自动重启"})
         return self._err(f"未知动作: {action}", 400)
 
     # ── SSE ─────────────────────────────────────────────────────────
