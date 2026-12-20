@@ -2056,8 +2056,19 @@ try {
     Start-Sleep -Seconds 2
   }
   $p.Refresh()
+  if ($null -eq $p.ExitCode) {
+    # PS 5.1 下 Start-Process -PassThru 的 ExitCode 可能直到 WaitForExit 后才可取
+    try { $p.WaitForExit(5000) | Out-Null } catch { }
+    $p.Refresh()
+  }
   $code = $p.ExitCode
-  if ($null -eq $code) { $code = 1 }
+  $tailTxt = ''
+  if (Test-Path $out) { $tailTxt = Get-Content -Path $out -Raw -ErrorAction SilentlyContinue }
+  if ($null -eq $code -or $code -ne 0) {
+    # 安装脚本成功收尾固定输出 [OK] Done! 且 EXIT_BAD=0；据此兜住 PS 5.1 的 ExitCode 缺失/误报
+    if ($tailTxt -match 'EXIT_BAD=0' -and $tailTxt -match 'Done!') { $code = 0 }
+    elseif ($null -eq $code) { $code = 1 }
+  }
   Set-Content -Path $exitFile -Value ([string]$code) -Encoding ascii
   # 安装成功：通知 supervisor 用新环境（venv）重启服务，无需用户手动重启
   if ($code -eq 0) {
