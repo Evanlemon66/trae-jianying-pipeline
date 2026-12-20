@@ -74,6 +74,101 @@ def _supervisor_alive():
     return "console_supervisor" in cmd
 
 
+def _console_restart_blocked():
+    """重启前置检查：返回拒绝原因，空串表示可以重启。
+
+    剪辑任务 / 依赖安装 / UI 准入校准都在跑独立子进程，重启会一并打断，
+    一律拒绝并说明；supervisor 不在时写标记没人消费，也不能假装成功。
+    """
+    run = RUNNER.snapshot().get("run")
+    if run and run.get("status") in ("running", "queued"):
+        return "有剪辑任务在跑，重启会中断任务；请先停止或等它结束"
+    if envinit.is_busy():
+        return "依赖安装正在进行，重启会中断安装；请等它结束或先停止安装"
+    try:
+        import ui_admission
+        if ui_admission.collect().get("running"):
+            return "UI 准入校准正在运行，重启会中断校准；请等它结束或先停止"
+    except Exception:
+        pass   # 准入状态读不到时不因此拒绝重启
+    if not _supervisor_alive():
+        return ("当前 Console 不是由 supervisor 守护启动（或守护进程已退出），"
+                "无法自动重启；请关闭后重新运行启动器")
+    return ""
+
+
+def _git(*args, timeout=30):
+    return subprocess.run(["git", *args], cwd=paths.REPO, capture_output=True,
+                          text=True, encoding="utf-8", errors="replace",
+                          timeout=timeout, creationflags=NO_WINDOW)
+
+
+def _git_pull_latest():
+    """「更新并重启」用：只在安全时快进拉取最新代码。
+
+    仅在 main 分支、工作区干净、远程可达、可快进时执行；任何一步不满足都
+    只返回原因，不阻断重启（重启始终照做，只是可能仍是旧代码）。
+    """
+    def out(detail, updated=False, behind=0, branch=""):
+        return {"updated": updated, "behind": behind, "branch": branch, "detail": detail}
+
+    try:
+        branch = _git("rev-parse", "--abbrev-ref", "HEAD", timeout=10).stdout.strip()
+    except subprocess.TimeoutExpired:
+        return out("读取分支超时，未拉取")
+    except (OSError, subprocess.SubprocessError) as exc:
+        return out(f"未执行 git（{exc}），未拉取")
+    if branch != "main":
+        return out(f"当前分支 {branch or '未知'}，不是 main，未拉取", branch=branch)
+    try:
+        dirty = _git("status", "--porcelain", timeout=20).stdout.strip()
+    except (OSError, subprocess.SubprocessError) as exc:
+        return out(f"工作区状态读取失败（{exc}），未拉取", branch=branch)
+    if dirty:
+        return out(f"工作区有 {len(dirty.splitlines())} 处未提交改动，未拉取", branch=branch)
+    try:
+        fetch = _git("fetch", "--prune", "origin", "main", timeout=60)
+    except subprocess.TimeoutExpired:
+        return out("拉取超时（远程 60 秒无响应），未拉取", branch=branch)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return out(f"无法连接远程（{exc}），未拉取", branch=branch)
+    if fetch.returncode != 0:
+        lines = (fetch.stderr or fetch.stdout or "").strip().splitlines()
+        return out("拉取失败：" + (lines[-1] if lines else f"git fetch exit {fetch.returncode}"),
+                   branch=branch)
+    try:
+        behind = int(_git("rev-list", "--count", "HEAD..origin/main", timeout=20).stdout.strip() or 0)
+    except (ValueError, OSError, subprocess.SubprocessError):
+        behind = 0
+    if behind <= 0:
+        return out("已是最新代码", branch=branch)
+    try:
+        merge = _git("merge", "--ff-only", "origin/main", timeout=60)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return out(f"有 {behind} 个新提交但无法快进（{exc}），未更新", behind=behind, branch=branch)
+    if merge.returncode != 0:
+        lines = (merge.stderr or merge.stdout or "").strip().splitlines()
+        return out(f"有 {behind} 个新提交但本地已分叉，未更新"
+                   + ("：" + lines[-1] if lines else ""), behind=behind, branch=branch)
+    return out(f"已拉取 {behind} 个新提交", updated=True, behind=behind, branch=branch)
+
+
+def _schedule_restart_flag():
+    """先把响应回给前端，再落 restart.flag：supervisor 每 2 秒轮询一次，
+    若先写标记，极端情况下进程会在回包前被杀，前端只看到网络错误。"""
+    flag = os.path.join(paths.CONSOLE_ROOT, "restart.flag")
+
+    def _touch():
+        time.sleep(0.4)
+        try:
+            with open(flag, "w", encoding="utf-8") as fh:
+                fh.write("%.0f\n" % time.time())
+        except OSError:
+            pass
+
+    threading.Thread(target=_touch, daemon=True).start()
+
+
 def _cover_warnings(w, h):
     """封面校验（只提示不阻断，最终以 pipeline 行为为准）。"""
     out = []
@@ -880,39 +975,23 @@ class Handler(BaseHTTPRequestHandler):
             res["changes"] = [f"{k} = {v}" for k, v in changes.items()]
             res["detail"] = "迁移完成" if res["changes"] else "无需迁移"
             return self._json(res)
-        if action == "console.restart":
+        if action in ("console.restart", "console.update_restart"):
             # 重启由 supervisor 执行：这里落 restart.flag，守护进程发现标记后
-            # 结束当前进程并用当前解释器重新拉起。三种情况提前拒绝，避免
-            # 「点了没反应」或默默打断正在干活的进程。
-            run = RUNNER.snapshot().get("run")
-            if run and run.get("status") in ("running", "queued"):
-                return self._err("有剪辑任务在跑，重启会中断任务；请先停止或等它结束", 409)
-            if envinit.is_busy():
-                return self._err("依赖安装正在进行，重启会中断安装；请等它结束或先停止安装", 409)
-            try:
-                import ui_admission
-                if ui_admission.collect().get("running"):
-                    return self._err("UI 准入校准正在运行，重启会中断校准；请等它结束或先停止", 409)
-            except Exception:
-                pass   # 准入状态读不到时不因此拒绝重启
-            if not _supervisor_alive():
-                return self._err("当前 Console 不是由 supervisor 守护启动（或守护进程已退出），"
-                                 "无法自动重启；请关闭后重新运行启动器", 409)
-            flag = os.path.join(paths.CONSOLE_ROOT, "restart.flag")
-
-            def _touch_flag():
-                # 先把响应回给前端，再落标记：supervisor 每 2 秒轮询一次，
-                # 若先写标记，极端情况下进程会在回包前被杀，前端只看到网络错误。
-                time.sleep(0.4)
-                try:
-                    with open(flag, "w", encoding="utf-8") as fh:
-                        fh.write("%.0f\n" % time.time())
-                except OSError:
-                    pass
-
-            threading.Thread(target=_touch_flag, daemon=True).start()
+            # 结束当前进程并用当前解释器重新拉起。
+            reason = _console_restart_blocked()
+            if reason:
+                return self._err(reason, 409)
+            update = None
+            if action == "console.update_restart":
+                # 先尝试拉取（可能耗时几秒），再接重启；拉不到也照常重启，
+                # 由前端把 update.detail 如实提示给用户。
+                update = _git_pull_latest()
+            _schedule_restart_flag()
+            detail = "已请求重启，服务将在数秒内自动重启"
+            if update and update.get("detail"):
+                detail = f"{update['detail']}；{detail}"
             return self._json({"ok": True, "requested": True,
-                               "detail": "已请求重启，服务将在数秒内自动重启"})
+                               "update": update, "detail": detail})
         return self._err(f"未知动作: {action}", 400)
 
     # ── SSE ─────────────────────────────────────────────────────────
