@@ -18,6 +18,8 @@ $Health = $Url + 'api/health'
 $LogDir = Join-Path $Repo 'pipeline_ui\_console\logs'
 $LnkPath = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs\Startup\TraeJianyingConsole.lnk'
 
+. (Join-Path $PSScriptRoot 'console_env.ps1')
+
 function Test-Health {
     try {
         $r = Invoke-WebRequest -Uri $Health -UseBasicParsing -TimeoutSec 2
@@ -25,80 +27,27 @@ function Test-Health {
     } catch { return $false }
 }
 
-function Get-DepsVenvPython {
-    # 依赖目录优先：<deps_root>\venv\Scripts（presets.json / JY_DEPS_ROOT 指向 D:\AI_Deps 等）
-    $depsRoot = $env:JY_DEPS_ROOT
-    if (-not $depsRoot) {
-        $preset = Join-Path $Repo 'pipeline\presets.json'
-        if (Test-Path $preset) {
-            try {
-                $depsRoot = [string](Get-Content $preset -Raw -Encoding UTF8 |
-                    ConvertFrom-Json).deps_root
-            } catch { }
-        }
-    }
-    if (-not $depsRoot) { return '' }
-    foreach ($name in @('pythonw.exe', 'python.exe')) {
-        $p = Join-Path $depsRoot ('venv\Scripts\' + $name)
-        if (Test-Path $p) { return $p }
-    }
-    return ''
-}
-
-function Get-ProjectPython {
-    # 项目依赖锁定 Python 3.12（rapidocr 1.4.4 不支持 3.13+）。
-    # 优先依赖目录 venv，其次 TRAE_PYTHON，再次 py -3.12；绝不静默使用 3.14。
-    $venv = Get-DepsVenvPython
-    if ($venv) { return $venv }
-    $candidates = @()
-    if ($env:TRAE_PYTHON) { $candidates += $env:TRAE_PYTHON }
-    $py = (Get-Command py.exe -ErrorAction SilentlyContinue).Source
-    if ($py) {
-        try {
-            $exe = & $py -3.12 -c "import sys;print(sys.executable)" 2>$null
-            if ($LASTEXITCODE -eq 0 -and $exe) {
-                $candidates += (($exe | Select-Object -Last 1).Trim())
-            }
-        } catch { }
-    }
-    foreach ($name in @('python3.12.exe', 'python.exe', 'pythonw.exe')) {
-        $cmd = Get-Command $name -ErrorAction SilentlyContinue
-        if ($cmd) { $candidates += $cmd.Source }
-    }
-    foreach ($exe in ($candidates | Select-Object -Unique)) {
-        if (-not $exe -or -not (Test-Path $exe)) { continue }
-        try {
-            $ver = & $exe -c "import sys;print('%d.%d'%sys.version_info[:2])" 2>$null
-            if ($LASTEXITCODE -ne 0 -or -not $ver) { continue }
-            if ((($ver | Select-Object -Last 1).Trim()) -ne '3.12') { continue }
-            $w = Join-Path (Split-Path -Parent $exe) 'pythonw.exe'
-            if (Test-Path $w) { return $w }
-            return $exe
-        } catch { }
-    }
-    return ''
-}
+# 解释器解析统一放在 console_env.ps1：
+#   venv(3.12+psutil 探针) → TRAE_PYTHON → py -3.12 → PATH 3.12，绝不静默使用 3.13/3.14
 
 function Start-Console {
     if (Test-Health) { return $true }
     New-Item -ItemType Directory -Force -Path $LogDir | Out-Null
-    $py = Get-ProjectPython
-    if (-not $py) {
-        Write-Host '[错误] 未找到 Python 3.12（项目依赖锁定 3.12；可用 TRAE_PYTHON 指定解释器路径）。' -ForegroundColor Red
+
+    # 统一由 supervisor 负责：解析环境 → 必要时引导安装 3.12/venv → 启动服务 →
+    # 安装完成收到 restart.flag 后自动切换解释器重启。
+    $sup = Join-Path $PSScriptRoot 'console_supervisor.ps1'
+    if (-not (Test-Path $sup)) {
+        Write-Host ('[错误] 未找到守护脚本：' + $sup) -ForegroundColor Red
         return $false
     }
-    # 服务日志重定向到文件时，Windows 下子进程 stdout 会落回 ANSI/GBK，
-    # 日志里的 ✅/⚠️ 等字符直接 print 会 UnicodeEncodeError（UI 准入页「加载失败」）。
-    # 显式给子进程 UTF-8 stdout，与 envinit/runner 对子进程的口径一致。
-    $env:PYTHONIOENCODING = 'utf-8'
-    Start-Process -FilePath $py -ArgumentList 'pipeline_ui\console\app.py' -WorkingDirectory $Repo -WindowStyle Hidden `
-        -RedirectStandardOutput (Join-Path $LogDir 'server.out.log') `
-        -RedirectStandardError (Join-Path $LogDir 'server.err.log')
-    for ($i = 0; $i -lt 40; $i++) {
+    Start-Process -FilePath 'powershell.exe' -WindowStyle Hidden `
+        -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Repo "{1}"' -f $sup, $Repo)
+    for ($i = 0; $i -lt 120; $i++) {
         Start-Sleep -Milliseconds 500
         if (Test-Health) { return $true }
     }
-    Write-Host ('[错误] 服务 20 秒内未就绪，请查看日志：' + $LogDir) -ForegroundColor Red
+    Write-Host ('[错误] 服务 60 秒内未就绪，请查看日志：' + $LogDir + '（supervisor.log / server.err.log）') -ForegroundColor Red
     return $false
 }
 
@@ -132,6 +81,9 @@ switch ($Action) {
     'status' {
         if (Test-Health) { Write-Host ('服务运行中：' + $Url) -ForegroundColor Green }
         else { Write-Host '服务未运行。' -ForegroundColor Yellow }
+        $py = Get-ConsolePython -Repo $Repo
+        if ($py) { Write-Host ('下次启动使用解释器：' + $py) }
+        else { Write-Host '未找到可用 Python 3.12：下次启动会触发引导（winget 装 3.12 + 建 venv）' -ForegroundColor Yellow }
         if (Test-Path $LnkPath) { Write-Host '登录自启：已开启' }
         else { Write-Host '登录自启：未开启' }
     }
