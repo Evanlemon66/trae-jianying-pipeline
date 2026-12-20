@@ -1154,6 +1154,17 @@ class Runner:
                                creationflags=_NO_WINDOW)
             except Exception as e:
                 return {"stopped": False, "reason": f"终止失败: {e}"}
+        # 剪映用 createprocess + BREAKAWAY 启动，脱离父子进程树，上面的 taskkill /T
+        # 杀不到它（见 _reap_leftover_children 注释）。不补杀的话剪映会继续在后台把
+        # 导出生成完，停止形同虚设（现场：stop_requested 但 artifact 仍有值）。
+        # 这里按镜像名强杀兜底；stop_jianying 内部先查 running()，没剪映则空转返回。
+        try:
+            import jianying_proc
+            jianying_proc.stop_jianying(
+                force=True,
+                log_fn=lambda m: print(f"[runner][stop] {m}", flush=True))
+        except Exception as e:
+            print(f"[runner][stop] 强杀剪映失败（不影响已发出的停止）: {e}", flush=True)
         return {"stopped": True, "pid": pid}
 
     def _terminate_batch_process(self, pid):
