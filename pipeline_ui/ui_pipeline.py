@@ -1088,10 +1088,20 @@ def step_export(workdir, draft_name=None, resolution=None, require_cover=None, c
             prev_metrics = {}
             last_change = time.time()
             last_report = 0.0
+            _cleanup_logged = False
             while True:
                 if proc.poll() is not None:
                     break
-                cur = _export_stall_metrics(_read_export_progress(), output_path)
+                _prog = _read_export_progress()
+                # 导出已完成（progress.json done=True）但子进程仍在收尾（关剪映，走 UIA，
+                # 当前桌面 UIA 退化时可达数十秒）。robust_auto_export 的 stdout 被重定向
+                # 到 export_child_*.log，不进本进程 stdout，所以这段时间 Console 的
+                # last_line 会停在导出完成前、前端看似卡住——补一条收尾提示（只打一次）。
+                if (not _cleanup_logged and _prog.get('done')
+                        and proc.poll() is None):
+                    _cleanup_logged = True
+                    dprint("  导出完成，正在收尾：关闭剪映（UIA 操作，可能耗时数十秒）…")
+                cur = _export_stall_metrics(_prog, output_path)
                 if any(prev_metrics.get(k) != cur[k] for k in cur):
                     last_change = time.time()
                 prev_metrics = cur

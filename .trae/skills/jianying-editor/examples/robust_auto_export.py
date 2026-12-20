@@ -2375,6 +2375,10 @@ def run(draft_name, output_path, move_output=False, expected_duration=None,
     #    单份导出：回首页后 WM_CLOSE 关闭，保持"用完就关"。
     #    回首页失败时关实例兜底，下一次导出重新拉起一个干净的。
     #    失败都不影响导出结果（成品已落盘校验）。
+    # 收尾要走 UIA（回首页/关剪映），当前桌面 UIA 退化时单次探测可达数十秒；
+    # 必须写一条 flow 落盘，否则 Console 的 last_line 会一直停在「搬运归位完成」，
+    # 前端看似卡住没结束（实际在静默收尾）。
+    _flow("成品已归位，正在收尾：返回首页并关闭剪映（UIA 操作，可能耗时数十秒）…")
     home_ok = False
     try:
         exporter.switch_to_home()
@@ -2395,6 +2399,7 @@ def run(draft_name, output_path, move_output=False, expected_duration=None,
             dprint("⚠️ 回首页失败，已关闭实例；下一份导出会重新拉起")
         except Exception as e:
             dprint(f"⚠️ 回首页失败且关闭实例失败，下一份可能受影响: {e}")
+    _flow("✅ 收尾完成（剪映已关闭/已回首页）")
 
 def subtitle_gate(draft_name, roots=None):
     """缺字幕导出闸门：返回 cover_job 的缺字幕集号（空列表=放行）。
