@@ -394,10 +394,14 @@
     try {
       await API.envAction({ action: "console.restart" });
     } catch (err) {
-      btn.disabled = false;
-      btn.textContent = label;
-      toast(err.message || String(err), "err");
-      return;
+      // 带 status 的是服务端明确拒绝（409/500）；没有 status 说明请求途中
+      // 被重启打断，服务其实已经在重启，继续轮询等它回来即可。
+      if (err && err.status) {
+        btn.disabled = false;
+        btn.textContent = label;
+        toast(err.message || String(err), "err");
+        return;
+      }
     }
     toast("已请求重启，等待服务恢复…", "info");
     const startedAt = Date.now();

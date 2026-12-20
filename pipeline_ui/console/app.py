@@ -16,6 +16,7 @@ import os
 import re
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -46,6 +47,31 @@ _BOOT_TS = round(time.time(), 3)   # 本进程启动时刻，/api/health 用它�
 
 _UPLOAD_MAX = 20 * 1024 * 1024
 _IMG_EXT = {".png", ".jpg", ".jpeg", ".webp"}
+
+
+def _supervisor_alive():
+    """supervisor 是否真的活着（不只是锁文件还在）。
+
+    锁文件只在 supervisor 正常退出时删除；它被强杀时会留下残骸，
+    此时写 restart.flag 没人消费，必须提前拒绝，避免「点了没反应」。
+    """
+    lock = os.path.join(paths.CONSOLE_ROOT, "supervisor.json")
+    try:
+        with open(lock, encoding="utf-8-sig") as fh:
+            pid = int(json.load(fh).get("pid") or 0)
+    except (OSError, ValueError, TypeError):
+        return False
+    if not pid:
+        return False
+    try:
+        import psutil
+    except ImportError:
+        return True   # 没有 psutil 时退回「锁文件在即认为守护中」
+    try:
+        cmd = " ".join(psutil.Process(pid).cmdline())
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return False
+    return "console_supervisor" in cmd
 
 
 def _cover_warnings(w, h):
@@ -855,21 +881,36 @@ class Handler(BaseHTTPRequestHandler):
             res["detail"] = "迁移完成" if res["changes"] else "无需迁移"
             return self._json(res)
         if action == "console.restart":
-            # 重启由 supervisor 执行：这里只落 restart.flag，守护进程发现标记后
-            # 结束当前进程并按当前环境重新拉起。没有 supervisor 时标记无人消费，
-            # 直接拒绝而不是给一个「点了没反应」的假成功。
+            # 重启由 supervisor 执行：这里落 restart.flag，守护进程发现标记后
+            # 结束当前进程并用当前解释器重新拉起。三种情况提前拒绝，避免
+            # 「点了没反应」或默默打断正在干活的进程。
             run = RUNNER.snapshot().get("run")
             if run and run.get("status") in ("running", "queued"):
                 return self._err("有剪辑任务在跑，重启会中断任务；请先停止或等它结束", 409)
-            if not os.path.exists(os.path.join(paths.CONSOLE_ROOT, "supervisor.json")):
-                return self._err("当前 Console 不是由 supervisor 守护启动，无法自动重启；"
-                                 "请关闭后重新运行启动器", 409)
-            flag = os.path.join(paths.CONSOLE_ROOT, "restart.flag")
+            if envinit.is_busy():
+                return self._err("依赖安装正在进行，重启会中断安装；请等它结束或先停止安装", 409)
             try:
-                with open(flag, "w", encoding="utf-8") as fh:
-                    fh.write("%.0f\n" % time.time())
-            except OSError as exc:
-                return self._err(f"写入重启标记失败：{exc}", 500)
+                import ui_admission
+                if ui_admission.collect().get("running"):
+                    return self._err("UI 准入校准正在运行，重启会中断校准；请等它结束或先停止", 409)
+            except Exception:
+                pass   # 准入状态读不到时不因此拒绝重启
+            if not _supervisor_alive():
+                return self._err("当前 Console 不是由 supervisor 守护启动（或守护进程已退出），"
+                                 "无法自动重启；请关闭后重新运行启动器", 409)
+            flag = os.path.join(paths.CONSOLE_ROOT, "restart.flag")
+
+            def _touch_flag():
+                # 先把响应回给前端，再落标记：supervisor 每 2 秒轮询一次，
+                # 若先写标记，极端情况下进程会在回包前被杀，前端只看到网络错误。
+                time.sleep(0.4)
+                try:
+                    with open(flag, "w", encoding="utf-8") as fh:
+                        fh.write("%.0f\n" % time.time())
+                except OSError:
+                    pass
+
+            threading.Thread(target=_touch_flag, daemon=True).start()
             return self._json({"ok": True, "requested": True,
                                "detail": "已请求重启，服务将在数秒内自动重启"})
         return self._err(f"未知动作: {action}", 400)
