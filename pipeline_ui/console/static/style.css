@@ -1344,6 +1344,8 @@ body.dialog-open { overflow: hidden; }
 .env-service-card .switch-row { max-width: 560px; }
 .env-service-card .switch-row .tag { margin-left: auto; }
 .env-service-card .hint { margin-top: var(--sp-2); word-break: break-all; }
+.service-stop-row { display: flex; align-items: center; flex-wrap: wrap; gap: var(--sp-2); margin-top: var(--sp-3); }
+.service-stop-row .hint { margin-top: 0; flex: 1 1 320px; word-break: normal; }
 
 /* ── 环境页：环境预设编辑器（整页宽） ───────────────────────────── */
 #env-dep-groups, #env-jianying-groups { scroll-margin-top: 72px; }
