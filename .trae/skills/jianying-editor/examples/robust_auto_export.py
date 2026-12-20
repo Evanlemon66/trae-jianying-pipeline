@@ -2300,6 +2300,44 @@ def run(draft_name, output_path, move_output=False, expected_duration=None,
         exporter.open_draft(draft_name)
         _flow("已进入编辑页")
 
+    # 2.4 导出前闸门：必须先确认停在编辑页，否则后续导出与产物检查必然失败。
+    #     3 次机会：不在编辑页就回首页重开草稿；3 次都不行则重启一次剪映再检查，
+    #     重启后仍进不去编辑页才中止导出。
+    def _on_edit_page():
+        try:
+            return bool(exporter.is_edit_page())
+        except Exception:
+            return False
+
+    _reached_edit = _on_edit_page()
+    for _attempt in range(1, 4):
+        if _reached_edit:
+            break
+        dprint(f"⚠️ 导出前检查：当前不在编辑页（第 {_attempt}/3 次），重新打开草稿 {draft_name} ...")
+        _flow(f"导出前检查：不在编辑页，重开草稿（{_attempt}/3）")
+        try:
+            exporter.switch_to_home()
+        except Exception as _e:
+            dprint(f"⚠️ 回首页失败，仍尝试重开草稿: {_e}")
+        exporter.open_draft(draft_name)
+        _reached_edit = _on_edit_page()
+
+    if not _reached_edit:
+        dprint("⚠️ 导出前检查：3 次重开草稿仍未进入编辑页，重启剪映后再检查一次 ...")
+        _flow("导出前检查：3 次未进编辑页，重启剪映后重试")
+        try:
+            ok = _get_manager(exporter).ensure_for_export(force_clean=True)
+        except Exception as e:
+            raise Exception(f"导出前检查：重启剪映失败（{e}），已中止导出")
+        if not ok:
+            raise Exception("导出前检查：重启剪映后未能停在可交互首页，已中止导出")
+        _rebind_from_manager(exporter)
+        exporter.open_draft(draft_name)
+        if not _on_edit_page():
+            raise Exception("导出前检查：重启剪映后仍未进入编辑页，已中止导出")
+        dprint("✅ 导出前检查：重启剪映后已进入编辑页")
+        _flow("导出前检查：重启剪映后已进入编辑页")
+
     # 2.5 磁盘预检（移植自老脚本）：目标盘余量不足预估成品 1.2 倍时直接拒绝启动
     _check_disk_space(output_path, expected_duration)
 
