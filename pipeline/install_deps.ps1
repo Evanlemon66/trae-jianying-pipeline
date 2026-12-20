@@ -39,7 +39,9 @@ param(
     [switch]$SkipModels,
     [switch]$SkipPlaywrightBrowser,
     [switch]$SkipWhisperWarmup,
-    [switch]$IncludeTest                       # 额外安装 requirements-dev.txt（pytest 等），仅开发/验证用
+    [switch]$IncludeTest,                      # 额外安装 requirements-dev.txt（pytest 等），仅开发/验证用
+    [switch]$BootstrapOnly,                    # 只确保 Python 3.12 + venv 存在（Console 首次启动引导），不装依赖
+    [switch]$UiOnly                            # 仅 UI 自动化依赖：跳过 torch/funasr/Ollama/模型/Chromium，保留 ffmpeg
 )
 
 $ErrorActionPreference = "Stop"
@@ -300,6 +302,12 @@ foreach ($k in $envMap.Keys) {
 & $Py @PyPre -m pip config set global.cache-dir $dirs.pipcache | Out-Null
 Ok "pip cache-dir -> $($dirs.pipcache)"
 
+# 引导模式：仅确保 Python 3.12 + venv 就绪，不安装任何依赖（Console supervisor 首次启动用）
+if ($BootstrapOnly) {
+    Ok "引导完成：Python 3.12 + venv 就绪（未安装依赖，请在 Console 环境页安装）"
+    exit 0
+}
+
 # ============================================================
 Step 3 $TOTAL "安装 torch / torchaudio（$TorchChannel）"
 # ============================================================
@@ -337,7 +345,20 @@ else:
     ok = True
 print("TORCH_OK" if ok else ("TORCH_MISS cuda=" + (have or "none") + " want=" + want))
 '@
+# torch 探测会 import torch；venv 里缺 numpy 时 PyTorch 会向 stderr 写
+# "Failed to initialize NumPy" 警告，而本脚本是 Stop 模式，stderr 会被 2>&1
+# 变成终止性错误（空 venv 首次安装必踩）。先确保 numpy 就位（与 requirements 同版本），
+# 并在探测期间临时放宽错误策略，避免任何原生命令 stderr 噪声打断安装。
+if ($UiOnly) {
+    Warn "跳过 torch / torchaudio（-UiOnly：界面自动化不需要）"
+    $summary += "torch: skipped (-UiOnly)"
+} else {
+& $Py @PyPre -m pip install "numpy==2.2.4" @pipIdx
+if ($LASTEXITCODE -ne 0) { throw "numpy 预装失败" }
+$savedEap = $ErrorActionPreference
+$ErrorActionPreference = 'Continue'
 $torchState = (($torchProbe | & $Py @PyPre - $TorchChannel 2>&1) -join " ")
+$ErrorActionPreference = $savedEap
 if ($torchState -match "TORCH_OK") {
     Ok "torch / torchaudio 已满足 $TorchChannel，跳过 pip 重装"
 } else {
@@ -350,11 +371,76 @@ if ($torchState -match "TORCH_OK") {
     if ($LASTEXITCODE -ne 0) { throw "torch 安装失败" }
 }
 & $Py @PyPre -c "import torch; print('  torch', torch.__version__, '| cuda:', torch.cuda.is_available())"
+}
 
 # ============================================================
-Step 4 $TOTAL "安装 requirements.txt 全部 Python 包"
+Step 4 $TOTAL "预装 funasr-onnx 并打元数据补丁（先于 requirements 解析）"
+# ============================================================
+if ($UiOnly) {
+    Info "跳过 funasr-onnx 预装与元数据补丁（-UiOnly 不含 ASR 依赖）"
+} else {
+# funasr-onnx 0.4.x 的 wheel 元数据把 numpy 钉在 <=1.26.4，与 requirements 的
+# numpy==2.2.4 在解析阶段直接死锁（ResolutionImpossible）。历史系统 Python 因
+# 早已装好并打过补丁才没暴露；空 venv 必须先 --no-deps 装上它、补齐运行时依赖、
+# 打补丁，否则下面的 pip install -r 永远走不到补丁步骤。
+$FaVersion = "0.4.3"
+& $Py @PyPre -m pip install --no-deps "funasr-onnx==$FaVersion" @pipIdx
+if ($LASTEXITCODE -ne 0) { throw "funasr-onnx 预装失败" }
+& $Py @PyPre -m pip install "numpy==2.2.4" librosa onnxruntime scipy kaldi-native-fbank PyYAML jieba sentencepiece @pipIdx
+if ($LASTEXITCODE -ne 0) { throw "funasr-onnx 运行时依赖安装失败" }
+Ok "funasr-onnx $FaVersion 及其运行时依赖就绪"
+
+# 必须用 Python 以 utf-8 读写，禁止 PowerShell 重写 METADATA（BOM 会被破坏导致 pip show 崩溃）
+$patchCode = @'
+import importlib.metadata, pathlib, sys
+dist = None
+for d in importlib.metadata.distributions():
+    # 分发名实际是 funasr_onnx（下划线），必须归一化后再比较，否则永远匹配不到
+    name = (d.metadata.get("Name") or "").lower().replace("_", "-")
+    if name == "funasr-onnx":
+        dist = d; break
+if dist is None:
+    print("funasr-onnx 未安装，跳过补丁"); sys.exit(0)
+meta = pathlib.Path(dist._path) / "METADATA"
+text = meta.read_text(encoding="utf-8")
+old_pins = ["Requires-Dist: numpy<=1.26.4", "Requires-Dist: numpy (<=1.26.4)"]
+patched = False
+for pin in old_pins:
+    if pin in text:
+        text = text.replace(pin, "Requires-Dist: numpy (>=2.0,<2.5)")
+        patched = True
+if patched:
+    meta.write_text(text, encoding="utf-8")
+    print(f"已打补丁: {meta}")
+else:
+    print("无需补丁（pin 已是新值或格式不同）: " + str(meta))
+'@
+$patchCode | & $Py @PyPre -
+}
+
+# ============================================================
+Step 5 $TOTAL "安装 requirements.txt 全部 Python 包"
 # ============================================================
 $reqFile = Join-Path $PSScriptRoot "..\requirements.txt"
+$reqLabel = "requirements.txt"
+if ($UiOnly) {
+    # 与 envinit 的 UI 安装共用同一份过滤清单，避免两处漂移
+    $skipNames = @('demucs', 'faster-whisper', 'funasr-onnx', 'videocaptioner',
+        'audio-separator', 'pyloudnorm', 'silero-vad', 'torch', 'torchaudio')
+    $uiLines = @()
+    foreach ($line in (Get-Content $reqFile -Encoding UTF8)) {
+        $spec = ($line -split '#', 2)[0].Trim()
+        if (-not $spec) { continue }
+        $name = ($spec -split '[<>=!~\[]', 2)[0].Trim().ToLower()
+        if ($skipNames -contains $name) { continue }
+        $uiLines += $spec
+    }
+    if (-not $uiLines) { throw "requirements.txt 中未找到 UI 依赖" }
+    $reqFile = Join-Path $env:TEMP 'trae_ui_requirements.txt'
+    Set-Content -Path $reqFile -Value $uiLines -Encoding UTF8
+    $reqLabel = "UI 依赖清单（已剔除 AI 大包 / torch）"
+    Info "UI 模式：requirements 过滤后 $($uiLines.Count) 项"
+}
 # 版本校验：requirements.txt 里所有 `==` 定版均已装且版本一致 → 跳过 pip
 $reqProbe = @'
 import importlib.metadata as md, re, sys
@@ -380,47 +466,19 @@ print("REQ_OK" if not miss else "REQ_MISS " + " | ".join(miss))
 '@
 $reqState = (($reqProbe | & $Py @PyPre - $reqFile 2>&1) -join " ")
 if ($reqState -match "REQ_OK") {
-    Ok "requirements.txt 全部版本已满足，跳过 pip install"
+    Ok "$reqLabel 全部版本已满足，跳过 pip install"
 } else {
     Info "待补齐：$reqState"
     & $Py @PyPre -m pip install -r $reqFile @pipIdx
-    if ($LASTEXITCODE -ne 0) { throw "requirements.txt 安装失败" }
-    Ok "requirements.txt 安装完成"
+    if ($LASTEXITCODE -ne 0) { throw "$reqLabel 安装失败" }
+    Ok "$reqLabel 安装完成"
 }
-
-# ============================================================
-Step 5 $TOTAL "funasr-onnx 元数据补丁（numpy pin 过时会引发 pip 纠正性降级）"
-# ============================================================
-# 必须用 Python 以 utf-8 读写，禁止 PowerShell 重写 METADATA（BOM 会被破坏导致 pip show 崩溃）
-$patchCode = @'
-import importlib.metadata, pathlib, sys
-dist = None
-for d in importlib.metadata.distributions():
-    if (d.metadata.get("Name") or "").lower() == "funasr-onnx":
-        dist = d; break
-if dist is None:
-    print("funasr-onnx 未安装，跳过补丁"); sys.exit(0)
-meta = pathlib.Path(dist._path) / "METADATA"
-text = meta.read_text(encoding="utf-8")
-old_pins = ["Requires-Dist: numpy<=1.26.4", "Requires-Dist: numpy (<=1.26.4)"]
-patched = False
-for pin in old_pins:
-    if pin in text:
-        text = text.replace(pin, "Requires-Dist: numpy (>=2.0,<2.5)")
-        patched = True
-if patched:
-    meta.write_text(text, encoding="utf-8")
-    print(f"已打补丁: {meta}")
-else:
-    print("无需补丁（pin 已是新值或格式不同）: " + str(meta))
-'@
-$patchCode | & $Py @PyPre -
 
 # ============================================================
 Step 6 $TOTAL "Playwright Chromium 浏览器（web_recorder 用）"
 # ============================================================
-if ($SkipPlaywrightBrowser) {
-    Warn "跳过（-SkipPlaywrightBrowser）"
+if ($UiOnly -or $SkipPlaywrightBrowser) {
+    Warn $(if ($UiOnly) { "跳过（-UiOnly：界面自动化不需要 web_recorder）" } else { "跳过（-SkipPlaywrightBrowser）" })
 } else {
     & $Py @PyPre -m playwright install chromium
     if ($LASTEXITCODE -eq 0) { Ok "chromium 就绪" } else { Warn "chromium 安装失败，可稍后手动: python -m playwright install chromium" }
@@ -474,8 +532,8 @@ $summary += "ffmpeg: $ffmpegReady"
 # ============================================================
 Step 8 $TOTAL "Ollama + 本地翻译兜底模型（$OllamaModel）"
 # ============================================================
-if ($SkipOllama -or $OllamaModel -eq "none") {
-    Warn "跳过 Ollama（翻译兜底链将缺少本地一层）"
+if ($UiOnly -or $SkipOllama -or $OllamaModel -eq "none") {
+    Warn $(if ($UiOnly) { "跳过 Ollama（-UiOnly 不含翻译链路）" } else { "跳过 Ollama（翻译兜底链将缺少本地一层）" })
 } else {
     $ollama = Get-Command ollama -ErrorAction SilentlyContinue
     if (-not $ollama) {
@@ -524,7 +582,7 @@ print(f"  presets.json translate.ollama.model: {old} -> {model}")
         }
     }
 }
-$summary += "Ollama: $(if ($SkipOllama -or $OllamaModel -eq 'none') {'skipped'} else {$OllamaModel})"
+$summary += "Ollama: $(if ($UiOnly -or $SkipOllama -or $OllamaModel -eq 'none') {'skipped'} else {$OllamaModel})"
 
 # ============================================================
 Step 9 $TOTAL "模型权重下载（Paraformer + demucs + whisper）"
@@ -540,8 +598,8 @@ function Save-ModelFile($url, $dst, $minKB = 1) {
     Fail "下载失败: $url"; return $false
 }
 
-if ($SkipModels) {
-    Warn "跳过模型下载（-SkipModels）"
+if ($UiOnly -or $SkipModels) {
+    Warn $(if ($UiOnly) { "跳过模型权重（-UiOnly 不做字幕/人声分离）" } else { "跳过模型下载（-SkipModels）" })
 } else {
     # --- Paraformer int8 + Fsmn VAD（ModelScope 国内 CDN）---
     $msBase = "https://modelscope.cn/models"
@@ -588,7 +646,7 @@ print(f"tokens.json -> tokens.txt ({len(tokens)} 行)")
         if ($LASTEXITCODE -ne 0) { Warn "whisper 预热失败，首次运行时会自动下载（GPU 加载失败时 pipeline 自动回退 CPU）" }
     }
 }
-$summary += "Models: $(if ($SkipModels) {'skipped'} else {"paraformer+vad / demucs / whisper $WhisperModel"})"
+$summary += "Models: $(if ($UiOnly -or $SkipModels) {'skipped'} else {"paraformer+vad / demucs / whisper $WhisperModel"})"
 
 # ============================================================
 Step 9b $TOTAL "测试依赖 requirements-dev.txt（默认跳过，-IncludeTest 才装）"
@@ -614,10 +672,15 @@ Step 10 $TOTAL "验证汇总"
 # ============================================================
 $checkCode = @'
 import importlib.util, shutil, os
+ui_only = os.environ.get("UI_ONLY") == "1"
 mods = ["torch", "demucs", "faster_whisper", "funasr_onnx", "videocaptioner",
         "audio_separator", "numpy", "PIL", "uiautomation", "playwright", "psutil",
         "requests", "cv2", "imageio", "websockets", "edge_tts", "pymediainfo", "pynput",
         "pyautogui", "plyer", "rapidocr_onnxruntime"]
+if ui_only:
+    # -UiOnly 只保证界面自动化链路，AI 大包/浏览器缺失属预期，不计入失败
+    mods = [m for m in mods if m not in ("torch", "demucs", "faster_whisper", "funasr_onnx",
+                                         "videocaptioner", "audio_separator", "playwright")]
 bad = 0
 for m in mods:
     ok = importlib.util.find_spec(m) is not None
@@ -627,13 +690,16 @@ for exe in ["ffmpeg", "ffprobe"]:
     p = shutil.which(exe)
     print(("  [OK] " if p else "  [MISS] ") + exe + (f" -> {p}" if p else "（重开终端后生效）"))
     if not p: bad += 1
-import torch
-print(f"  torch.cuda.is_available() = {torch.cuda.is_available()}")
-para = os.environ.get("PARA_HOME", "")
-for rel in [r"iic_onnx\model_quant.onnx", r"iic_onnx\tokens.txt", r"iic_onnx\am.mvn", r"iic_onnx\config.yaml",
-            r"vad_onnx\model_quant.onnx", r"vad_onnx\am.mvn", r"vad_onnx\config.yaml"]:
-    p = os.path.join(para, rel)
-    print(("  [OK] " if os.path.exists(p) else "  [MISS] ") + p)
+if ui_only:
+    print("  [INFO] torch / demucs / funasr / whisper 已按 -UiOnly 跳过（需要 AI 链路时再跑全量安装）")
+else:
+    import torch
+    print(f"  torch.cuda.is_available() = {torch.cuda.is_available()}")
+    para = os.environ.get("PARA_HOME", "")
+    for rel in [r"iic_onnx\model_quant.onnx", r"iic_onnx\tokens.txt", r"iic_onnx\am.mvn", r"iic_onnx\config.yaml",
+                r"vad_onnx\model_quant.onnx", r"vad_onnx\am.mvn", r"vad_onnx\config.yaml"]:
+        p = os.path.join(para, rel)
+        print(("  [OK] " if os.path.exists(p) else "  [MISS] ") + p)
 # --- 画像声明组件校验 ---
 import json, glob, subprocess
 prof_path = os.environ.get("PROFILE_PATH", "_env_profile.json")
@@ -642,7 +708,7 @@ try:
 except Exception:
     prof = {}
     print("  [WARN] _env_profile.json 缺失，跳过画像组件校验")
-if prof:
+if prof and not ui_only:
     ckpts = glob.glob(os.path.join(torch.hub.get_dir(), "checkpoints", "*.th"))
     ok = len(ckpts) >= 1
     print(("  [OK] " if ok else "  [MISS] ") + f"demucs 权重缓存 ({len(ckpts)} 个文件, {torch.hub.get_dir()})")
@@ -686,6 +752,7 @@ print(f"EXIT_BAD={bad}")
 '@
 $env:PARA_HOME = Join-Path $DepsRoot "models\paraformer"
 $env:PROFILE_PATH = $profilePath
+$env:UI_ONLY = if ($UiOnly) { '1' } else { '0' }
 $checkOut = $checkCode | & $Py @PyPre -
 $checkOut | ForEach-Object { Write-Host $_ }
 $badCount = 0
@@ -701,8 +768,13 @@ if ($badCount -gt 0) {
 }
 Write-Host ""
 Info "后续手工事项："
-Write-Host "  1. pipeline\presets.json 填入智谱 GLM-4-Flash API key（translate.providers，翻译主链路，免费）: https://open.bigmodel.cn/"
-Write-Host "  2. 确认 presets.json 的 translate.ollama.model 与本机已拉取模型一致（当前选择: $OllamaModel）"
-Write-Host "  3. 剪映 5.9 需位于 skill 约定路径；导出 UI 自动化使用 5.9 版 JianyingPro.exe"
+if ($UiOnly) {
+    Write-Host "  1. UI 自动化链路已就绪；需要命令行字幕/人声分离/翻译时，再跑一次全量安装"
+    Write-Host "  2. 剪映 5.9 需位于 skill 约定路径；导出 UI 自动化使用 5.9 版 JianyingPro.exe"
+} else {
+    Write-Host "  1. pipeline\presets.json 填入智谱 GLM-4-Flash API key（translate.providers，翻译主链路，免费）: https://open.bigmodel.cn/"
+    Write-Host "  2. 确认 presets.json 的 translate.ollama.model 与本机已拉取模型一致（当前选择: $OllamaModel）"
+    Write-Host "  3. 剪映 5.9 需位于 skill 约定路径；导出 UI 自动化使用 5.9 版 JianyingPro.exe"
+}
 Write-Host ""
 Ok "Done!"

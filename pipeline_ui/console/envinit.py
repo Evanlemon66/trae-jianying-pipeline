@@ -2019,33 +2019,33 @@ try {
   Write-Host '===== 3/3 主安装（普通权限）====='
   $r3 = Invoke-Child $main @() $stdout
   if ($r3.stopped) { Set-Content -Path $exitFile -Value 'stopped' -Encoding ascii }
-  else { Set-Content -Path $exitFile -Value ([string]$r3.code) -Encoding ascii }
+  else {
+    Set-Content -Path $exitFile -Value ([string]$r3.code) -Encoding ascii
+    # 安装成功：通知 supervisor 用新环境（venv）重启服务，无需用户手动重启
+    if ($r3.code -eq 0) {
+      New-Item -ItemType File -Force -Path (Join-Path $repo 'pipeline_ui\_console\restart.flag') | Out-Null
+    }
+  }
 } catch {
   Set-Content -Path $exitFile -Value ('wrapper-error: ' + $_.Exception.Message) -Encoding utf8
 }
 """
 
-# UI 依赖安装：只装 requirements.txt 里的界面自动化基础包，跳过 AI 大包/模型/Chromium
-_UI_REQ_SKIP = {
-    "demucs", "faster-whisper", "funasr-onnx", "videocaptioner",
-    "audio-separator", "pyloudnorm", "silero-vad", "torch", "torchaudio",
-}
-
+# UI 依赖安装统一走 install_deps.ps1 -UiOnly（含 ffmpeg），过滤清单只维护一份
 _UI_WRAPPER = r"""$ErrorActionPreference = 'Continue'
 $env:PYTHONUTF8 = '0'
 $env:PYTHONIOENCODING = 'gbk:replace'
 $repo = '__REPO__'
 $jobDir = '__JOBDIR__'
-$py = '__PY__'
 $exitFile = Join-Path $jobDir 'exit'
 $stopFlag = Join-Path $jobDir 'stop.flag'
 $out = Join-Path $jobDir 'stdout.log'
 $err = Join-Path $jobDir 'stderr.log'
-$pipArgs = @('-m','pip','install','--no-input','--disable-pip-version-check',__PKGS__)
+$installer = Join-Path $repo 'pipeline\install_deps.ps1'
+$psArgs = @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $installer, '-UiOnly')
 try {
-  Write-Host '===== 安装 UI 依赖（不含 torch / demucs 等 AI 大包）====='
-  Write-Host ('解释器: ' + $py)
-  $p = Start-Process -FilePath $py -ArgumentList $pipArgs -WorkingDirectory $repo `
+  Write-Host '===== 安装 UI 依赖（install_deps.ps1 -UiOnly：含 ffmpeg，不含 torch 等 AI 大包）====='
+  $p = Start-Process -FilePath 'powershell.exe' -ArgumentList $psArgs -WorkingDirectory $repo `
       -RedirectStandardOutput $out -RedirectStandardError $err -PassThru -WindowStyle Hidden
   while (-not $p.HasExited) {
     if (Test-Path $stopFlag) {
@@ -2056,40 +2056,28 @@ try {
     Start-Sleep -Seconds 2
   }
   $p.Refresh()
+  if ($null -eq $p.ExitCode) {
+    # PS 5.1 下 Start-Process -PassThru 的 ExitCode 可能直到 WaitForExit 后才可取
+    try { $p.WaitForExit(5000) | Out-Null } catch { }
+    $p.Refresh()
+  }
   $code = $p.ExitCode
-  if ($null -eq $code) {
-    $tailTxt = ''
-    if (Test-Path $out) { $tailTxt = Get-Content -Path $out -Raw -Encoding Default -ErrorAction SilentlyContinue }
-    if ($tailTxt -match 'Successfully installed' -or $tailTxt -match 'Requirement already satisfied') { $code = 0 } else { $code = 1 }
+  $tailTxt = ''
+  if (Test-Path $out) { $tailTxt = Get-Content -Path $out -Raw -ErrorAction SilentlyContinue }
+  if ($null -eq $code -or $code -ne 0) {
+    # 安装脚本成功收尾固定输出 [OK] Done! 且 EXIT_BAD=0；据此兜住 PS 5.1 的 ExitCode 缺失/误报
+    if ($tailTxt -match 'EXIT_BAD=0' -and $tailTxt -match 'Done!') { $code = 0 }
+    elseif ($null -eq $code) { $code = 1 }
   }
   Set-Content -Path $exitFile -Value ([string]$code) -Encoding ascii
+  # 安装成功：通知 supervisor 用新环境（venv）重启服务，无需用户手动重启
+  if ($code -eq 0) {
+    New-Item -ItemType File -Force -Path (Join-Path $repo 'pipeline_ui\_console\restart.flag') | Out-Null
+  }
 } catch {
   Set-Content -Path $exitFile -Value ('wrapper-error: ' + $_.Exception.Message) -Encoding utf8
 }
 """
-
-
-def _ui_requirements():
-    """从 requirements.txt 过滤出 UI 自动化所需包（去掉注释、AI 大包与 torch）。"""
-    import re as _re
-    path = os.path.join(paths.REPO, "requirements.txt")
-    try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.readlines()
-    except OSError:
-        raise ValueError("读取 requirements.txt 失败")
-    out = []
-    for raw in lines:
-        spec = raw.split("#", 1)[0].strip()
-        if not spec:
-            continue
-        name = _re.split(r"[<>=!~\[]", spec, 1)[0].strip().lower()
-        if name in _UI_REQ_SKIP:
-            continue
-        out.append(spec)
-    if not out:
-        raise ValueError("requirements.txt 中未找到 UI 依赖")
-    return out
 
 
 def _tail(path, lines=400):
@@ -2284,7 +2272,7 @@ def start_install(kind="full"):
 
     提权只发生在 install_deps_admin.ps1（长路径 / VC++ / 缺失 ffmpeg），
     其余 pip / 模型 / Chromium / Ollama 全部在普通权限下完成。
-    kind="ui"：只按 requirements.txt 安装界面自动化基础包，不装 AI 大包/模型。
+    kind="ui"：走 install_deps.ps1 -UiOnly，只装界面自动化基础包 + ffmpeg。
     """
     if kind not in ("full", "ui"):
         raise ValueError("未知的安装类型")
@@ -2297,16 +2285,8 @@ def start_install(kind="full"):
         os.makedirs(d, exist_ok=True)
         wrapper = os.path.join(d, "wrapper.ps1")
         if kind == "ui":
-            # 强制锁定到项目 venv / 3.12，绝不跟着 Console 的启动解释器跑偏
-            py = _resolve_install_python()
-            if py.lower().endswith("pythonw.exe"):
-                py = py[:-len("pythonw.exe")] + "python.exe"
-            pkg_args = ",".join("'" + p.replace("'", "''") + "'"
-                                for p in _ui_requirements())
             content = (_UI_WRAPPER.replace("__REPO__", paths.REPO.replace("'", "''"))
-                                  .replace("__JOBDIR__", d.replace("'", "''"))
-                                  .replace("__PY__", py.replace("'", "''"))
-                                  .replace("__PKGS__", pkg_args))
+                                  .replace("__JOBDIR__", d.replace("'", "''")))
         else:
             content = (_WRAPPER.replace("__REPO__", paths.REPO.replace("'", "''"))
                                .replace("__JOBDIR__", d.replace("'", "''")))
