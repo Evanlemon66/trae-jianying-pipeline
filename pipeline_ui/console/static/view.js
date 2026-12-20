@@ -1705,6 +1705,45 @@
       ${btn(cur + 1, "下一页", cur >= pages)}${sizeSel}</div>`;
   }
 
+  // 归档/清理步骤的机器状态（后端解析 [state] 行得到）
+  const STEP_STATE_TEXT = {
+    done: "完成", already: "已归档", planned: "仅计划",
+    skipped: "跳过", conflict: "冲突", failed: "失败", missing: "缺失"
+  };
+  const STEP_REASON_TEXT = {
+    no_source_dir: "清单无剧集目录",
+    source_missing: "源目录不存在",
+    source_not_under_root: "源目录不在扫描根下",
+    target_exists: "归档池已有同名目录",
+    clean_incomplete: "产物未删净",
+    move_error: "迁移失败",
+    export_lock: "导出锁被占用",
+    no_archive_root: "未配置归档池",
+    profile_unsupported: "不支持按版本归档",
+    archive_root_in_source: "归档池在源目录内",
+    pool_dir_missing: "池内目录丢失",
+    not_recorded: "无清单记录",
+    dry_run: "仅预演"
+  };
+  const MOP_STATUS = {
+    ok: { tone: "ok", text: "成功" },
+    partial: { tone: "warn", text: "未完成" },
+    fail: { tone: "fail", text: "失败" }
+  };
+
+  // 一次执行的全部日志：批量按「草稿 (exit N)」分段
+  function manualLogText(rec) {
+    return ((rec && rec.results) || []).map(function (res) {
+      return "=== " + (res.draft || "") + " (exit " + res.exit_code + ") ===\n"
+        + (res.log_tail || "");
+    }).join("\n\n");
+  }
+
+  function stepStatusOf(s) {
+    return s.status || (s.exit_code == null ? "skipped"
+      : s.exit_code === 0 ? "done" : "failed");
+  }
+
   function manualHistory(rows) {
     const list = rows || [];
     const ACT = { archive: "纯归档", archive_clean: "归档并清理", clean: "清理" };
@@ -1715,25 +1754,31 @@
         <div class="card-body"><p class="hint">暂无记录：在「归档 / 清理」页真实执行后会出现在这里。</p></div>
       </section>`;
     }
-    const body = list.map(function (r) {
-      const ok = r.exit_code === 0;
-      const logTail = (r.results || []).map(function (res) {
-        return "=== " + (res.draft || "") + " (exit " + res.exit_code + ") ===\n"
-          + (res.log_tail || "");
-      }).join("\n\n");
+    const body = list.map(function (r, i) {
+      const status = r.status || (r.exit_code === 0 ? "ok" : "fail");
+      const ok = status === "ok";
+      const badge = MOP_STATUS[status] || MOP_STATUS.fail;
+      const logTail = manualLogText(r);
       const isBatch = Array.isArray(r.drafts) && r.drafts.length > 1;
       const drafts = r.drafts || (r.draft ? [r.draft] : []);
-      const stepTag = function (res, s) {
+      const stepTag = function (s) {
         const name = ({ archive: "归档", clean: "清理" }[s.step] || s.step);
-        const tone = s.exit_code === 0 ? "ok" : s.exit_code == null ? "quiet" : "fail";
-        const prefix = res ? (esc(res.draft) + "·") : "";
-        return `<span class="tag ${tone}">${prefix}${esc(name)}:${s.exit_code == null ? "未执行" : s.exit_code}</span>`;
+        const st = stepStatusOf(s);
+        const tone = (st === "done" || st === "already") ? "ok"
+          : st === "planned" ? "quiet"
+            : st === "skipped" ? "warn" : "fail";
+        const why = STEP_REASON_TEXT[s.reason] || "";
+        const label = (STEP_STATE_TEXT[st] || st) + (why ? "·" + why : "");
+        const tip = s.detail ? ` title="${esc(s.detail)}"` : "";
+        return `<span class="tag ${tone}"${tip}>${esc(name)}:${esc(label)}</span>`;
       };
       const steps = isBatch
-        ? (r.results || []).map(function (res) {
-            return (res.steps || []).map(function (s) { return stepTag(res, s); }).join(" ");
-          }).join(" ")
-        : (r.steps || []).map(function (s) { return stepTag(null, s); }).join(" ");
+        ? `<div class="mop-steps">${(r.results || []).map(function (res) {
+            return `<div class="mop-step-line"><span class="mop-step-draft mono">${esc(res.draft)}</span>`
+              + (res.steps || []).map(stepTag).join(" ")
+              + `</div>`;
+          }).join("")}</div>`
+        : (r.steps || []).map(stepTag).join(" ");
       const opts = [];
       // 三档清理范围：all 连成品 / drafts 连草稿 / inter 只中间
       if (!r.intermediates_only && r.include_drafts) opts.push("连成品清理");
@@ -1743,19 +1788,38 @@
       const draftCell = isBatch
         ? `<details><summary>批量 · ${drafts.length} 部</summary><div class="hint mono py-6">${drafts.map(esc).join("<br>")}</div></details>`
         : esc(r.draft || "-");
-      return `<tr>
+      // 归档未做成时，按钮语义是「补归档」而不是笼统的重新执行
+      const firstSteps = ((r.results || [])[0] || {}).steps || r.steps || [];
+      const arc = firstSteps.filter(function (s) { return s.step === "archive"; })[0];
+      const arcPending = !!arc
+        && ["done", "already", "planned"].indexOf(stepStatusOf(arc)) < 0;
+      const reason = bestFailureReason(r, { log_tail: logTail });
+      return `<tr class="mop-row">
         <td class="mono">${esc(fmtTs(r.ts) || r.ts || "")}</td>
         <td>${draftCell}</td>
         <td>${esc(ACT[r.action] || r.action || "-")}</td>
-        <td><span class="tag ${ok ? "ok" : "fail"}">${ok ? "成功" : "失败"}</span></td>
+        <td><span class="tag ${badge.tone}">${badge.text}</span></td>
         <td>${steps || '<span class="hint">-</span>'}</td>
         <td>${opts.length ? opts.map(function (o) { return `<span class="chip chip-quiet">${esc(o)}</span>`; }).join(" ") : '<span class="hint">-</span>'}</td>
-        <td><details><summary class="hint sum-toggle">${ok ? "日志" : "失败原因"}</summary>${renderLogTail(logTail)}</details></td>
-        <td><button type="button" class="btn btn-secondary btn-sm" data-rerun-manual-op="${esc(r.id)}"${ok ? " disabled" : ""}
-          title="${ok ? "该任务已成功，无需重新执行" : "用本次相同参数跳转到「归档/清理」页并生成 dry-run 计划，确认后重新执行"}">重新执行</button>
+        <td><button type="button" class="btn btn-secondary btn-sm" data-mop-log="${i}"
+          data-mop-log-label="${ok ? "查看日志" : "查看日志 / 失败原因"}"
+          aria-expanded="false" aria-controls="mop-log-${i}">${ok ? "查看日志" : "查看日志 / 失败原因"}</button></td>
+        <td><button type="button" class="btn btn-secondary btn-sm" data-rerun-manual-op="${esc(r.id)}"
+          title="${arcPending ? "归档没有完成：重新生成计划并补做归档（已完成的清理不会重复删）"
+            : ok ? "该任务已成功，无需重新执行"
+              : "用本次相同参数跳转到「归档/清理」页并生成计划，确认后重新执行"}">${arcPending ? "补归档" : "重新执行"}</button>
           <button type="button" class="btn btn-secondary btn-sm" data-del-manual-op="${esc(r.id)}"
           title="删除这条记录（只删记录，不影响已导出的成品与日志）">删除</button></td>
-      </tr>`;
+      </tr>
+      <tr class="mop-detail" id="mop-log-${i}" data-mop-detail="${i}" hidden><td colspan="8">
+        <div class="mop-log-head">
+          <span class="mop-log-title">${ok ? "执行日志" : "失败原因与完整日志"}</span>
+          ${reason ? `<span class="mop-log-err mono">${esc(reason)}</span>` : ""}
+          <span class="hint">${logTail.length} 字符</span>
+          <button type="button" class="btn btn-secondary btn-sm" data-copy-mop-log="${i}">复制日志</button>
+        </div>
+        <div class="mop-log-body" data-mop-log-body="${i}"></div>
+      </td></tr>`;
     }).join("");
     return `<section class="card">
       <div class="card-head"><div><h2 id="manual-history">归档 / 清理记录</h2>
@@ -2208,6 +2272,8 @@
     executeBlock, history, historyDetail, profilePicks, profileHint, externalCard,
     batchHistoryList, batchDetailJobs,
     uiAdmission,
-    guideBanner
+    guideBanner,
+    manualLogText,
+    logTailHtml: renderLogTail
   };
 })();

@@ -292,6 +292,54 @@ def _manual_op_key(rec):
                      ",".join(sorted(str(d) for d in ds))])
 
 
+_LEGACY_SKIP = "[skip] 剧集目录迁移"
+
+
+def _normalize_legacy(rec):
+    """旧记录（当时还没有 [state] 行）补齐归档步骤状态。
+
+    退出码 0 的老记录里，日志出现「[skip] 剧集目录迁移」就说明归档被跳过，
+    这里补成 skipped，否则前端会当成归档已完成，只给「重新执行」而不是「补归档」。
+    """
+    def patch(steps, tail):
+        if not tail or _LEGACY_SKIP not in tail:
+            return
+        for s in steps:
+            if s.get("step") == "archive" and s.get("status") in (None, "", "done"):
+                s["status"] = "skipped"
+                s["reason"] = s.get("reason") or "no_source_dir"
+                s.setdefault("detail", "")
+
+    results = rec.get("results") or []
+    if rec.get("steps"):
+        patch(rec["steps"], " ".join(str((r or {}).get("log_tail") or "") for r in results))
+    for res in results:
+        patch(res.get("steps") or [], str((res or {}).get("log_tail") or ""))
+
+
+def _record_status(rec):
+    """记录级状态：ok / partial（有一步没做成）/ fail。
+
+    旧记录没有步骤状态，只能按退出码看；但「归档被跳过、只清了产物」这种
+    伪成功在旧日志里留有 `[skip] 剧集目录迁移`，也要识别成未完成，
+    否则历史里那几条失败永远显示为「成功」、也无法重新执行。
+    """
+    steps = rec.get("steps") or []
+    if not steps:
+        for res in rec.get("results") or []:
+            steps = res.get("steps") or []
+            if steps:
+                break
+    if rec.get("exit_code") == 0:
+        tails = [str(res.get("log_tail") or "") for res in (rec.get("results") or [])]
+        if any("[skip] 剧集目录迁移" in t for t in tails):
+            return "partial"
+        return "ok"
+    if any(s.get("status") == "done" or s.get("exit_code") == 0 for s in steps):
+        return "partial"
+    return "fail"
+
+
 def _read_manual_ops(limit=100):
     """从 audit.jsonl 读取手工归档/清理执行记录（event==execute），倒序。"""
     if not os.path.isfile(AUDIT_FILE):
@@ -310,6 +358,8 @@ def _read_manual_ops(limit=100):
                 if rec.get("event") != "execute":
                     continue
                 rec["id"] = _manual_op_key(rec)
+                _normalize_legacy(rec)
+                rec["status"] = _record_status(rec)
                 out.append(rec)
     except OSError:
         return []
@@ -374,25 +424,77 @@ def _plan_args(action, draft, *, intermediates_only=False, include_drafts=False,
     return args
 
 
-def _steps_result(action, rc, text):
-    """把一次 CLI 的返回码拆成步骤结论（archive_clean 不再硬绑：archive 失败也跑 clean）。
+_STATE_RE = re.compile(r"^\s*\[state\]\s+([a-z_]+)=([a-z_]+)\s*(.*)$")
+_ERR_LINE_RE = re.compile(r"\[(?:错误|失败|冲突)\]|⛔|Traceback|失败:")
+_STEP_OK = ("done", "already", "planned")
+_STEP_BAD = ("failed", "conflict", "missing")
 
-    2026-12-01 改动前：archive 失败会「跳过清理」，clean_rc=None。
-    改动后：clean 永远独立执行（有独立校验，不会误删），所以：
-      - archive_rc = rc（archive 会把 rc 拉高）；
-      - clean_rc = rc if text 显示 clean 失败，否则 0（clean 本身退出码不会拉高整体）。
+
+def _parse_states(text):
+    """解析 CLI 的 `[state] archive=skipped reason=... detail=...` 行。
+
+    归档到底做没做，只认这行机器可读状态；中文日志仅用于人读与失败原因展示。
     """
-    if action != "archive_clean":
-        return [{"step": action, "exit_code": rc}]
-    # archive 子命令把整体 rc 拉高；clean 失败才会有显式「失败」标记。
-    # 清理未删净时 manual_archive 会打印「[中止] 仍有产物未删除成功…」，这也要算
-    # 清理失败，否则前端会把失败的清理步骤显示成成功。
-    clean_failed = ("清理失败" in text) or ("[FAIL]" in text and "清理" in text) \
-        or ("仍有产物未删除成功" in text)
-    archive_rc = rc
-    clean_rc = rc if clean_failed else 0
-    return [{"step": "archive", "exit_code": archive_rc},
-            {"step": "clean", "exit_code": clean_rc}]
+    out = {}
+    for raw in (text or "").splitlines():
+        m = _STATE_RE.match(raw)
+        if not m:
+            continue
+        step, status, rest = m.group(1), m.group(2), (m.group(3) or "").strip()
+        mr = re.search(r"reason=([\w\-]+)", rest)
+        md = re.search(r"detail=(.*)$", rest)
+        out[step] = {"status": status,
+                     "reason": mr.group(1) if mr else "",
+                     "detail": md.group(1).strip() if md else ""}
+    return out
+
+
+def _first_error(text):
+    """取日志里第一条真正的错误行；比末尾截断的 log_tail 更能说明根因。"""
+    for raw in (text or "").splitlines():
+        s = raw.strip()
+        if s and _ERR_LINE_RE.search(s):
+            return s
+    return ""
+
+
+def _steps_result(action, rc, text):
+    """把一次 CLI 的返回码 + [state] 行拆成步骤结论。
+
+    2026-12-21 改动前：无 source_dir 时 archive 只打印「本次只执行清理」却
+    返回 0，Console 把它记成整体成功，「重新执行」也被禁用——归档没做、
+    清理做了，记录上看不出来。现在每个步骤各自带 status/reason：
+      done / already / planned = 达成；skipped / conflict / failed = 未达成。
+    有步骤未达成的记录整体退出码不为 0，从而可被「重新执行」。
+    """
+    order = ["archive", "clean"] if action == "archive_clean" else [action]
+    states = _parse_states(text)
+    steps = []
+    for name in order:
+        st = states.get(name)
+        if st is None:
+            # 旧版 CLI 没有状态行：沿用退出码推断（宁严勿松）。
+            steps.append({"step": name, "status": "done" if rc == 0 else "failed",
+                          "reason": "" if rc == 0 else "exit_%s" % rc,
+                          "detail": "", "exit_code": 0 if rc == 0 else (rc or 1)})
+            continue
+        status = st["status"]
+        steps.append({"step": name, "status": status, "reason": st["reason"],
+                      "detail": st["detail"], "exit_code": 0 if status in _STEP_OK
+                      else (rc or 1)})
+    return steps
+
+
+def _overall_rc(rc, steps):
+    """整体退出码：清理成功但归档跳过，也算没完成（返回 1）。"""
+    if rc:
+        return rc
+    for s in steps:
+        if s.get("status") in _STEP_BAD:
+            return 1
+        if s.get("step") == "archive" and s.get("status") == "skipped":
+            return 1
+    return 0
 
 
 def _parse_plan(action, text):
@@ -934,12 +1036,14 @@ class Handler(BaseHTTPRequestHandler):
                               extra_drafts=p.get("extra_drafts") or [], dry_run=False)
             rc, text, cmd = _run_manifest_cli(args)
             steps = _steps_result(p["action"], rc, text)
-            results.append({"draft": d, "exit_code": rc, "steps": steps,
+            eff_rc = _overall_rc(rc, steps)
+            results.append({"draft": d, "exit_code": eff_rc, "steps": steps,
                             "cmd": subprocess.list2cmdline(cmd),
-                            "log_tail": text[-2000:]})
-            log_parts.append("=== %s (exit %d) ===\n%s" % (d, rc, text))
-            if rc and not agg_rc:
-                agg_rc = rc
+                            "error_line": _first_error(text),
+                            "log_tail": text[-20000:]})
+            log_parts.append("=== %s (exit %d) ===\n%s" % (d, eff_rc, text))
+            if eff_rc and not agg_rc:
+                agg_rc = eff_rc
         audit_rec = {"event": "execute", "token": token[:8], "action": p["action"],
                      "intermediates_only": p.get("intermediates_only", False),
                      "include_drafts": p.get("include_drafts", False),
@@ -948,11 +1052,20 @@ class Handler(BaseHTTPRequestHandler):
         if len(drafts) == 1:
             audit_rec["draft"] = drafts[0]
             audit_rec["steps"] = results[0]["steps"] if results else []
+            # 归档这一步的结论单独落审计：跳过的原因不再只活在日志里。
+            arc = next((s for s in (results[0]["steps"] if results else [])
+                        if s.get("step") == "archive"), None)
+            if arc:
+                audit_rec["archive_state"] = {"state": arc.get("status", ""),
+                                              "reason": arc.get("reason", ""),
+                                              "detail": arc.get("detail", "")}
+            audit_rec["error_line"] = results[0].get("error_line", "") if results else ""
         _audit(audit_rec)
         first = results[0] if results else {}
         single = len(drafts) == 1
         return self._json({
             "exit_code": agg_rc, "log": "\n".join(log_parts),
+            "status": _record_status({"exit_code": agg_rc, "results": results}),
             "action": p["action"], "draft": drafts[0], "drafts": drafts,
             "extra_drafts": p.get("extra_drafts") or [],
             "include_drafts": bool(p.get("include_drafts")),

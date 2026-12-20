@@ -1498,6 +1498,36 @@ body.col-resizing, body.col-resizing * { cursor: col-resize !important; user-sel
 .log-keep { color: var(--ok); }
 .log-warn { color: var(--warn); }
 
+/* ── 归档/清理记录：日志整宽行展开 ─────────────────────────────────
+   日志塞进窄列只能看几个字，改成点开后在本行下方插入跨全表宽的详情行。 */
+.mop-detail[hidden] { display: none; }
+.mop-detail > td {
+  padding: var(--sp-3) var(--sp-4);
+  white-space: normal; overflow-wrap: anywhere;
+  background: var(--panel);
+  border-top: 1px dashed var(--border);
+}
+.mop-detail .log-tail { max-height: 460px; margin-top: var(--sp-15); }
+.mop-log-head {
+  display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--sp-2);
+}
+.mop-log-title {
+  font-size: var(--fs-xs); font-weight: var(--fw-bold);
+  letter-spacing: .04em; text-transform: uppercase; color: var(--muted);
+}
+.mop-log-err { flex: 1 1 260px; min-width: 0; color: var(--danger); font-size: var(--fs-xs); }
+/* 批量执行的步骤结论：每部一行，避免一长串草稿名把表格撑到屏幕外 */
+.mop-steps { max-width: 560px; white-space: normal; }
+.mop-step-line {
+  display: flex; flex-wrap: wrap; align-items: baseline;
+  gap: var(--sp-1) var(--sp-15); margin-bottom: 2px;
+}
+.mop-step-line:last-child { margin-bottom: 0; }
+.mop-step-draft {
+  flex: 0 1 auto; max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  color: var(--muted); font-size: var(--fs-xs);
+}
+
 /* ── 状态栏可点击胶囊（服务 / 任务 / 导出锁）─────────────────────── */
 .sb-link {
   padding: var(--sp-05) var(--sp-15); margin: -2px -2px;

@@ -1924,6 +1924,41 @@
           }
           return;
         }
+        // 归档/清理记录：日志改为整宽行展开（原来挤在窄列里根本看不全）
+        const mopLog = e.target.closest("[data-mop-log]");
+        if (mopLog) {
+          const idx = parseInt(mopLog.dataset.mopLog, 10);
+          const detail = document.querySelector('[data-mop-detail="' + idx + '"]');
+          if (!detail) return;
+          const opening = detail.hasAttribute("hidden");
+          if (opening) {
+            const box = detail.querySelector("[data-mop-log-body]");
+            if (box && !box.dataset.loaded) {
+              const rec = (state.manualHistory || [])[idx] || {};
+              box.innerHTML = window.View.logTailHtml(window.View.manualLogText(rec));
+              box.dataset.loaded = "1";
+            }
+            detail.removeAttribute("hidden");
+          } else {
+            detail.setAttribute("hidden", "");
+          }
+          mopLog.setAttribute("aria-expanded", opening ? "true" : "false");
+          mopLog.textContent = opening ? "收起日志"
+            : (mopLog.dataset.mopLogLabel || "查看日志");
+          return;
+        }
+        const mopCopy = e.target.closest("[data-copy-mop-log]");
+        if (mopCopy) {
+          const idx = parseInt(mopCopy.dataset.copyMopLog, 10);
+          const rec = (state.manualHistory || [])[idx] || {};
+          try {
+            await navigator.clipboard.writeText(window.View.manualLogText(rec));
+            toast("已复制本次执行日志", "ok");
+          } catch (err) {
+            toast("复制失败：" + err.message, "err");
+          }
+          return;
+        }
         // 删除归档/清理执行记录（audit.jsonl 的 execute 行）
         const rerunMop = e.target.closest("[data-rerun-manual-op]");
         if (rerunMop) {
@@ -1932,8 +1967,27 @@
           const rec = (state.manualHistory || []).find(function (x) { return x.id === id; });
           if (!rec) { toast("未找到该记录，请刷新历史", "err"); return; }
           const drafts = rec.drafts || (rec.draft ? [rec.draft] : []);
+          // 按上次的步骤状态决定这次补哪一步：清理已完成就只补归档，不再重复删。
+          const ssteps = ((rec.results || [])[0] || {}).steps || rec.steps || [];
+          const stOf = function (name) {
+            const s = ssteps.filter(function (x) { return x.step === name; })[0];
+            if (!s) return "";
+            return s.status || (s.exit_code === 0 ? "done" : "failed");
+          };
+          const arcSt = stOf("archive");
+          const arcPending = !!arcSt && ["done", "already", "planned"].indexOf(arcSt) < 0;
+          let action = rec.action;
+          let rerunNote = "";
+          if (arcPending && rec.action === "archive_clean" && stOf("clean") === "done") {
+            action = "archive";
+            rerunNote = "上次清理已完成，本次只补归档（不再重复删除产物）";
+          } else if (arcSt === "conflict") {
+            rerunNote = "上次归档冲突：归档池已有同名目录，需先合并或改名";
+          } else if (arcPending) {
+            rerunNote = "上次归档未完成，本次重新执行归档";
+          }
           const payload = {
-            action: rec.action,
+            action: action,
             draft: drafts[0] || "",
             drafts: drafts,
             intermediates_only: !!rec.intermediates_only,
@@ -1943,19 +1997,23 @@
           rerunMop.disabled = true;
           try {
             const plan = await API.plan(payload);
-            const action = plan.action || rec.action;
+            const planned = plan.action || action;
             const includeDrafts = !!plan.include_drafts;
-            const actName = { archive: "纯归档", archive_clean: "归档并清理", clean: "清理" }[action] || action;
+            const actName = { archive: "纯归档", archive_clean: "归档并清理", clean: "清理" }[planned] || planned;
+            const conflictTip = arcSt === "conflict"
+              ? "归档池已有同名目录：请先合并（把池内多出的文件移回本地剧集目录，再删掉池内目录）"
+                + "或改名，再重试；现在重试仍会冲突中止。\n" : "";
+            const bodyText = includeDrafts
+              ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行。"
+              : planned === "archive_clean"
+                ? "先清中间产物，再归档成品（封面不卡归档），最后清失败任务残留与草稿。"
+                : planned === "clean"
+                  ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
+                  : "只把剧集目录整体移入归档池，成品与草稿保持原位（已清理过的不再重复删）。";
             const conf = await window.Dialog.confirm({
               title: includeDrafts ? "确认连同剪映草稿删除" : "确认重新执行",
-              subtitle: "按上次相同参数重新执行（将改动磁盘）",
-              text: includeDrafts
-                ? "会删除计划中的文件与剪映草稿，操作不可撤销。阻断项不会执行。"
-                : action === "archive_clean"
-                  ? "先清中间产物，再归档成品（封面不卡归档），最后清失败任务残留与草稿。"
-                  : action === "clean"
-                    ? "会删除计划中的文件，保留草稿；阻断项不会执行。"
-                    : "只移动并校验成品包，草稿与中间产物保持原位。",
+              subtitle: rerunNote || "按上次相同参数重新执行（将改动磁盘）",
+              text: conflictTip + bodyText,
               details: [
                 drafts.length > 1 ? "草稿：批量 " + drafts.length + " 部" : "草稿：" + (drafts[0] || "-"),
                 "动作：" + actName,
@@ -1967,9 +2025,12 @@
             if (!conf.ok) return;
             const res = await API.execute({ token: plan.token });
             await loadHistory();
-            toast(res.exit_code === 0 ? "重新执行成功，已生成新记录"
-              : "重新执行失败（退出码 " + res.exit_code + "），可在新记录里查看失败原因",
-              res.exit_code === 0 ? "ok" : "err");
+            const st = res.status || (res.exit_code === 0 ? "ok" : "fail");
+            toast(st === "ok" ? "重新执行成功，已生成新记录"
+              : st === "partial"
+                ? "执行完成但归档未成功（退出码 " + res.exit_code + "），新记录里有原因"
+                : "重新执行失败（退出码 " + res.exit_code + "），可在新记录里查看失败原因",
+              st === "ok" ? "ok" : "err");
           } catch (err) {
             toast(err.message, "err");
           } finally {
