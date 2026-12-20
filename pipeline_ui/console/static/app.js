@@ -65,8 +65,8 @@
     exMode: "single",    // single / batch
     exDrafts: null,      // null=未加载
     exSelected: [],
-    exMultiPreset: false,
-    exProfiles: [],      // 多预设导出：勾选的预设组（顺序即导出顺序）
+    exPresetMode: "as_is", // 预设导出模式：as_is 原样 / multi 多预设 / switch 换预设
+    exProfiles: [],      // 勾选的新预设组（顺序即导出顺序）
     exCoverFallback: false,  // 组封面缺失时复用源草稿封面（关闭=抽帧/中止）
     form: {
       mode: "batch",
@@ -461,7 +461,6 @@
     const cfg = state.config && state.config.presets ? state.config.presets : {};
     const ps = cfg.profiles || [];
     const dflt = cfg.default || "";
-    if (dflt) state.exProfiles = state.exProfiles.filter((p) => p !== dflt);
     if (!ps.length) {
       box.innerHTML = '<p class="hint">presets.json 未配置预设组（presets_a / presets_b）。</p>';
       return;
@@ -469,12 +468,12 @@
     box.innerHTML = ps.map((p) => {
       const isDefault = !!dflt && p === dflt;
       const idx = state.exProfiles.indexOf(p);
-      const on = idx >= 0 && !isDefault;
-      const locked = isDefault;
-      return `<label class="pick${on ? " on" : ""}${locked ? " locked" : ""}"
-        title="${locked ? "草稿默认就用这组预设，换预设会生成完全相同的副本，已禁用" : ""}">
-        <input type="checkbox" data-ex-profile="${escHtml(p)}"${on ? " checked" : ""}${locked ? " disabled" : ""}>
-        <span class="pick-name">${escHtml(p)}${locked ? '<em class="pick-tag">默认</em>' : ""}</span>
+      const on = idx >= 0;
+      return `<label class="pick${on ? " on" : ""}"
+        title="勾选后按该预设克隆导出；若它正好是草稿当前预设，会得到一份内容相同的副本">
+        <input type="checkbox" data-ex-profile="${escHtml(p)}"${on ? " checked" : ""}>
+        <span class="pick-name">${escHtml(p)}</span>
+        ${isDefault ? '<em class="pick-tag">默认</em>' : ""}
         <span class="pick-order">${on ? idx + 1 : ""}</span>
       </label>`;
     }).join("");
@@ -526,9 +525,12 @@
   function exCounts() {
     let picked = state.exSelected.slice();
     if (state.exMode !== "batch") picked = picked.slice(0, 1);
-    const profiles = state.exMultiPreset ? state.exProfiles : [];
-    // 成品份数 = 草稿数 ×（默认预设 1 份 + 勾选的预设各 1 份）
-    const perDraft = profiles.length ? profiles.length + 1 : 1;
+    const mode = state.exPresetMode;
+    const profiles = mode === "as_is" ? [] : state.exProfiles;
+    // 原样：每草稿 1 份；换预设：每草稿 = 勾选数；多预设：草稿当前预设 1 份 + 勾选数
+    let perDraft = 1;
+    if (mode === "switch") perDraft = Math.max(profiles.length, 1);
+    else if (profiles.length) perDraft = profiles.length + 1;
     return { drafts: picked.length, profiles: profiles.length, perDraft: perDraft,
              total: picked.length * perDraft };
   }
@@ -539,8 +541,10 @@
     const c = exCounts();
     const bits = [];
     if (state.exMode === "batch") bits.push("可勾选多个草稿，一次任务顺序导出。");
-    if (c.profiles) {
-      bits.push(`当前：${c.drafts} 个草稿 ×（默认预设 1 + 已选 ${c.profiles} 个预设）= 共 ${c.total} 份成品。`);
+    if (state.exPresetMode === "multi" && c.profiles) {
+      bits.push(`当前：${c.drafts} 个草稿 ×（草稿当前预设 1 + 已选 ${c.profiles} 个新预设）= 共 ${c.total} 份成品。`);
+    } else if (state.exPresetMode === "switch" && c.profiles) {
+      bits.push(`当前：${c.drafts} 个草稿 × 已选 ${c.profiles} 个新预设 = 共 ${c.profiles * c.drafts} 份成品（不含草稿当前预设版）。`);
     }
     el.textContent = bits.join(" ");
     el.hidden = !bits.length;
@@ -552,11 +556,17 @@
     const toEl = page && $("#ex-timeout");
     let picked = state.exSelected.slice();
     if (state.exMode !== "batch") picked = picked.slice(0, 1);
-    const profiles = state.exMultiPreset ? state.exProfiles.slice() : [];
+    const mode = state.exPresetMode;
+    const profiles = mode === "as_is" ? [] : state.exProfiles.slice();
     const items = [];
-    if (profiles.length) {
+    if (mode === "switch" && profiles.length) {
+      // 换预设导出：只导出勾选的新预设版（每草稿每预设 1 份）
       picked.forEach((draft) => {
-        // 默认预设版（草稿原样）先导一份，再按勾选的预设各克隆一份
+        profiles.forEach((profile) => items.push({ draft: draft, profile: profile }));
+      });
+    } else if (profiles.length) {
+      picked.forEach((draft) => {
+        // 草稿当前预设版先导一份，再按勾选的新预设各克隆一份
         items.push({ draft: draft });
         profiles.forEach((profile) => items.push({ draft: draft, profile: profile }));
       });
@@ -565,9 +575,10 @@
     }
     return {
       items: items,
-      // 多预设导出会克隆新草稿，导出根固定取 presets.json
-      export_dir: (state.exMultiPreset || !dirEl) ? "" : dirEl.value.trim(),
-      cover_fallback: (state.exMultiPreset && state.exCoverFallback) ? "source" : "",
+      export_mode: mode,
+      // 涉及换预设会克隆新草稿，导出根固定取 presets.json
+      export_dir: (mode !== "as_is" || !dirEl) ? "" : dirEl.value.trim(),
+      cover_fallback: (mode !== "as_is" && state.exCoverFallback) ? "source" : "",
       export_timeout: toEl ? (Number(toEl.value) || null) : null
     };
   }
@@ -1075,9 +1086,14 @@
       }
       if (e.target.dataset && e.target.dataset.exProfile != null) {
         const name = e.target.dataset.exProfile;
-        const i = state.exProfiles.indexOf(name);
-        if (e.target.checked && i < 0) state.exProfiles.push(name);
-        if (!e.target.checked && i >= 0) state.exProfiles.splice(i, 1);
+        if (e.target.checked) {
+          // 换预设导出每草稿只换 1 个预设：勾新的直接替换旧的（与后端校验一致）
+          state.exProfiles = state.exPresetMode === "switch"
+            ? [name]
+            : (state.exProfiles.indexOf(name) >= 0 ? state.exProfiles : state.exProfiles.concat([name]));
+        } else {
+          state.exProfiles = state.exProfiles.filter((p) => p !== name);
+        }
         renderProfileList();
         updateExHint();
         return;
@@ -1096,17 +1112,35 @@
         updateExHint();
         return;
       }
-      if (e.target.id === "ex-multi-preset") {
-        state.exMultiPreset = e.target.checked;
+      if (e.target.name === "ex-preset-mode") {
+        state.exPresetMode = e.target.value;
+        const wrapped = state.exPresetMode !== "as_is";
+        // 换预设导出只换 1 个：从多选切过来时保留最后一次勾选
+        if (state.exPresetMode === "switch" && state.exProfiles.length > 1) {
+          state.exProfiles = state.exProfiles.slice(-1);
+          renderProfileList();
+        }
         const sec = $("#ex-profile-sec");
-        if (sec) sec.hidden = !state.exMultiPreset;
+        if (sec) sec.hidden = !wrapped;
+        const cap = $("#ex-preset-cap");
+        if (cap) {
+          cap.textContent = state.exPresetMode === "switch"
+            ? "勾选 1 个新预设（换预设导出只换这一个）"
+            : "勾选新预设 · 勾选顺序即导出顺序";
+        }
         const dir = $("#ex-dir");
-        if (dir) dir.disabled = state.exMultiPreset;
+        if (dir) dir.disabled = wrapped;
         const dirHint = $("#ex-dir-hint");
         if (dirHint) {
-          dirHint.textContent = state.exMultiPreset
-            ? "多预设导出会克隆新草稿，固定使用 presets.json 的导出根，此输入已禁用。"
+          dirHint.textContent = wrapped
+            ? "涉及换预设会克隆新草稿，固定使用 presets.json 的导出根，此输入已禁用。"
             : "";
+        }
+        const note = $("#ex-preset-note");
+        if (note) {
+          note.textContent = state.exPresetMode === "switch"
+            ? "「草稿当前预设」= 草稿自身正在用的预设（通常为默认预设，也可能被改过）。换预设导出只克隆并导出你勾选的新预设，不导草稿当前预设版。"
+            : "「草稿当前预设」= 草稿自身正在用的预设（通常为默认预设，也可能被改过）。多预设导出先按草稿当前预设导 1 份，再把勾选的新预设各克隆成「原名_预设名」导 1 份。";
         }
         updateExHint();
         return;
@@ -1321,8 +1355,10 @@
           return;
         }
         if (id === "btn-export-start") {
-          if (state.exMultiPreset && !state.exProfiles.length) {
-            toast("已开启多预设导出，请至少勾选一个预设组", "err");
+          if (state.exPresetMode !== "as_is" && !state.exProfiles.length) {
+            toast(state.exPresetMode === "switch"
+              ? "换预设导出需要至少勾选 1 个新预设"
+              : "多预设导出需要至少勾选 1 个新预设", "err");
             return;
           }
           const p = exportPayload();
@@ -1330,11 +1366,12 @@
             toast("请先勾选要导出的草稿", "err");
             return;
           }
-          const rebaseAll = !!state.exMultiPreset && state.exProfiles.length > 0;
+          const rebaseAll = state.exPresetMode !== "as_is" && state.exProfiles.length > 0;
           const draftSet = Array.from(new Set(p.items.map((it) => it.draft)));
           const conf = await window.Dialog.confirm({
             title: "确认导出",
-            subtitle: rebaseAll ? "克隆草稿、换预设后导出" : "直接导出已存在的草稿",
+            subtitle: state.exPresetMode === "switch" ? "克隆草稿、换预设后只导新预设一份"
+              : rebaseAll ? "克隆草稿、换预设后导出" : "直接导出已存在的草稿",
             text: state.exMode === "batch"
               ? "批量导出会在同一次任务中顺序处理这些草稿。"
               : "",
@@ -1342,7 +1379,9 @@
               "草稿数：" + draftSet.length,
               draftSet.slice(0, 6).join("、") + (draftSet.length > 6 ? " 等" : ""),
               "换预设：" + (rebaseAll
-                ? state.exProfiles.join("、") + "（另含默认预设版 1 份/草稿）"
+                ? state.exPresetMode === "switch"
+                  ? state.exProfiles.join("、") + "（仅新预设版，不含草稿当前预设版）"
+                  : state.exProfiles.join("、") + "（另含草稿当前预设版 1 份/草稿）"
                 : "否"),
               "成品份数：" + p.items.length,
               "封面兜底：" + (rebaseAll

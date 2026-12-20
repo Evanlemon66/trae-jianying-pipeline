@@ -551,17 +551,17 @@
         <div class="stack">
           <section class="card">
             <div class="card-head"><h2>导出任务</h2>
-              <span class="card-sub">单剧或批量导出已有草稿；开启多预设后，每个草稿 × 每个预设各生成一份副本再导出</span></div>
+              <span class="card-sub">单剧或批量导出已有草稿；预设可选原样 / 多预设 / 换预设导出</span></div>
             <div class="card-body">
               <div class="form-section">
                 <h3 class="sec-title">导出模式</h3>
                 <div class="choice-grid">
                   <label class="choice"><input type="radio" name="ex-mode" value="single"
                     ${state.exMode === "batch" ? "" : "checked"}>
-                    <span><b>单剧导出</b><small>一次只导出 1 个草稿</small></span></label>
+                    <span class="choice-text"><b>单剧导出</b><span>一次只导出 1 个草稿</span></span></label>
                   <label class="choice"><input type="radio" name="ex-mode" value="batch"
                     ${state.exMode === "batch" ? "checked" : ""}>
-                    <span><b>批量导出</b><small>一次任务顺序导出多个草稿</small></span></label>
+                    <span class="choice-text"><b>批量导出</b><span>一次任务顺序导出多个草稿</span></span></label>
                 </div>
               </div>
 
@@ -577,19 +577,32 @@
               </div>
 
               <div class="form-section">
-                <h3 class="sec-title">换预设</h3>
-                <label class="switch-row">
-                  <input type="checkbox" id="ex-multi-preset" ${state.exMultiPreset ? "checked" : ""}>
-                  <span>多预设导出（默认预设 1 份 + 勾选的预设各 1 份）</span>
-                </label>
-                <div id="ex-profile-sec"${state.exMultiPreset ? "" : " hidden"}>
+                <h3 class="sec-title">预设导出</h3>
+                <div class="choice-grid">
+                  <label class="choice"><input type="radio" name="ex-preset-mode" value="as_is"
+                    ${state.exPresetMode === "as_is" ? "checked" : ""}>
+                    <span class="choice-text"><b>原样导出</b><span>按草稿当前预设导 1 份，不换预设</span></span></label>
+                  <label class="choice"><input type="radio" name="ex-preset-mode" value="multi"
+                    ${state.exPresetMode === "multi" ? "checked" : ""}>
+                    <span class="choice-text"><b>多预设导出</b><span>草稿当前预设 1 份 + 勾选的新预设各 1 份</span></span></label>
+                  <label class="choice"><input type="radio" name="ex-preset-mode" value="switch"
+                    ${state.exPresetMode === "switch" ? "checked" : ""}>
+                    <span class="choice-text"><b>换预设导出</b><span>只导勾选的新预设 1 份，不动原草稿</span></span></label>
+                </div>
+                <div id="ex-profile-sec"${state.exPresetMode === "as_is" ? " hidden" : ""}>
+                  <p class="field-label" id="ex-preset-cap">${state.exPresetMode === "switch"
+                    ? "勾选 1 个新预设（换预设导出只换这一个）"
+                    : "勾选新预设 · 勾选顺序即导出顺序"}</p>
                   <div id="ex-profile-list" class="pick-list"><p class="hint">加载中…</p></div>
-                  <p class="hint">每个草稿先按原样（默认预设）导 1 份，再把勾选的预设各克隆成「原名_预设名」导 1 份；固定使用 presets.json 的导出根。标记「默认」的预设组不可选——草稿本身就是该预设，重复换只会得到相同副本。</p>
+                  <p class="hint" id="ex-preset-note">${state.exPresetMode === "switch"
+                    ? "「草稿当前预设」= 草稿自身正在用的预设（通常为默认预设，也可能被改过）。换预设导出只克隆并导出你勾选的新预设，不导草稿当前预设版。"
+                    : "「草稿当前预设」= 草稿自身正在用的预设（通常为默认预设，也可能被改过）。多预设导出先按草稿当前预设导 1 份，再把勾选的新预设各克隆成「原名_预设名」导 1 份。"}</p>
+                  <p class="hint">导出根固定取 presets.json；勾选的预设若正好等于草稿当前预设，会得到一份内容相同的副本。</p>
                   <label class="switch-row">
                     <input type="checkbox" id="ex-cover-fallback" ${state.exCoverFallback ? "checked" : ""}>
                     <span>缺少预设组封面时，复用源草稿封面</span>
                   </label>
-                  <p class="hint">仅在该预设组没有配置竖版封面时生效；有组封面时始终优先组封面。关闭 = 从源草稿主轨视频抽帧兜底，抽不到则中止；打开 = 直接用源草稿（默认版）的封面。</p>
+                  <p class="hint">仅在该预设组没有配置竖版封面时生效；有组封面时始终优先组封面。关闭 = 从源草稿主轨视频抽帧兜底，抽不到则中止；打开 = 直接用源草稿（当前版）的封面。</p>
                 </div>
               </div>
 
@@ -598,10 +611,10 @@
                 <div class="field">
                   <label>导出目录</label>
                   <input id="ex-dir" placeholder="留空 = presets.json 的 export_dir"
-                    ${state.exMultiPreset ? "disabled" : ""}>
-                  <p class="hint" id="ex-dir-hint">${state.exMultiPreset
-                    ? "多预设导出会克隆新草稿，固定使用 presets.json 的导出根，此输入已禁用。"
-                    : ""}</p>
+                    ${state.exPresetMode === "as_is" ? "" : "disabled"}>
+                  <p class="hint" id="ex-dir-hint">${state.exPresetMode === "as_is"
+                    ? ""
+                    : "涉及换预设会克隆新草稿，固定使用 presets.json 的导出根，此输入已禁用。"}</p>
                 </div>
                 <div class="field">
                   <label>单条超时（分钟）</label>

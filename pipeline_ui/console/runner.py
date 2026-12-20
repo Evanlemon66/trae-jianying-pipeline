@@ -1041,6 +1041,19 @@ class Runner:
         for it in norm:
             if it["profile"] and it["profile"] not in profiles:
                 profiles.append(it["profile"])
+        # 导出预设模式：as_is = 原样一份；multi = 原样 + 各新预设各一份；
+        # switch = 只导新预设一份（换预设导出）。空 = 兼容旧请求，按 items 原样执行。
+        raw_mode = str(payload.get("export_mode") or "").strip().lower()
+        export_mode = raw_mode if raw_mode in ("as_is", "multi", "switch") else ""
+        if export_mode == "switch":
+            by_draft = {}
+            for it in norm:
+                by_draft.setdefault(it["draft"], []).append(it["profile"])
+            for _d, _ps in by_draft.items():
+                if len(_ps) != 1 or not _ps[0]:
+                    raise ValueError(f"换预设导出要求每个草稿只选 1 个预设：{_d}")
+        elif export_mode == "as_is" and any(it["profile"] for it in norm):
+            raise ValueError("原样导出不应携带预设组")
         # 组封面缺失时的兜底：source = 复用源草稿封面；否则抽帧/中止
         cb = str(payload.get("cover_fallback") or "").strip().lower()
         cover_fallback = "source" if cb in ("1", "true", "source", "yes", "on") else "abort"
@@ -1057,6 +1070,7 @@ class Runner:
                        "export_dir": export_dir, "export_timeout": timeout_min,
                        "profiles": profiles or ["default"],
                        "cover_fallback": cover_fallback,
+                       "export_mode": export_mode,
                        "mode": "export_only"},
             "cover_source": "", "cover_image": "",
             "draft_name": draft_name,

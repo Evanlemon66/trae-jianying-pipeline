@@ -496,12 +496,22 @@ code {
 .choice-text b { display: block; font-size: var(--fs-base); font-weight: var(--fw-semibold); color: var(--text); }
 .choice-text span { display: block; font-size: var(--fs-xs); color: var(--muted); }
 
-/* 预设组多选：勾选顺序 = 账号顺序 */
+/* 预设导出：「选模式」与「勾选预设」是两层选择，用留白 + 细分隔线分开，
+   避免预设卡片直接顶着上一条选项的下边框（此前两组卡片几乎贴在一起）。 */
+#ex-profile-sec {
+  margin-top: var(--sp-3); padding-top: var(--sp-3);
+  border-top: 1px dashed var(--border);
+}
+#ex-profile-sec .field-label { margin-bottom: var(--sp-2); }
+
+/* 预设组多选：勾选顺序 = 账号顺序。
+   卡片按名称自适应宽度（flex-wrap），放不下才换行——预设只有两三个时
+   用等分网格会留下大片空白，按内容宽度更紧凑。 */
 .pick-list {
-  display: grid; gap: var(--sp-2);
-  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  display: flex; flex-wrap: wrap; gap: var(--sp-2);
 }
 .pick {
+  flex: 0 1 auto; max-width: 100%;
   display: flex; align-items: center; gap: var(--sp-2);
   padding: var(--sp-2) var(--sp-25); cursor: pointer;
   background: var(--panel); border: 1px solid var(--border-strong);
@@ -510,11 +520,15 @@ code {
 }
 .pick:hover { border-color: var(--faint-text); }
 .pick input { width: 15px; height: 15px; flex: 0 0 auto; }
+/* 名称吃掉剩余宽度后再省略：否则长预设名会把「默认」标签挤成一块灰底、
+   或把右侧序号徽标顶出卡片。 */
 .pick-name {
+  flex: 0 1 auto; min-width: 0;
   font-size: var(--fs-sm); font-weight: var(--fw-semibold); color: var(--text-2);
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
 }
 .pick-tag {
+  flex: 0 0 auto; white-space: nowrap;
   font-style: normal; margin-left: var(--sp-15); padding: 1px var(--sp-15);
   font-size: var(--fs-xs); font-weight: var(--fw-semibold); color: var(--faint-text);
   background: var(--panel-3); border-radius: 999px;
@@ -527,6 +541,8 @@ code {
   font-variant-numeric: tabular-nums;
   transition: color var(--t), background var(--t);
 }
+/* 未勾选时序号为空：直接不占位，让卡片紧贴名称宽度 */
+.pick-order:empty { display: none; }
 .pick.on { border-color: var(--brand); background: var(--brand-soft); }
 .pick.on .pick-name { color: var(--brand); }
 .pick.on .pick-order { color: var(--on-accent); background: var(--brand); }
@@ -616,7 +632,7 @@ code {
 
 /* 列表容器：内嵌在卡片里的一层浅底，和卡片形成层次 */
 .pick-list.list-panel {
-  grid-template-columns: 1fr; gap: var(--sp-05);
+  display: grid; grid-template-columns: 1fr; gap: var(--sp-05);
   max-height: 360px; overflow-y: auto; overscroll-behavior: contain;
   padding: var(--sp-15); background: var(--panel-2);
   border: 1px solid var(--border); border-radius: var(--radius-md);
