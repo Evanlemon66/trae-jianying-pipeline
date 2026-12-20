@@ -949,12 +949,14 @@ class Exporter:
 
     def connect(self, retry=True):
         """连接或唤醒剪映窗口"""
-        # 1. 查找窗口
+        # 1. 查找窗口（UIA 退化时搜索不存在窗口会阻塞数十秒，加独立超时）
         self.window = uia.WindowControl(searchDepth=1, Name='剪映专业版')
-        if not self.window.Exists(0):
+        ok, found = _poll_with_timeout(lambda: self.window.Exists(0), timeout=5)
+        if not (ok and found):
             # 尝试通过导出窗口定位
             export_win = uia.WindowControl(searchDepth=1, Name='导出')
-            if export_win.Exists(0):
+            ok, found = _poll_with_timeout(lambda: export_win.Exists(0), timeout=5)
+            if ok and found:
                 self.window = export_win
             else:
                 if retry:
@@ -1011,18 +1013,23 @@ class Exporter:
             try:
                 # 检查是否存在名为该名称的窗口
                 win = uia.WindowControl(searchDepth=1, Name=dlg["Name"])
-                if win.Exists(0):
-                    dprint(f"检测到干扰弹窗【{dlg['Name']}】，正在尝试关闭...")
-                    # 尝试定位按钮 (可能是 Button 或 Text 类型)
-                    close_btn = win.ButtonControl(Name=dlg["CloseBtn"])
-                    if not close_btn.Exists(0):
-                        close_btn = win.TextControl(Name=dlg["CloseBtn"])
-                    
-                    if close_btn.Exists(0):
-                        close_btn.Click(simulateMove=False)
-                    else:
-                        win.SendKeys('{Esc}')
-                    time.sleep(1)
+                # UIA 退化时搜索不存在的顶层窗口会阻塞数十秒（实测 ~94s），
+                # 必须加独立超时，否则 open_draft 会卡死在 dismiss 阶段。
+                ok, found = _poll_with_timeout(lambda: win.Exists(0), timeout=5)
+                if not (ok and found):
+                    continue
+                dprint(f"检测到干扰弹窗【{dlg['Name']}】，正在尝试关闭...")
+                # 尝试定位按钮 (可能是 Button 或 Text 类型)
+                close_btn = win.ButtonControl(Name=dlg["CloseBtn"])
+                ok, found = _poll_with_timeout(lambda: close_btn.Exists(0), timeout=5)
+                if not (ok and found):
+                    close_btn = win.TextControl(Name=dlg["CloseBtn"])
+                    ok, found = _poll_with_timeout(lambda: close_btn.Exists(0), timeout=5)
+                if ok and found:
+                    close_btn.Click(simulateMove=False)
+                else:
+                    win.SendKeys('{Esc}')
+                time.sleep(1)
             except: pass
 
     def is_home_page(self):
