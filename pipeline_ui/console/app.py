@@ -74,26 +74,49 @@ def _supervisor_alive():
     return "console_supervisor" in cmd
 
 
-def _console_restart_blocked():
-    """重启前置检查：返回拒绝原因，空串表示可以重启。
+def _console_busy_reason(verb):
+    """停/重启都会打断这些子进程：返回拒绝原因，空串表示没有作业在跑。
 
-    剪辑任务 / 依赖安装 / UI 准入校准都在跑独立子进程，重启会一并打断，
-    一律拒绝并说明；supervisor 不在时写标记没人消费，也不能假装成功。
+    剪辑任务 / 依赖安装 / UI 准入校准都在跑独立子进程，停服务或重启会
+    一并打断，一律拒绝并说明。
     """
     run = RUNNER.snapshot().get("run")
     if run and run.get("status") in ("running", "queued"):
-        return "有剪辑任务在跑，重启会中断任务；请先停止或等它结束"
+        return f"有剪辑任务在跑，{verb}会中断任务；请先停止或等它结束"
     if envinit.is_busy():
-        return "依赖安装正在进行，重启会中断安装；请等它结束或先停止安装"
+        return f"依赖安装正在进行，{verb}会中断安装；请等它结束或先停止安装"
     try:
         import ui_admission
         if ui_admission.collect().get("running"):
-            return "UI 准入校准正在运行，重启会中断校准；请等它结束或先停止"
+            return f"UI 准入校准正在运行，{verb}会中断校准；请等它结束或先停止"
     except Exception:
-        pass   # 准入状态读不到时不因此拒绝重启
+        pass   # 准入状态读不到时不因此拒绝
+    return ""
+
+
+def _console_restart_blocked():
+    """重启前置检查：返回拒绝原因，空串表示可以重启。
+
+    除作业保护外，supervisor 不在时写标记没人消费，也不能假装成功。
+    """
+    reason = _console_busy_reason("重启")
+    if reason:
+        return reason
     if not _supervisor_alive():
         return ("当前 Console 不是由 supervisor 守护启动（或守护进程已退出），"
                 "无法自动重启；请关闭后重新运行启动器")
+    return ""
+
+
+def _console_stop_blocked():
+    """停止前置检查：与重启同源（都会打断子进程），额外要求 supervisor 在，
+    否则 stop.flag 无人消费，页面点了也没反应。"""
+    reason = _console_busy_reason("停止服务")
+    if reason:
+        return reason
+    if not _supervisor_alive():
+        return ("当前 Console 不是由 supervisor 守护启动（或守护进程已退出），"
+                "无法在页面内停止；请双击仓库根 停止Console.bat")
     return ""
 
 
@@ -153,10 +176,10 @@ def _git_pull_latest():
     return out(f"已拉取 {behind} 个新提交", updated=True, behind=behind, branch=branch)
 
 
-def _schedule_restart_flag():
-    """先把响应回给前端，再落 restart.flag：supervisor 每 2 秒轮询一次，
+def _schedule_flag(name):
+    """先把响应回给前端，再落标记文件：supervisor 每 2 秒轮询一次，
     若先写标记，极端情况下进程会在回包前被杀，前端只看到网络错误。"""
-    flag = os.path.join(paths.CONSOLE_ROOT, "restart.flag")
+    flag = os.path.join(paths.CONSOLE_ROOT, name)
 
     def _touch():
         time.sleep(0.4)
@@ -986,12 +1009,21 @@ class Handler(BaseHTTPRequestHandler):
                 # 先尝试拉取（可能耗时几秒），再接重启；拉不到也照常重启，
                 # 由前端把 update.detail 如实提示给用户。
                 update = _git_pull_latest()
-            _schedule_restart_flag()
+            _schedule_flag("restart.flag")
             detail = "已请求重启，服务将在数秒内自动重启"
             if update and update.get("detail"):
                 detail = f"{update['detail']}；{detail}"
             return self._json({"ok": True, "requested": True,
                                "update": update, "detail": detail})
+        if action == "console.stop":
+            # 停止同样交给 supervisor：落 stop.flag，守护进程结束服务后自行退出。
+            reason = _console_stop_blocked()
+            if reason:
+                return self._err(reason, 409)
+            _schedule_flag("stop.flag")
+            return self._json({"ok": True, "requested": True,
+                               "detail": "已请求停止，服务将在数秒内关闭；"
+                                         "恢复请双击仓库根 启动Console.bat"})
         return self._err(f"未知动作: {action}", 400)
 
     # ── SSE ─────────────────────────────────────────────────────────

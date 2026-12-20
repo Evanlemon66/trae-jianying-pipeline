@@ -22,6 +22,7 @@ $StateDir = Join-Path $Repo 'pipeline_ui\_console'
 $LogDir = Join-Path $StateDir 'logs'
 $LockFile = Join-Path $StateDir 'supervisor.json'
 $Flag = Join-Path $StateDir 'restart.flag'
+$StopFlag = Join-Path $StateDir 'stop.flag'
 $Log = Join-Path $LogDir 'supervisor.log'
 New-Item -ItemType Directory -Force -Path $LogDir, $StateDir | Out-Null
 
@@ -53,8 +54,11 @@ if (Test-SupervisorAlive) { Log '已有 supervisor 在运行，本实例退出';
     ConvertTo-Json | Set-Content -Path $LockFile -Encoding UTF8
 Log ('supervisor 启动 pid={0} repo={1}' -f $PID, $Repo)
 Remove-Item $Flag -Force -ErrorAction SilentlyContinue
+# 上次「页面停止服务」遗留的标记必须清掉，否则本实例刚起就自杀
+Remove-Item $StopFlag -Force -ErrorAction SilentlyContinue
 
 $failures = 0
+$shutdown = $false
 try {
     while ($true) {
         $py = Get-ConsolePython -Repo $Repo
@@ -101,6 +105,13 @@ try {
 
         while ($true) {
             Start-Sleep -Seconds 2
+            if (Test-Path $StopFlag) {
+                # 页面「停止 Console 服务」：结束服务后本实例不再重启它
+                Log '收到 stop.flag（页面请求停止服务），结束服务并退出 supervisor'
+                Remove-Item $StopFlag -Force -ErrorAction SilentlyContinue
+                $shutdown = $true
+                break
+            }
             if (Test-Path $Flag) {
                 Log '收到 restart.flag（依赖已安装），用新环境重启服务'
                 Remove-Item $Flag -Force -ErrorAction SilentlyContinue
@@ -120,6 +131,8 @@ try {
                 & taskkill /PID $p.Id /T /F 2>$null | Out-Null
             }
         } catch { }
+
+        if ($shutdown) { break }
     }
 } finally {
     Remove-Item $LockFile -Force -ErrorAction SilentlyContinue

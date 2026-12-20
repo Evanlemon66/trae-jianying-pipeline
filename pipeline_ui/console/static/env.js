@@ -11,6 +11,7 @@
     activeDepTab: "deps",
     autostart: null,
     autostartBusy: false,
+    serviceStopped: false,
     collapsed: new Set(),
     userSet: new Set(),
     menusBound: false,
@@ -71,7 +72,7 @@
         <p>环境预设、依赖与运行状态集中管理；完整检查只读，写操作都要二次确认</p>
       </div>
       <div class="head-actions">
-        <button type="button" class="btn btn-secondary" data-env-update-restart
+        <button type="button" class="btn btn-primary" data-env-update-restart
                 title="先尝试 git pull --ff-only（仅 main 分支且工作区干净时），再重启 Console；拉不到也照常重启">更新并重启</button>
         <button type="button" class="btn btn-primary" data-env-restart
                 title="重启 Console 服务：由 supervisor 结束当前进程并按当前环境重新拉起，页面恢复后自动刷新">重启 Console</button>
@@ -125,6 +126,8 @@
         restartConsole(btn, true);
       } else if (btn.dataset.envRestart !== undefined) {
         restartConsole(btn, false);
+      } else if (btn.dataset.envStop !== undefined) {
+        stopConsole(btn);
       } else if (btn.dataset.treeTab) {
         gotoGroup(btn.dataset.treeTab);
       } else if (btn.dataset.envTab) {
@@ -440,6 +443,53 @@
     setTimeout(poll, 800);
   }
 
+  // ── 停止 Console 服务 ────────────────────────────────────────────
+  // 服务端落 stop.flag，由 supervisor 结束服务并退出；停止后本页断连且不会
+  // 自动恢复，必须双击 启动Console.bat。有任务/安装/准入在跑时服务端会拒绝。
+  async function stopConsole(btn) {
+    const r = await window.Dialog.confirm({
+      title: "停止 Console 服务",
+      subtitle: "由 supervisor 结束服务并退出，本页立即断连",
+      text: "停止后本页面无法再操作，也不会自动恢复；需要双击仓库根 启动Console.bat（或重新登录）才能再次打开。",
+      details: ["不改配置、草稿与运行记录",
+                "有剪辑任务、依赖安装或 UI 准入在跑时会被拒绝",
+                "停止后左下角显示「连接断开」属于正常"],
+      confirmText: "立即停止"
+    });
+    if (!r.ok) return;
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "停止中…";
+    try {
+      const res = await API.envAction({ action: "console.stop" });
+      toast(res.detail || "已请求停止，服务即将关闭", "warn", 8000);
+    } catch (err) {
+      btn.disabled = false;
+      btn.textContent = label;
+      toast(err.message || String(err), "err");
+      return;
+    }
+    const startedAt = Date.now();
+    const poll = async () => {
+      if (Date.now() - startedAt > 20000) {
+        btn.disabled = false;
+        btn.textContent = label;
+        toast("服务未在 20 秒内停止，请查看 supervisor 日志", "err");
+        return;
+      }
+      try {
+        await API.health();
+      } catch (e) {
+        state.serviceStopped = true;
+        renderService();
+        toast("服务已停止；恢复请双击仓库根 启动Console.bat", "warn", 8000);
+        return;
+      }
+      setTimeout(poll, 800);
+    };
+    setTimeout(poll, 800);
+  }
+
   function applyFullReport(report) {
     state.full = report;
     state.inv = { generated_at: report.generated_at, groups: report.groups || [],
@@ -562,7 +612,7 @@
     renderGroupSet("#env-dep-groups", groups);
   }
 
-  // 「Console 自启动服务」：登录自启开关（写 Startup 快捷方式）
+  // 「Console 自启动服务」：登录自启开关（写 Startup 快捷方式）+ 停止当前服务
   function renderService() {
     const box = $("#env-service");
     if (!box) return;
@@ -570,6 +620,7 @@
     const a = state.autostart;
     const on = !!(a && a.enabled);
     const busy = state.autostartBusy;
+    const stopped = state.serviceStopped;
     box.innerHTML = `<section class="card env-service-card">
       <div class="card-head">
         <div><h2>Console 自启动服务</h2>
@@ -582,6 +633,13 @@
           <span class="tag ${on ? "ok" : "quiet"}">${busy ? "切换中…" : on ? "已开启" : "已关闭"}</span>
         </label>
         <p class="hint">快捷方式：${a ? esc(a.shortcut) : "读取中…"}</p>
+        <div class="service-stop-row">
+          <button type="button" class="btn btn-danger-ghost btn-sm" data-env-stop${stopped ? " disabled" : ""}
+                  title="由 supervisor 结束服务并退出；停止后本页断连，需要双击仓库根 启动Console.bat 才能恢复">${stopped ? "服务已停止" : "停止 Console 服务"}</button>
+          <span class="hint">${stopped
+            ? "服务已关闭，本页数据不再更新；恢复请双击仓库根 启动Console.bat。"
+            : "停止后本页立即断连且不会自动恢复，需双击仓库根 启动Console.bat；有任务在跑时会被拒绝。"}</span>
+        </div>
       </div></section>`;
   }
 
